@@ -1,9 +1,9 @@
 [Version]
 Signature="$WINDOWS NT$"
-Class=System
-ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Class=MEDIA
+ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/11/2026,0.3.0.0
+DriverVer=12/11/2026,0.16.0.0
 CatalogFile=J250fAudioTransport.cat
 
 [Manufacturer]
@@ -23,6 +23,41 @@ J250fAudioTransport.sys=1
 
 [Install.NT]
 CopyFiles=CopyDriver
+Include=ks.inf,wdmaudio.inf
+Needs=KS.Registration,WDMAUDIO.Registration
+AddReg=Audio.AddReg
+
+[Audio.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+HKR,,Driver,,J250fAudioTransport.sys
+
+[Install.NT.Interfaces]
+AddInterface=%AudioCategory%,Wave,Wave.Interface
+AddInterface=%RenderCategory%,Wave,Wave.Interface
+AddInterface=%RealtimeCategory%,Wave,Wave.Interface
+AddInterface=%AudioCategory%,Topology,Topology.Interface
+AddInterface=%TopologyCategory%,Topology,Topology.Interface
+
+[Wave.Interface]
+AddReg=Wave.Interface.AddReg
+
+[Wave.Interface.AddReg]
+HKR,,CLSID,,%KsProxy%
+HKR,,FriendlyName,,%Device%
+
+[Topology.Interface]
+AddReg=Topology.Interface.AddReg
+DelReg=Topology.Interface.DelReg
+
+[Topology.Interface.DelReg]
+HKR,EP\0,%OldEndpointFormat%
+
+[Topology.Interface.AddReg]
+HKR,,CLSID,,%KsProxy%
+HKR,,FriendlyName,,%Device%
+HKR,EP\0,%EndpointAssociation%,,%SpeakerCategory%
+HKR,EP\0,%EndpointEventDriven%,0x00010001,1
+HKR,EP\0,%EndpointFormat%,0x00000001,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,EE,02,00,04,00,10,00,16,00,10,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
 
 [CopyDriver]
 J250fAudioTransport.sys
@@ -39,4 +74,14 @@ ServiceBinary=%12%\J250fAudioTransport.sys
 
 [Strings]
 Provider="HienoB"
-Device="Qualcomm Hexagon Audio DSP Transport"
+Device="Qualcomm Cajon Speaker"
+AudioCategory="{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+RenderCategory="{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+RealtimeCategory="{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+TopologyCategory="{DDA54A40-1E4C-11D1-A050-405705C10000}"
+SpeakerCategory="{DFF21CE1-F70F-11D0-B917-00A0C9223196}"
+EndpointAssociation="{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2"
+EndpointEventDriven="{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},7"
+EndpointFormat="{E4870E26-3CC5-4CD2-BA46-CA0A9A70ED04},3"
+OldEndpointFormat="{F19F064D-082C-4E27-BC73-6882A1BB8E4C},0"
+KsProxy="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"

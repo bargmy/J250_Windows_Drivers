@@ -2,6 +2,7 @@
 #include <wdm.h>
 #include "q6_pcm.h"
 #include "cajon_speaker.h"
+#include "J250fRender.h"
 
 _Static_assert(sizeof(IO_STACK_LOCATION) == 0x28, "Windows RT ARM32 IRP stack ABI");
 
@@ -11,9 +12,14 @@ _Static_assert(sizeof(IO_STACK_LOCATION) == 0x28, "Windows RT ARM32 IRP stack AB
 #define ADSP_DOORBELL 0x0B011008U
 #define PCM_ADDRESS 0xD8042000U
 #define PCM_PAGE_SIZE 4096U
+#define PCM_DSP_BYTES (J250F_QUEUED_PERIODS * PCM_PAGE_SIZE)
+#define PCM_PERIOD_TIME 200000ULL
+#define PCM_TIMER_GRANULARITY 10000UL
 #define CODEC_DIGITAL 0x0C0F0000U
 #define CODEC_MUX 0x0C051000U
 #define SPMI_MAP 0x0200F800U
+
+NTSYSAPI ULONGLONG NTAPI KeQueryInterruptTimePrecise(PULONGLONG counter);
 
 typedef struct {
     volatile UCHAR *digital;
@@ -26,7 +32,7 @@ typedef struct {
 } ITEM;
 
 typedef struct {
-    PDEVICE_OBJECT Lower;
+
     volatile UCHAR *Smem;
     volatile ULONG *Doorbell;
     volatile UCHAR *Channel;
@@ -55,6 +61,18 @@ static volatile UCHAR *Map(ULONG address, ULONG size)
     PHYSICAL_ADDRESS physical;
     physical.QuadPart = address;
     return MmMapIoSpace(physical, size, MmNonCached);
+}
+
+VOID J250fAudioTrace(ULONG slot, ULONG value)
+{
+    volatile UCHAR *page = Map(PCM_ADDRESS, PCM_PAGE_SIZE);
+    if (!page)
+        return;
+    volatile ULONG *trace = (volatile ULONG *)(page + J250F_PERIOD_BYTES);
+    trace[0] = 0x4A415544;
+    trace[slot] = value;
+    __builtin_arm_dmb(0xf);
+    MmUnmapIoSpace((PVOID)page, PCM_PAGE_SIZE);
 }
 
 static bool CodecTransfer(CODEC *codec, uint16_t reg, uint8_t *value, bool write)
@@ -245,13 +263,9 @@ static ULONG PacketWord(const UCHAR *buffer)
            (ULONG)buffer[2] << 16 | (ULONG)buffer[3] << 24;
 }
 
-static NTSTATUS Exchange(AUDIO_DEVICE *audio, const UCHAR *request, ULONG length,
-                         ULONG expected, UCHAR reply[128], ULONG *replySize, ULONG *payload)
+static NTSTATUS SendPacket(AUDIO_DEVICE *audio, const UCHAR *request, ULONG length)
 {
-    LARGE_INTEGER delay;
-    delay.QuadPart = -10000;
-    volatile UCHAR *local = audio->Channel, *remote = local + 20;
-    volatile UCHAR *receive = audio->Fifo + audio->FifoSize;
+    volatile UCHAR *local = audio->Channel;
     ULONG ring = audio->FifoSize, head = Read32(local + 16), tail = Read32(local + 12);
     ULONG mask = ring - 1;
     if (head >= ring || tail >= ring)
@@ -268,11 +282,22 @@ static NTSTATUS Exchange(AUDIO_DEVICE *audio, const UCHAR *request, ULONG length
     Write32(local + 16, (head + 20 + length) & mask);
     local[8] = 1;
     Notify(audio);
+    return STATUS_SUCCESS;
+}
 
+static NTSTATUS ReceivePacket(AUDIO_DEVICE *audio, const UCHAR *request,
+                               ULONG expected, UCHAR reply[128], ULONG *replySize, ULONG *payload,
+                               ULONG pendingTokens[J250F_QUEUED_PERIODS], ULONG map)
+{
+    LARGE_INTEGER delay;
+    delay.QuadPart = -10000;
+    volatile UCHAR *local = audio->Channel, *remote = local + 20;
+    volatile UCHAR *receive = audio->Fifo + audio->FifoSize;
+    ULONG ring = audio->FifoSize, mask = ring - 1;
     for (ULONG i = 0; i < 500; ++i) {
         ULONG end = Read32(remote + 16);
         __builtin_arm_dmb(0xf);
-        tail = Read32(remote + 12);
+        ULONG tail = Read32(remote + 12);
         if (end >= ring || tail >= ring)
             return STATUS_DEVICE_PROTOCOL_ERROR;
         ULONG available = (end - tail) & mask;
@@ -294,18 +319,55 @@ static NTSTATUS Exchange(AUDIO_DEVICE *audio, const UCHAR *request, ULONG length
                     ((ULONG)reply[2] | (ULONG)reply[3] << 8) != size)
                     return STATUS_DEVICE_PROTOCOL_ERROR;
                 if (reply[4] != request[8] || reply[5] != 4 ||
-                    reply[8] != request[4] || reply[9] != 5 ||
-                    PacketWord(reply + 12) != PacketWord(request + 12))
+                    reply[8] != request[4] || reply[9] != 5)
                     continue;
                 ULONG opcode = PacketWord(reply + 16);
+                ULONG token = PacketWord(reply + 12);
+                if (pendingTokens && opcode == expected) {
+                    for (ULONG slot = 0; slot < J250F_QUEUED_PERIODS; ++slot) {
+                        if (!pendingTokens[slot] || pendingTokens[slot] != token)
+                            continue;
+                        if (size - offset < 16 ||
+                            PacketWord(reply + offset) != PCM_ADDRESS + slot * PCM_PAGE_SIZE ||
+                            PacketWord(reply + offset + 4) || PacketWord(reply + offset + 8) != map ||
+                            PacketWord(reply + offset + 12)) {
+                            J250fAudioTrace(31, size);
+                            if (size - offset >= 4)
+                                J250fAudioTrace(32, PacketWord(reply + offset));
+                            if (size - offset >= 16) {
+                                J250fAudioTrace(33, PacketWord(reply + offset + 8));
+                                J250fAudioTrace(34, PacketWord(reply + offset + 12));
+                            }
+                            return STATUS_DEVICE_PROTOCOL_ERROR;
+                        }
+                        pendingTokens[slot] = 0;
+                        if (token == PacketWord(request + 12))
+                            return STATUS_SUCCESS;
+                        break;
+                    }
+                    continue;
+                }
                 if (opcode == 0x110E8) {
+                    if (token != PacketWord(request + 12)) {
+                        ULONG slot = 0;
+                        if (pendingTokens)
+                            while (slot < J250F_QUEUED_PERIODS && pendingTokens[slot] != token)
+                                ++slot;
+                        if (!pendingTokens || !token || slot == J250F_QUEUED_PERIODS)
+                            continue;
+                    }
                     if (size - offset < 8)
                         return STATUS_DEVICE_PROTOCOL_ERROR;
                     if (PacketWord(reply + offset) != PacketWord(request + 16))
                         continue;
-                    if (PacketWord(reply + offset + 4))
+                    if (PacketWord(reply + offset + 4)) {
+                        J250fAudioTrace(34, PacketWord(reply + offset + 4));
+                        J250fAudioTrace(35, PacketWord(request + 16));
                         return STATUS_DEVICE_PROTOCOL_ERROR;
+                    }
                 }
+                if (token != PacketWord(request + 12))
+                    continue;
                 if (opcode == expected) {
                     *replySize = size;
                     *payload = offset;
@@ -317,6 +379,38 @@ static NTSTATUS Exchange(AUDIO_DEVICE *audio, const UCHAR *request, ULONG length
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
     return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS Exchange(AUDIO_DEVICE *audio, const UCHAR *request, ULONG length,
+                         ULONG expected, UCHAR reply[128], ULONG *replySize, ULONG *payload)
+{
+    NTSTATUS status = SendPacket(audio, request, length);
+    return NT_SUCCESS(status) ?
+        ReceivePacket(audio, request, expected, reply, replySize, payload, NULL, 0) : status;
+}
+
+static NTSTATUS QueuePeriod(AUDIO_DEVICE *audio, J250F_RENDER *render, volatile UCHAR *buffer,
+                            ULONG cursor, ULONG address, ULONG map, ULONG token, UCHAR *request,
+                            BOOLEAN *hasSamples)
+{
+    const volatile SHORT *samples = (const volatile SHORT *)(render->Ring + cursor);
+    volatile SHORT *output = (volatile SHORT *)buffer;
+    ULONG nonzero = 0;
+    for (ULONG i = 0; i < J250F_PERIOD_BYTES / sizeof(SHORT); i += 2) {
+        SHORT mono = (SHORT)(((LONG)samples[i] + samples[i + 1]) / 2);
+        output[i] = output[i + 1] = mono;
+        nonzero |= (USHORT)mono;
+    }
+    *hasSamples = nonzero != 0;
+    __builtin_arm_dmb(0xf);
+    q6_pcm_write(request, 1, 1, token, address, map, J250F_PERIOD_BYTES);
+    return SendPacket(audio, request, Q6_PCM_WRITE_SIZE);
+}
+
+static ULONGLONG RenderTime(VOID)
+{
+    ULONGLONG counter;
+    return KeQueryInterruptTimePrecise(&counter);
 }
 
 static NTSTATUS QueryDsp(AUDIO_DEVICE *audio)
@@ -336,23 +430,30 @@ static NTSTATUS QueryDsp(AUDIO_DEVICE *audio)
     return ready ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
-static NTSTATUS ValidatePlayback(AUDIO_DEVICE *audio)
+static NTSTATUS PlayStream(AUDIO_DEVICE *audio, J250F_RENDER *render)
 {
     UCHAR request[Q6_MI2S_CONFIG_SIZE], reply[128];
     ULONG size, payload, token = 1, map = 0;
     USHORT endpoint = 0xFFFF;
     BOOLEAN stream = FALSE, clock = FALSE, port = FALSE, codecClock = FALSE, pinsSet = FALSE;
+    BOOLEAN timerResolution = FALSE;
     CODEC codec = {0};
     CajonSpeaker speaker = {&codec, CodecRead, CodecWrite, CodecDelay, {0}, 0};
     volatile UCHAR *mux = NULL, *tlmm = NULL;
     ULONG savedPins[6], savedMux[2];
     PHYSICAL_ADDRESS address;
     address.QuadPart = PCM_ADDRESS;
-    PVOID buffer = MmMapIoSpace(address, PCM_PAGE_SIZE, MmNonCached);
+    volatile UCHAR *buffer = MmMapIoSpace(address, PCM_DSP_BYTES, MmNonCached);
     if (!buffer)
         return STATUS_INSUFFICIENT_RESOURCES;
-    RtlZeroMemory(buffer, PCM_PAGE_SIZE);
-    __builtin_arm_dmb(0xf);
+    UCHAR writes[J250F_QUEUED_PERIODS][Q6_PCM_WRITE_SIZE];
+    ULONG pendingTokens[J250F_QUEUED_PERIODS] = {0};
+    ULONG next = render->Position;
+    ULONG pending = 0;
+    ULONG slot = 0;
+    ULONG completed = 0, silent = 0, late = 0;
+    for (ULONG slot = 31; slot <= 35; ++slot)
+        J250fAudioTrace(slot, 0);
 
     q6_pcm_open(request, 1, 1, token++);
     NTSTATUS status = Exchange(audio, request, Q6_PCM_OPEN_SIZE, 0x110E8, reply, &size, &payload);
@@ -411,7 +512,7 @@ static NTSTATUS ValidatePlayback(AUDIO_DEVICE *audio)
     status = Exchange(audio, request, Q6_SPEAKER_ROUTE_SIZE, 0x110E8, reply, &size, &payload);
     if (!NT_SUCCESS(status))
         goto cleanup;
-    q6_pcm_map(request, token++, PCM_ADDRESS, PCM_PAGE_SIZE);
+    q6_pcm_map(request, token++, PCM_ADDRESS, PCM_DSP_BYTES);
     status = Exchange(audio, request, Q6_PCM_MAP_SIZE, 0x10D93, reply, &size, &payload);
     if (!NT_SUCCESS(status))
         goto cleanup;
@@ -427,31 +528,65 @@ static NTSTATUS ValidatePlayback(AUDIO_DEVICE *audio)
         status = STATUS_DEVICE_PROTOCOL_ERROR;
         goto cleanup;
     }
-    // Quiet, fixed-frequency startup test. One 20 ms buffer at 400 Hz.
-    volatile SHORT *samples = buffer;
-    ULONG phase = 0;
-    for (ULONG frame = 0; frame < 960; ++frame) {
-        LONG triangle = phase < 60 ? (LONG)phase : 120 - (LONG)phase;
-        SHORT sample = (SHORT)((triangle - 30) * 55);
-        samples[frame * 2] = samples[frame * 2 + 1] = sample;
-        if (++phase == 120)
-            phase = 0;
-    }
-    __builtin_arm_dmb(0xf);
-    for (ULONG period = 0; period < 50; ++period) {
-        q6_pcm_write(request, 1, 1, token++, PCM_ADDRESS, map, 3840);
-        status = Exchange(audio, request, Q6_PCM_WRITE_SIZE, 0x10D99, reply, &size, &payload);
-        if (!NT_SUCCESS(status))
-            goto cleanup;
-        if (size - payload < 16 || PacketWord(reply + payload) != PCM_ADDRESS ||
-            PacketWord(reply + payload + 4) || PacketWord(reply + payload + 8) != map ||
-            PacketWord(reply + payload + 12)) {
-            status = STATUS_DEVICE_PROTOCOL_ERROR;
-            goto cleanup;
+    ExSetTimerResolution(PCM_TIMER_GRANULARITY, TRUE);
+    timerResolution = TRUE;
+    ULONGLONG deadline = RenderTime() + PCM_PERIOD_TIME;
+    while (KeReadStateEvent(&render->Stop) == 0) {
+        while (pending < RTL_NUMBER_OF(writes)) {
+            ULONG enqueue = (slot + pending) % RTL_NUMBER_OF(writes);
+            ULONG offset = enqueue * PCM_PAGE_SIZE;
+            BOOLEAN hasSamples;
+            pendingTokens[enqueue] = token;
+            status = QueuePeriod(audio, render, buffer + offset, next, PCM_ADDRESS + offset,
+                                 map, token++, writes[enqueue], &hasSamples);
+            if (!NT_SUCCESS(status))
+                goto cleanup;
+            if (!hasSamples)
+                ++silent;
+            next += J250F_PERIOD_BYTES;
+            if (next == render->Size)
+                next = 0;
+            _InterlockedExchange(&render->WritePosition, (LONG)next);
+            ++pending;
         }
+        if (pendingTokens[slot]) {
+            status = ReceivePacket(audio, writes[slot], 0x10D99, reply, &size, &payload,
+                                   pendingTokens, map);
+            if (!NT_SUCCESS(status))
+                goto cleanup;
+        }
+        --pending;
+        ++completed;
+        slot = (slot + 1) % RTL_NUMBER_OF(writes);
+        ULONGLONG now = RenderTime();
+        while (now < deadline) {
+            LARGE_INTEGER remaining;
+            remaining.QuadPart = -(LONGLONG)(deadline - now);
+            if (KeWaitForSingleObject(&render->Stop, Executive, KernelMode, FALSE, &remaining) ==
+                STATUS_SUCCESS)
+                goto cleanup;
+            now = RenderTime();
+        }
+        // Correct small timer overshoots without releasing several periods at once.
+        if (now - deadline > PCM_TIMER_GRANULARITY) {
+            ++late;
+            deadline = now - PCM_TIMER_GRANULARITY;
+        }
+        deadline += PCM_PERIOD_TIME;
+        ULONG cursor = render->Position + J250F_PERIOD_BYTES;
+        if (cursor == render->Size)
+            cursor = 0;
+        _InterlockedExchange(&render->Position, (LONG)cursor);
+        render->PeriodComplete(render->Context, cursor);
     }
 
 cleanup:
+    _InterlockedExchange(&render->WritePosition, render->Position);
+    J250fAudioTrace(28, completed);
+    J250fAudioTrace(29, silent);
+    J250fAudioTrace(30, late);
+    if (timerResolution)
+        ExSetTimerResolution(0, FALSE);
     if (speaker.applied && !cajon_speaker_disable(&speaker) && NT_SUCCESS(status))
         status = STATUS_DEVICE_PROTOCOL_ERROR;
     if (stream) {
@@ -489,137 +624,33 @@ cleanup:
         q6_mi2s_clock(request, token, false);
         Exchange(audio, request, Q6_MI2S_CLOCK_SIZE, 0x110E8, reply, &size, &payload);
     }
-    MmUnmapIoSpace(buffer, PCM_PAGE_SIZE);
+    MmUnmapIoSpace((PVOID)buffer, PCM_DSP_BYTES);
     return status;
 }
 
-static BOOLEAN HasResources(PCM_RESOURCE_LIST resources)
+NTSTATUS J250fRenderPcm(J250F_RENDER *render)
 {
-    BOOLEAN smem = FALSE, doorbell = FALSE;
-    if (!resources)
-        return FALSE;
-    PCM_FULL_RESOURCE_DESCRIPTOR group = resources->List;
-    for (ULONG i = 0; i < resources->Count; ++i) {
-        PCM_PARTIAL_RESOURCE_LIST partial = &group->PartialResourceList;
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR item = partial->PartialDescriptors;
-        for (ULONG j = 0; j < partial->Count; ++j, ++item) {
-            if (item->Type != CmResourceTypeMemory)
-                continue;
-            if (item->u.Memory.Start.QuadPart == SMEM_BASE && item->u.Memory.Length == SMEM_BYTES)
-                smem = TRUE;
-            if (item->u.Memory.Start.QuadPart == ADSP_DOORBELL && item->u.Memory.Length == sizeof(ULONG))
-                doorbell = TRUE;
-        }
-        group = (PCM_FULL_RESOURCE_DESCRIPTOR)item;
-    }
-    return smem && doorbell;
-}
-
-static NTSTATUS Start(AUDIO_DEVICE *audio, PCM_RESOURCE_LIST resources)
-{
-    if (!HasResources(resources))
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    PHYSICAL_ADDRESS address;
-    address.QuadPart = SMEM_BASE;
-    audio->Smem = MmMapIoSpace(address, SMEM_BYTES, MmNonCached);
-    address.QuadPart = ADSP_DOORBELL;
-    audio->Doorbell = MmMapIoSpace(address, sizeof(ULONG), MmNonCached);
+    AUDIO_DEVICE audio = {0};
+    audio.Smem = Map(SMEM_BASE, SMEM_BYTES);
+    audio.Doorbell = (volatile ULONG *)Map(ADSP_DOORBELL, sizeof(ULONG));
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
-    if (audio->Smem && audio->Doorbell) {
+    if (audio.Smem && audio.Doorbell) {
         ITEM *items = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(ITEM) * 512, 'AudJ');
         if (items) {
             RtlZeroMemory(items, sizeof(ITEM) * 512);
-            status = FindChannel(audio, items);
+            status = FindChannel(&audio, items);
             ExFreePoolWithTag(items, 'AudJ');
             if (NT_SUCCESS(status))
-                status = QueryDsp(audio);
+                status = QueryDsp(&audio);
             if (NT_SUCCESS(status))
-                status = ValidatePlayback(audio);
+                status = PlayStream(&audio, render);
         }
     }
-    if (audio->Opened) {
-        SetState(audio, 0);
-        audio->Opened = FALSE;
-    }
-    if (audio->Doorbell) {
-        MmUnmapIoSpace((PVOID)audio->Doorbell, sizeof(ULONG));
-        audio->Doorbell = NULL;
-    }
-    if (audio->Smem) {
-        MmUnmapIoSpace((PVOID)audio->Smem, SMEM_BYTES);
-        audio->Smem = NULL;
-    }
+    if (audio.Opened)
+        SetState(&audio, 0);
+    if (audio.Doorbell)
+        MmUnmapIoSpace((PVOID)audio.Doorbell, sizeof(ULONG));
+    if (audio.Smem)
+        MmUnmapIoSpace((PVOID)audio.Smem, SMEM_BYTES);
     return status;
-}
-
-static NTSTATUS Complete(PIRP irp, NTSTATUS status, ULONG bytes)
-{
-    irp->IoStatus.Status = status;
-    irp->IoStatus.Information = bytes;
-    IoCompleteRequest(irp, IO_NO_INCREMENT);
-    return status;
-}
-
-static NTSTATUS NTAPI Pnp(PDEVICE_OBJECT device, PIRP irp)
-{
-    AUDIO_DEVICE *audio = device->DeviceExtension;
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
-    if (stack->MinorFunction == IRP_MN_START_DEVICE) {
-        if (!IoForwardIrpSynchronously(audio->Lower, irp))
-            return Complete(irp, STATUS_UNSUCCESSFUL, 0);
-        NTSTATUS status = irp->IoStatus.Status;
-        if (NT_SUCCESS(status))
-            status = Start(audio, stack->Parameters.StartDevice.AllocatedResourcesTranslated);
-        return Complete(irp, status, 0);
-    }
-    if (stack->MinorFunction == IRP_MN_REMOVE_DEVICE) {
-        PDEVICE_OBJECT lower = audio->Lower;
-        IoSkipCurrentIrpStackLocation(irp);
-        NTSTATUS status = IoCallDriver(lower, irp);
-        IoDetachDevice(lower);
-        IoDeleteDevice(device);
-        return status;
-    }
-    IoSkipCurrentIrpStackLocation(irp);
-    return IoCallDriver(audio->Lower, irp);
-}
-
-static NTSTATUS NTAPI Power(PDEVICE_OBJECT device, PIRP irp)
-{
-    AUDIO_DEVICE *audio = device->DeviceExtension;
-    IoSkipCurrentIrpStackLocation(irp);
-    return PoCallDriver(audio->Lower, irp);
-}
-
-static VOID NTAPI Unload(PDRIVER_OBJECT driver)
-{
-    UNREFERENCED_PARAMETER(driver);
-}
-
-static NTSTATUS NTAPI AddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
-{
-    PDEVICE_OBJECT device;
-    NTSTATUS status = IoCreateDevice(driver, sizeof(AUDIO_DEVICE), NULL,
-                                     FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &device);
-    if (!NT_SUCCESS(status))
-        return status;
-    AUDIO_DEVICE *audio = device->DeviceExtension;
-    audio->Lower = IoAttachDeviceToDeviceStack(device, pdo);
-    if (!audio->Lower) {
-        IoDeleteDevice(device);
-        return STATUS_NO_SUCH_DEVICE;
-    }
-    device->Flags |= audio->Lower->Flags & DO_POWER_PAGABLE;
-    device->Flags &= ~DO_DEVICE_INITIALIZING;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
-{
-    UNREFERENCED_PARAMETER(registry);
-    driver->DriverExtension->AddDevice = AddDevice;
-    driver->DriverUnload = Unload;
-    driver->MajorFunction[IRP_MJ_PNP] = Pnp;
-    driver->MajorFunction[IRP_MJ_POWER] = Power;
-    return STATUS_SUCCESS;
 }
