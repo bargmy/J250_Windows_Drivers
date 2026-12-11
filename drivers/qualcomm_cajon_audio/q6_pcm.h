@@ -36,6 +36,7 @@ void q6_speaker_open(uint8_t packet[Q6_SPEAKER_OPEN_SIZE], uint32_t token);
 bool q6_speaker_route(uint8_t packet[Q6_SPEAKER_ROUTE_SIZE], uint32_t token,
                       uint8_t session, uint16_t endpoint);
 void q6_mi2s_clock(uint8_t packet[Q6_MI2S_CLOCK_SIZE], uint32_t token, bool enable);
+void q6_codec_clock(uint8_t packet[Q6_MI2S_CLOCK_SIZE], uint32_t token, bool enable);
 void q6_pcm_close(uint8_t packet[Q6_PCM_CLOSE_SIZE], uint32_t token, uint8_t session, uint8_t stream);
 void q6_pcm_unmap(uint8_t packet[Q6_PCM_UNMAP_SIZE], uint32_t token, uint32_t map);
 void q6_speaker_close(uint8_t packet[Q6_PCM_CLOSE_SIZE], uint32_t token, uint16_t endpoint);

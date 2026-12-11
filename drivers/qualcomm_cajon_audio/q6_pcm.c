@@ -203,7 +203,8 @@ void q6_speaker_open(uint8_t packet[Q6_SPEAKER_OPEN_SIZE], uint32_t token)
     put32(packet + 44, 0);
 }
 
-void q6_mi2s_clock(uint8_t packet[Q6_MI2S_CLOCK_SIZE], uint32_t token, bool enable)
+static void set_clock(uint8_t packet[Q6_MI2S_CLOCK_SIZE], uint32_t token,
+                      uint32_t clock_id, uint32_t rate, bool enable)
 {
     command(packet, Q6_MI2S_CLOCK_SIZE, APR_AFE, 0, token, AFE_SET_SERVICE_PARAM);
     put32(packet + 20, 32);
@@ -214,10 +215,20 @@ void q6_mi2s_clock(uint8_t packet[Q6_MI2S_CLOCK_SIZE], uint32_t token, bool enab
     put32(packet + 40, 0x10290);
     put32(packet + 44, 20);
     put32(packet + 48, 1);
-    put32(packet + 52, 0x100);
-    put32(packet + 56, 1536000);
+    put32(packet + 52, clock_id);
+    put32(packet + 56, rate);
     put32(packet + 60, 1);
     put32(packet + 64, enable);
+}
+
+void q6_mi2s_clock(uint8_t packet[Q6_MI2S_CLOCK_SIZE], uint32_t token, bool enable)
+{
+    set_clock(packet, token, 0x100, 1536000, enable);
+}
+
+void q6_codec_clock(uint8_t packet[Q6_MI2S_CLOCK_SIZE], uint32_t token, bool enable)
+{
+    set_clock(packet, token, 0x303, 9600000, enable);
 }
 
 void q6_pcm_close(uint8_t packet[Q6_PCM_CLOSE_SIZE], uint32_t token, uint8_t session, uint8_t stream)

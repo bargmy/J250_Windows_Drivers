@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <wdm.h>
 #include "q6_pcm.h"
+#include "cajon_speaker.h"
 
 _Static_assert(sizeof(IO_STACK_LOCATION) == 0x28, "Windows RT ARM32 IRP stack ABI");
 
@@ -8,8 +9,16 @@ _Static_assert(sizeof(IO_STACK_LOCATION) == 0x28, "Windows RT ARM32 IRP stack AB
 #define SMEM_BYTES 0x100000U
 #define TOC_OFFSET (SMEM_BYTES - 4096U)
 #define ADSP_DOORBELL 0x0B011008U
-#define PCM_ADDRESS 0xD8040000U
+#define PCM_ADDRESS 0xD8042000U
 #define PCM_PAGE_SIZE 4096U
+#define CODEC_DIGITAL 0x0C0F0000U
+#define CODEC_MUX 0x0C051000U
+#define SPMI_MAP 0x0200F800U
+
+typedef struct {
+    volatile UCHAR *digital;
+    volatile UCHAR *spmi[2][2];
+} CODEC;
 
 typedef struct {
     ULONG Offset;
@@ -39,6 +48,90 @@ static USHORT Read16(volatile UCHAR *address)
 static VOID Write32(volatile UCHAR *address, ULONG value)
 {
     *(volatile ULONG *)address = value;
+}
+
+static volatile UCHAR *Map(ULONG address, ULONG size)
+{
+    PHYSICAL_ADDRESS physical;
+    physical.QuadPart = address;
+    return MmMapIoSpace(physical, size, MmNonCached);
+}
+
+static bool CodecTransfer(CODEC *codec, uint16_t reg, uint8_t *value, bool write)
+{
+    if (reg >= 0x200) {
+        volatile UCHAR *address = codec->digital + reg - 0x200;
+        if (write)
+            Write32(address, *value);
+        else
+            *value = (uint8_t)Read32(address);
+        return true;
+    }
+    volatile UCHAR *base = codec->spmi[reg >> 8][write];
+    if (write)
+        Write32(base + 16, *value);
+    Write32(base + 4, 0);
+    Write32(base, (write ? 0 : 1U << 27) | ((reg & 255U) << 4));
+    for (ULONG i = 0; i < 4096; ++i) {
+        ULONG status = Read32(base + 8);
+        if (!status)
+            continue;
+        if (status != 1)
+            return false;
+        if (!write)
+            *value = (uint8_t)Read32(base + 24);
+        return true;
+    }
+    return false;
+}
+
+static bool CodecRead(void *context, uint16_t reg, uint8_t *value)
+{
+    return CodecTransfer(context, reg, value, false);
+}
+
+static bool CodecWrite(void *context, uint16_t reg, uint8_t value)
+{
+    return CodecTransfer(context, reg, &value, true);
+}
+
+static void CodecDelay(void *context, unsigned microseconds)
+{
+    UNREFERENCED_PARAMETER(context);
+    LARGE_INTEGER delay;
+    delay.QuadPart = -(LONGLONG)microseconds * 10;
+    KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
+
+static BOOLEAN MapCodec(CODEC *codec)
+{
+    volatile UCHAR *table = Map(SPMI_MAP, 1024);
+    if (!table)
+        return FALSE;
+    for (ULONG channel = 0; channel < 256; ++channel) {
+        ULONG peripheral = (Read32(table + channel * 4) >> 8) & 0xFFF;
+        if (peripheral != 0x1F0 && peripheral != 0x1F1)
+            continue;
+        ULONG index = peripheral - 0x1F0;
+        if (!codec->spmi[index][0]) {
+            codec->spmi[index][0] = Map(0x02C00000U + channel * 0x8000U, 32);
+            codec->spmi[index][1] = Map(0x02400000U + channel * 0x8000U, 32);
+        }
+    }
+    MmUnmapIoSpace((PVOID)table, 1024);
+    codec->digital = Map(CODEC_DIGITAL, 1024);
+    return codec->digital && codec->spmi[0][0] && codec->spmi[0][1] &&
+           codec->spmi[1][0] && codec->spmi[1][1];
+}
+
+static VOID UnmapCodec(CODEC *codec)
+{
+    for (ULONG i = 0; i < 2; ++i)
+        for (ULONG j = 0; j < 2; ++j)
+            if (codec->spmi[i][j])
+                MmUnmapIoSpace((PVOID)codec->spmi[i][j], 32);
+    if (codec->digital)
+        MmUnmapIoSpace((PVOID)codec->digital, 1024);
 }
 
 static VOID Notify(AUDIO_DEVICE *audio)
@@ -248,7 +341,11 @@ static NTSTATUS ValidatePlayback(AUDIO_DEVICE *audio)
     UCHAR request[Q6_MI2S_CONFIG_SIZE], reply[128];
     ULONG size, payload, token = 1, map = 0;
     USHORT endpoint = 0xFFFF;
-    BOOLEAN stream = FALSE, clock = FALSE, port = FALSE;
+    BOOLEAN stream = FALSE, clock = FALSE, port = FALSE, codecClock = FALSE, pinsSet = FALSE;
+    CODEC codec = {0};
+    CajonSpeaker speaker = {&codec, CodecRead, CodecWrite, CodecDelay, {0}, 0};
+    volatile UCHAR *mux = NULL, *tlmm = NULL;
+    ULONG savedPins[6], savedMux[2];
     PHYSICAL_ADDRESS address;
     address.QuadPart = PCM_ADDRESS;
     PVOID buffer = MmMapIoSpace(address, PCM_PAGE_SIZE, MmNonCached);
@@ -271,6 +368,27 @@ static NTSTATUS ValidatePlayback(AUDIO_DEVICE *audio)
     if (!NT_SUCCESS(status))
         goto cleanup;
     clock = TRUE;
+    q6_codec_clock(request, token++, true);
+    status = Exchange(audio, request, Q6_MI2S_CLOCK_SIZE, 0x110E8, reply, &size, &payload);
+    if (!NT_SUCCESS(status))
+        goto cleanup;
+    codecClock = TRUE;
+    mux = Map(CODEC_MUX, 8);
+    tlmm = Map(0x01045000, 0x6000);
+    if (!mux || !tlmm || !MapCodec(&codec)) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto cleanup;
+    }
+    savedMux[0] = Read32(mux);
+    savedMux[1] = Read32(mux + 4);
+    Write32(mux, savedMux[0] | 0x200000);
+    Write32(mux + 4, savedMux[1] | 0x10000);
+    for (ULONG pin = 0; pin < 6; ++pin) {
+        volatile UCHAR *config = tlmm + pin * 4096;
+        savedPins[pin] = Read32(config);
+        Write32(config, (savedPins[pin] & ~0x3FFU) | (pin < 4 ? 0xC9 : 0xC5));
+    }
+    pinsSet = TRUE;
     q6_mi2s_config(request, token++);
     status = Exchange(audio, request, Q6_MI2S_CONFIG_SIZE, 0x110E8, reply, &size, &payload);
     if (!NT_SUCCESS(status))
@@ -305,14 +423,37 @@ static NTSTATUS ValidatePlayback(AUDIO_DEVICE *audio)
     status = Exchange(audio, request, Q6_PCM_RUN_SIZE, 0x110E8, reply, &size, &payload);
     if (!NT_SUCCESS(status))
         goto cleanup;
-    q6_pcm_write(request, 1, 1, token++, PCM_ADDRESS, map, 3840);
-    status = Exchange(audio, request, Q6_PCM_WRITE_SIZE, 0x10D99, reply, &size, &payload);
-    if (NT_SUCCESS(status) && (size - payload < 16 || PacketWord(reply + payload) != PCM_ADDRESS ||
-        PacketWord(reply + payload + 4) || PacketWord(reply + payload + 8) != map ||
-        PacketWord(reply + payload + 12)))
+    if (!cajon_speaker_enable(&speaker)) {
         status = STATUS_DEVICE_PROTOCOL_ERROR;
+        goto cleanup;
+    }
+    // Quiet, fixed-frequency startup test. One 20 ms buffer at 400 Hz.
+    volatile SHORT *samples = buffer;
+    ULONG phase = 0;
+    for (ULONG frame = 0; frame < 960; ++frame) {
+        LONG triangle = phase < 60 ? (LONG)phase : 120 - (LONG)phase;
+        SHORT sample = (SHORT)((triangle - 30) * 55);
+        samples[frame * 2] = samples[frame * 2 + 1] = sample;
+        if (++phase == 120)
+            phase = 0;
+    }
+    __builtin_arm_dmb(0xf);
+    for (ULONG period = 0; period < 50; ++period) {
+        q6_pcm_write(request, 1, 1, token++, PCM_ADDRESS, map, 3840);
+        status = Exchange(audio, request, Q6_PCM_WRITE_SIZE, 0x10D99, reply, &size, &payload);
+        if (!NT_SUCCESS(status))
+            goto cleanup;
+        if (size - payload < 16 || PacketWord(reply + payload) != PCM_ADDRESS ||
+            PacketWord(reply + payload + 4) || PacketWord(reply + payload + 8) != map ||
+            PacketWord(reply + payload + 12)) {
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+            goto cleanup;
+        }
+    }
 
 cleanup:
+    if (speaker.applied && !cajon_speaker_disable(&speaker) && NT_SUCCESS(status))
+        status = STATUS_DEVICE_PROTOCOL_ERROR;
     if (stream) {
         q6_pcm_close(request, token++, 1, 1);
         Exchange(audio, request, Q6_PCM_CLOSE_SIZE, 0x110E8, reply, &size, &payload);
@@ -328,6 +469,21 @@ cleanup:
     if (map) {
         q6_pcm_unmap(request, token++, map);
         Exchange(audio, request, Q6_PCM_UNMAP_SIZE, 0x110E8, reply, &size, &payload);
+    }
+    UnmapCodec(&codec);
+    if (pinsSet) {
+        for (ULONG pin = 0; pin < 6; ++pin)
+            Write32(tlmm + pin * 4096, savedPins[pin]);
+        Write32(mux, savedMux[0]);
+        Write32(mux + 4, savedMux[1]);
+    }
+    if (tlmm)
+        MmUnmapIoSpace((PVOID)tlmm, 0x6000);
+    if (mux)
+        MmUnmapIoSpace((PVOID)mux, 8);
+    if (codecClock) {
+        q6_codec_clock(request, token++, false);
+        Exchange(audio, request, Q6_MI2S_CLOCK_SIZE, 0x110E8, reply, &size, &payload);
     }
     if (clock) {
         q6_mi2s_clock(request, token, false);
