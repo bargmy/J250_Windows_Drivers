@@ -6,7 +6,7 @@ Signature   = "$WINDOWS NT$"
 Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ManufacturerName%
-DriverVer   = 12/10/2026,1.0.0.0
+DriverVer   = 12/10/2026,1.5.0.0
 CatalogFile = ist3038h_touch.cat
 
 [DestinationDirs]
@@ -41,7 +41,7 @@ ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %12%\ist3038h_touch.sys
 
 [Strings]
-ManufacturerName = "J250F Windows RT"
-DiskName         = "J250F Touchscreen Driver Disk"
-DeviceDesc       = "Imagis IST3038H Touchscreen (Standalone)"
-ServiceDesc      = "Imagis IST3038H HID Minidriver"
+ManufacturerName = "HienoB"
+DiskName         = "Imagis IST3038H Touchscreen"
+DeviceDesc       = "Imagis IST3038H Touchscreen"
+ServiceDesc      = "Imagis IST3038H Touchscreen"

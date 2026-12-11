@@ -1,19 +1,11 @@
-# Imagis IST3038H Standalone Touch Driver (`ACPI\IST3038`)
+# Imagis IST3038H Touchscreen
 
-Standalone Windows RT 8.1 ARM32 WDM HID minidriver (`HidRegisterMinidriver`) for the Samsung Galaxy J2 Pro (`SM-J250F`).
-It accesses MSM8917 TLMM MMIO (`0x01000000`) directly so no separate `tlmm_gpio` or `qup_i2c` driver is required.
+HienoB Windows RT 8.1 ARM32 HID driver for the Samsung Galaxy J2 Pro. The device binds to ACPI\IST3038 and reports native touch input. Version 1.5 adds an interrupt latch for quick taps and preserves contact through hold and drag.
 
-## Hardware Mapping
-- **I²C3 (bit-banged):** TLMM GPIO 10 (SDA), GPIO 11 (SCL), 7-bit address `0x50`
-- **Interrupt:** TLMM GPIO 65 (active-low)
-- **Power:** TLMM GPIO 91 (active-high)
-- **Panel resolution:** 540 × 960
+## Install
 
-## Building (Windows Driver Kit 8.1 / 10, ARM)
-Compile `ist3038h_touch.c` for `ARM` (`NTarm`) linking against `hidclass.lib` and `ntoskrnl.lib`, then test-sign `ist3038h_touch.sys` and `ist3038h_touch.cat`.
+Extract Imagis-IST3038H-Touchscreen-1.5.zip and run Install-Touchscreen.cmd as administrator with Windows test signing enabled. The ZIP contains the test-signed SYS, INF, catalog, and test certificate.
 
-## Installing
-Enable test-signing (`bcdedit /set testsigning on`) and inject into the WIM/image with:
-```bat
-dism /Image:<mount_or_wim> /Add-Driver /Driver:ist3038h_touch.inf /ForceUnsigned
-```
+## Hardware
+
+The driver uses the IST3038H at I2C address 0x50, with GPIO 10 for SDA, GPIO 11 for SCL, GPIO 65 for interrupt, and GPIO 91 for power. The panel resolution is 540 x 960.

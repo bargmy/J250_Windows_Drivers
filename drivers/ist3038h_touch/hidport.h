@@ -1,7 +1,7 @@
 #ifndef _HIDPORT_H_
 #define _HIDPORT_H_
 
-#include <pshpack1.h>
+#pragma pack(push, 1)
 typedef struct _HID_DESCRIPTOR {
     UCHAR  bLength;
     UCHAR  bDescriptorType;
@@ -13,7 +13,7 @@ typedef struct _HID_DESCRIPTOR {
         USHORT wReportLength;
     } DescriptorList[1];
 } HID_DESCRIPTOR, *PHID_DESCRIPTOR;
-#include <poppack.h>
+#pragma pack(pop)
 
 typedef struct _HID_DEVICE_ATTRIBUTES {
     ULONG  Size;
@@ -48,5 +48,15 @@ typedef struct _HID_MINIDRIVER_REGISTRATION {
 #define IOCTL_HID_GET_DEVICE_ATTRIBUTES   CTL_CODE(FILE_DEVICE_KEYBOARD, 9, METHOD_NEITHER, FILE_ANY_ACCESS)
 
 NTSTATUS NTAPI HidRegisterMinidriver(IN PHID_MINIDRIVER_REGISTRATION MinidriverRegistration);
+
+#define IOCTL_HID_ACTIVATE_DEVICE CTL_CODE(FILE_DEVICE_KEYBOARD, 7, METHOD_NEITHER, FILE_ANY_ACCESS)
+#define IOCTL_HID_DEACTIVATE_DEVICE CTL_CODE(FILE_DEVICE_KEYBOARD, 8, METHOD_NEITHER, FILE_ANY_ACCESS)
+#define IOCTL_HID_GET_FEATURE CTL_CODE(FILE_DEVICE_KEYBOARD, 100, METHOD_OUT_DIRECT, FILE_ANY_ACCESS)
+
+typedef struct _HID_XFER_PACKET {
+    PUCHAR reportBuffer;
+    ULONG reportBufferLen;
+    UCHAR reportId;
+} HID_XFER_PACKET, *PHID_XFER_PACKET;
 
 #endif
