@@ -1,0 +1,74 @@
+; SPDX-License-Identifier: GPL-3.0-only
+; Requires the matching revision-7 UEFI handoff and HNBW0001 ACPI device.
+; This experimental HID is local to this port, not a registered vendor ID.
+[Version]
+Signature = "$Windows NT$"
+Class = Net
+ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider = %Provider%
+DriverVer = 12/12/2026,0.0.0.240
+CatalogFile = J250fWifi.cat
+
+[Manufacturer]
+%Provider% = Models,NTarm.6.3
+
+[Models.NTarm.6.3]
+%DeviceName% = J250fWifi.Install, ACPI\HNBW0001
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[J250fWifi.Install.NT]
+Characteristics = 0x84
+BusType = 15
+*IfType = 71
+*MediaType = 16
+*PhysicalMediaType = 9
+CopyFiles = DriverCopy
+AddReg = NetworkSettings
+
+[J250fWifi.Install.NT.Services]
+AddService = J250fWifi,0x00000002,ServiceInstall
+
+[ServiceInstall]
+DisplayName = %ServiceName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\J250fWifi.sys
+LoadOrderGroup = NDIS
+
+[NetworkSettings]
+HKR,Ndi,Service,0,"J250fWifi"
+HKR,Ndi\Interfaces,UpperRange,0,"ndis5"
+HKR,Ndi\Interfaces,LowerRange,0,"wlan"
+; Set-J250fWifiAddress.ps1 writes a unique per-device NetworkAddress before
+; the first successful start. There is deliberately no shared default MAC.
+HKR,Ndi\Params\NetworkAddress,ParamDesc,0,%AddressName%
+HKR,Ndi\Params\NetworkAddress,type,0,"edit"
+HKR,Ndi\Params\NetworkAddress,LimitText,0,"12"
+HKR,Ndi\Params\NetworkAddress,Optional,0,"1"
+
+[DestinationDirs]
+DriverCopy = 12
+
+[DriverCopy]
+J250fWifi.sys
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+J250fWifi.sys = 1
+
+[Strings]
+Provider = "HienoB"
+DeviceName = "Qualcomm WCN3610 Wi-Fi"
+ServiceName = "J250F WCN3610 NDIS 6.40 Wi-Fi"
+DiskName = "J250F Native Wi-Fi build 240"
+AddressName = "Unique network address"
+
+
+
+
+
