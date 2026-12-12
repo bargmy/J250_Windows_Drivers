@@ -6,7 +6,7 @@ Signature = "$Windows NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %Provider%
-DriverVer = 12/12/2026,0.0.0.240
+DriverVer = 12/12/2026,0.0.0.241
 CatalogFile = J250fWifi.cat
 
 [Manufacturer]
@@ -65,10 +65,5 @@ J250fWifi.sys = 1
 Provider = "HienoB"
 DeviceName = "Qualcomm WCN3610 Wi-Fi"
 ServiceName = "J250F WCN3610 NDIS 6.40 Wi-Fi"
-DiskName = "J250F Native Wi-Fi build 240"
+DiskName = "J250F Native Wi-Fi build 241"
 AddressName = "Unique network address"
-
-
-
-
-

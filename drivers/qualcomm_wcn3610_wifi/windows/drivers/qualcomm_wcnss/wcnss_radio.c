@@ -32,7 +32,7 @@ struct wcnss_radio {
     uint8_t receive_snapshot[WCNSS_DMA_STRIDE];
     uint8_t receive_frame[WCNSS_RADIO_MAX_FRAME];
     size_t reply_bytes;
-    uint64_t deadline,last_clock;
+    uint64_t deadline,last_clock,last_tx_ms;
     uint32_t avoided_channels,commands,received,transmitted,dropped,budget_ticks;
     uint32_t last_request,last_reply,firmware_status,scan_mask,last_channel;
     int initialized,consumed,mac_started,self_created,self_configured,bss_created,associated;
@@ -61,7 +61,7 @@ static void record(struct wcnss_radio *r,unsigned stage,int result)
     p[12]=(uint32_t)r->last_error;p[13]=r->avoided_channels;
     p[14]=r->bss_created?r->bss.bss_index:255;
     p[15]=r->self_created?r->self.station_index:255;
-    p[16]=240;p[17]=r->last_request;p[18]=r->last_reply;p[19]=r->firmware_status;
+    p[16]=241;p[17]=r->last_request;p[18]=r->last_reply;p[19]=r->firmware_status;
     p[20]=r->last_channel;p[21]=r->scan_mask;p[22]=(uint32_t)r->dma.failed;
     p[23]=(uint32_t)r->dma.tx[0].pending;p[24]=(uint32_t)r->dma.tx[1].pending;
     r->report[244] = r->dma.error_mask;
@@ -594,7 +594,10 @@ int wcnss_radio_join(struct wcnss_radio *r,const struct wcnss_radio_join *reques
     rc=prima(r,wcnss_prima_link_state(r->command,sizeof(r->command),r->profile,
             r->station.profile.bssid,r->mac,WCNSS_PRIMA_LINK_POSTASSOC),&response);
     if(!rc&&!r->disconnect_pending&&r->station.phase==STATION_ASSOCIATED&&
-       !(r->avoided_channels&(1u<<channel)))r->associated=1;
+       !(r->avoided_channels&(1u<<channel))) {
+        r->associated=1;
+        r->last_tx_ms=now(r);
+    }
     else if(!rc)rc=RADIO_REJECTED;
 done:
     if(rc&&!r->poisoned) {
@@ -688,7 +691,7 @@ int wcnss_radio_send(struct wcnss_radio *r,const uint8_t *frame,size_t bytes,
     fields.route=is_eapol?5:25;
     if(!wcnss_prima_tx_bd(bd,sizeof(bd),r->profile,&fields))return RADIO_BAD;
     int rc=wcnss_dma_send(&r->dma,0,bd,frame,bytes,token);
-    if(!rc)increment(&r->transmitted);
+    if(!rc){increment(&r->transmitted);r->last_tx_ms=now(r);}
     return rc==0?RADIO_OK:rc==1?RADIO_NO_SPACE:RADIO_IO;
 }
 static void dma_receive(void *context,const uint8_t *buffer,size_t bytes,
@@ -772,6 +775,30 @@ static void dma_receive(void *context,const uint8_t *buffer,size_t bytes,
 drop:
     increment(&r->dropped);
 }
+/* Keep an idle STA present at the AP. A legacy Null Data frame carries
+ * no MSDU. PM stays clear, and DXE owns its copy until completion. */
+static void idle_keepalive(struct wcnss_radio *r)
+{
+    uint64_t tick=now(r);
+    if(tick<r->last_tx_ms||tick-r->last_tx_ms<20000||r->dma.tx[0].pending||
+       r->dma.tx[1].pending||r->stopping||
+       (r->ops.cancelled&&r->ops.cancelled(r->ops.context)))return;
+    if(r->station.profile.auth==RADIO_AUTH_RSNA_PSK&&
+       !wcnss_security_key_active(&r->security,1,0))return;
+    uint8_t frame[24]={0x48,1},bd[WCNSS_PRIMA_TX_BD_BYTES];
+    memcpy(frame+4,r->station.profile.bssid,6);
+    memcpy(frame+10,r->mac,6);
+    memcpy(frame+16,r->station.profile.bssid,6);
+    struct wcnss_prima_tx_bd fields={0};
+    fields.mpdu_length=sizeof(frame);fields.header_length=24;
+    fields.station_index=r->bss.station_index;fields.dpu_index=r->bss.dpu_index;
+    fields.dpu_signature=r->bss.signature;fields.queue=8;
+    fields.sequence_mode=1;fields.no_encrypt=1;fields.route=25;
+    r->last_tx_ms=tick;
+    if(wcnss_prima_tx_bd(bd,sizeof(bd),r->profile,&fields)&&
+       !wcnss_dma_send(&r->dma,0,bd,frame,sizeof(frame),INTERNAL_TOKEN))
+        r->report[255]++;
+}
 int wcnss_radio_poll(struct wcnss_radio *r)
 {
     if(!ready(r))return RADIO_NOT_READY;
@@ -785,9 +812,13 @@ int wcnss_radio_poll(struct wcnss_radio *r)
         int rc=set_deadline(r,3000);
         if(!rc)rc=disconnect_core(r,reason,0);
         r->busy=0;r->ignore_cancel=0;
-        if(was_associated)r->ops.disconnected(r->ops.context,reason);
+        if(was_associated) {
+            if(!rc)wcnss_radio_flush_bss(r);
+            record(r,31,rc);
+            r->ops.disconnected(r->ops.context,reason);
+        }
         if(rc)return rc;
-    }
+    } else if(r->associated)idle_keepalive(r);
     return RADIO_OK;
 }
 int wcnss_radio_stop(struct wcnss_radio *r)

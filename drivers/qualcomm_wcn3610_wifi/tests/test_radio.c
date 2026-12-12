@@ -668,7 +668,9 @@ static void test_join_rejection_and_unsolicited_loss(void)
     m->association_rejection=0;assert(join_ap(m,&a)==RADIO_OK);
     simple_reply(m,50,9);assert(wcnss_radio_poll(m->radio)==RADIO_OK);
     assert(m->disconnected==1&&m->disconnect_reason==4);
+    assert(wcnss_radio_bss(m->radio)->count==0);
     assert(wcnss_radio_poll(m->radio)==RADIO_OK&&m->disconnected==1);
+    assert(scan_channel(m,2000)==RADIO_OK&&join_ap(m,&a)==RADIO_OK);
     stop_and_destroy(m);
 
     m=start(0);connect_ap(m);
@@ -754,8 +756,25 @@ static void test_handoff_and_emergency_stop(void)
     assert(wcnss_radio_stop(m->radio)==RADIO_OK&&wcnss_radio_dma_quiescent(m->radio));
     assert(m->now-begin<=2000&&wcnss_radio_restart(m->radio)==RADIO_RESET_REQUIRED);destroy(m);
 }
+static void test_idle(void)
+{
+    struct machine *m=start(0);connect_ap(m);
+    m->now+=19999;
+    assert(wcnss_radio_poll(m->radio)==RADIO_OK&&!m->tx_data);
+    ++m->now;
+    assert(wcnss_radio_poll(m->radio)==RADIO_OK&&m->tx_data==1);
+    assert(m->last_frame_bytes==24&&m->last_frame[0]==0x48&&m->last_frame[1]==1);
+    assert(!memcmp(m->last_frame+4,ap_mac,6)&&!memcmp(m->last_frame+10,own_mac,6));
+    assert(!memcmp(m->last_frame+16,ap_mac,6));
+    assert(wcnss_radio_poll(m->radio)==RADIO_OK&&!m->completed&&m->tx_data==1);
+    stop_and_destroy(m);
+    m=start(1);connect_ap(m);m->now+=30000;
+    assert(wcnss_radio_poll(m->radio)==RADIO_OK&&!m->tx_data);
+    stop_and_destroy(m);
+}
 int main(void)
 {
+    test_idle();
     test_open_and_restart();
     test_ccmp_keys_and_replay();
     test_receive_context_binding();

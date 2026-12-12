@@ -1,6 +1,6 @@
 # Qualcomm WCN3610 Wi-Fi for Samsung J250F
 
-Build 240 is an experimental NDIS 6.40 Native Wi-Fi miniport for Windows RT 8.1 ARM32. On the J250F it scanned, joined a WPA2-Personal network and passed an internet ping. This tests one device and network. Reconnection after restart still needs testing.
+Build 241 is an experimental NDIS 6.40 Native Wi-Fi miniport for Windows RT 8.1 ARM32. On the J250F it scanned, joined a WPA2-Personal network and passed an internet ping. This tests one device and network. Reconnection after restart still needs testing.
 
 ## Requirements
 
@@ -8,14 +8,16 @@ Use a matching [Project Mu build](https://github.com/bargmy/kernel_samsung_msm89
 
 ## Installation
 
-The [tested ZIP](Qualcomm-WCN3610-WiFi-240.zip) contains the test-signed SYS, catalog, INF and upgrade script. The target must already accept the development signature.
+The [tested ZIP](Qualcomm-WCN3610-WiFi-241.zip) contains the test-signed SYS, catalog, INF and upgrade script. The target must already accept the development signature.
 
-- For an existing J250F installation with adapter instance 0000 and a configured NetworkAddress, extract the ZIP, run Install-WiFi-240.cmd as administrator and restart Windows.
+- For an existing J250F installation with adapter instance 0000 and a configured NetworkAddress, extract the ZIP, run Install-WiFi-241.cmd as administrator and restart Windows.
 - For a first installation, install J250fWifi.inf through Device Manager, then run [Set-J250fWifiAddress.ps1](windows/ndis/Set-J250fWifiAddress.ps1) as administrator before restarting. The driver requires a unique unicast address. A missing address can produce Code 10.
 
 ## Development
 
-Build 240 updates the BSS and local station separately. It allows up to three requests per authentication or association step when a reply goes missing. Explicit rejections end the attempt.
+The signed package and radio diagnostics identify build 241. The miniport initialization log and NDIS minor version still show 240 in this build. Use the installed INF version 0.0.0.241 to identify it.
+
+Build 241 sends a null data frame after 20 seconds without outgoing traffic and clears stale scan results after peer loss. It updates the BSS and local station separately. It allows up to three requests per authentication or association step when a reply goes missing. Explicit rejections end the attempt.
 
 Run from this directory with Python 3, Clang, LLD, the Windows 8.1 WDK and your own ARM32 RT 8.1 reference binaries.
 
