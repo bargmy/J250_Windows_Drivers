@@ -1,4 +1,4 @@
-; Development template only. No feature level advertised yet.
+; Development build. Experimental 9_1 shell trial. Incomplete.
 ; J250F experimental GPU-assisted presentation for Windows RT 8.1 ARM32.
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
 [Version]
@@ -6,7 +6,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/13/2026,0.2.38.47
+DriverVer=12/13/2026,0.2.38.60
 CatalogFile=J250fRender.cat
 PnpLockdown=1
 

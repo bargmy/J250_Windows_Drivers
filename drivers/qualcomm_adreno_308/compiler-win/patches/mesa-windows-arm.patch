@@ -1,0 +1,266 @@
+--- a/src/util/u_atomic.h
++++ b/src/util/u_atomic.h
+@@ -22,6 +22,8 @@
+  */
+ #if defined(__sun)
+ #define PIPE_ATOMIC_OS_SOLARIS
++#elif defined(__clang__) && defined(USE_GCC_ATOMIC_BUILTINS)
++#define PIPE_ATOMIC_GCC_INTRINSIC
+ #elif defined(_MSC_VER)
+ #define PIPE_ATOMIC_MSVC_INTRINSIC
+ #elif defined(__GNUC__)
+--- a/src/util/os_file.c
++++ b/src/util/os_file.c
+@@ -143,8 +143,13 @@
+    /* Pre-allocate a buffer at least the size of the file if we can read
+     * that information.
+     */
++#if DETECT_OS_WINDOWS
++   struct _stat64 stat;
++   if (_fstat64(fd, &stat) == 0)
++#else
+    struct stat stat;
+    if (fstat(fd, &stat) == 0)
++#endif
+       len += stat.st_size;
+ 
+    char *buf = malloc(len);
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -30,6 +30,7 @@
+ void
+ ir3_disk_cache_init(struct ir3_compiler *compiler)
+ {
++#ifdef ENABLE_SHADER_CACHE
+    if (ir3_shader_debug & IR3_DBG_NOCACHE)
+       return;
+ 
+@@ -46,6 +47,10 @@
+ 
+    uint64_t driver_flags = ir3_shader_debug;
+    compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
++#else
++   /* No ELF build-id dependency in an explicitly cache-disabled build. */
++   (void)compiler;
++#endif
+ }
+ 
+ void
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -11,6 +11,7 @@
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+ #include "util/u_string.h"
++#include "util/memstream.h"
+ 
+ #include "drm/freedreno_drmif.h"
+ 
+@@ -208,7 +209,9 @@
+       if (v->disasm_info.write_disasm) {
+          char *stream_data = NULL;
+          size_t stream_size = 0;
+-         FILE *stream = open_memstream(&stream_data, &stream_size);
++         struct u_memstream mem;
++         if (u_memstream_open(&mem, &stream_data, &stream_size)) {
++         FILE *stream = u_memstream_get(&mem);
+ 
+          fprintf(stream,
+                  "Native code%s for unnamed %s shader %s with sha1 %s:\n",
+@@ -216,18 +219,21 @@
+                  v->name, sha1buf);
+          ir3_shader_disasm(v, v->bin, stream);
+ 
+-         fclose(stream);
++         u_memstream_close(&mem);
+ 
+          v->disasm_info.disasm = ralloc_size(v, stream_size + 1);
+          memcpy(v->disasm_info.disasm, stream_data, stream_size);
+          v->disasm_info.disasm[stream_size] = 0;
+          free(stream_data);
++         }
+       }
+ 
+       if (dbg_enabled || shader_overridden) {
+          char *stream_data = NULL;
+          size_t stream_size = 0;
+-         FILE *stream = open_memstream(&stream_data, &stream_size);
++         struct u_memstream mem;
++         if (u_memstream_open(&mem, &stream_data, &stream_size)) {
++         FILE *stream = u_memstream_get(&mem);
+ 
+          fprintf(stream,
+                  "Native code%s for unnamed %s shader %s with sha1 %s:\n",
+@@ -236,10 +242,11 @@
+          if (v->type == MESA_SHADER_FRAGMENT)
+             fprintf(stream, "SIMD0\n");
+          ir3_shader_disasm(v, v->bin, stream);
+-         fclose(stream);
++         u_memstream_close(&mem);
+ 
+          mesa_log_multiline(MESA_LOG_INFO, stream_data);
+          free(stream_data);
++         }
+       }
+    }
+ 
+--- a/src/compiler/isaspec/isaspec_decode_impl.c
++++ b/src/compiler/isaspec/isaspec_decode_impl.c
+@@ -40,6 +40,7 @@
+ #include "util/ralloc.h"
+ #include "util/u_debug.h"
+ #include "util/u_math.h"
++#include "util/u_string.h"
+ 
+ #include "isa.h"
+ 
+--- a/src/compiler/shader_info.h
++++ b/src/compiler/shader_info.h
+@@ -282,7 +282,7 @@
+     * Arrangement of invocations used to calculate derivatives in
+     * compute/task/mesh shaders.  From KHR_compute_shader_derivatives.
+     */
+-   enum gl_derivative_group derivative_group:2;
++   unsigned derivative_group:2; /* enum gl_derivative_group; unsigned bit field */
+ 
+    union {
+       struct {
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -424,7 +424,7 @@
+          unsigned d    : 3; /* for ldc, component offset */
+          bool typed    : 1;
+          unsigned base : 3;
+-         ir3_shfl_mode shfl_mode : 3;
++         unsigned shfl_mode : 3; /* ir3_shfl_mode; Windows enums are signed */
+       } cat6;
+       struct {
+          unsigned w : 1; /* write */
+--- a/src/c11/impl/threads_win32.c
++++ b/src/c11/impl/threads_win32.c
+@@ -368,6 +368,9 @@
+ thrd_exit(int res)
+ {
+     _endthreadex((unsigned)res);
++#if defined(__clang__)
++    __builtin_unreachable(); /* the legacy CRT declaration lacks noreturn */
++#endif
+ }
+ 
+ // 7.25.5.6
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -126,9 +126,15 @@
+ {
+    struct ir3_compiler *compiler = rzalloc(NULL, struct ir3_compiler);
+ 
++#if defined(J250_STANDALONE_COMPILER)
++   /* Runtime compilation must never load an environment-selected native shader. */
++   ir3_shader_debug = 0;
++   ir3_shader_override_path = NULL;
++#else
+    ir3_shader_debug = debug_get_option_ir3_shader_debug();
+    ir3_shader_override_path =
+       __normal_user() ? debug_get_option_ir3_shader_override_path() : NULL;
++#endif
+ 
+    if (ir3_shader_override_path) {
+       ir3_shader_debug |= IR3_DBG_NOCACHE;
+--- a/src/freedreno/ir3/instr-a3xx.h
++++ b/src/freedreno/ir3/instr-a3xx.h
+@@ -14,8 +14,13 @@
+ #include <stdio.h>
+ 
+ /* clang-format off */
++#ifdef _WIN32
++void ir3_assert_handler(const char *expr, const char *file, int line,
++                        const char *func) __attribute__((__noreturn__));
++#else
+ void ir3_assert_handler(const char *expr, const char *file, int line,
+                         const char *func) __attribute__((weak)) __attribute__((__noreturn__));
++#endif
+ /* clang-format on */
+ 
+ /* A wrapper for assert() that allows overriding handling of a failed
+--- a/src/util/strtod.c
++++ b/src/util/strtod.c
+@@ -36,6 +36,28 @@
+ #include "strtod.h"
+ #include "util/u_call_once.h"
+ 
++#ifdef _WIN32
++#include <locale.h>
++static _locale_t windows_c_locale;
++static void windows_c_locale_fini(void)
++{
++   _free_locale(windows_c_locale);
++   windows_c_locale = NULL;
++}
++static void windows_c_locale_init(void)
++{
++   windows_c_locale = _create_locale(LC_NUMERIC, "C");
++   if (windows_c_locale)
++      atexit(windows_c_locale_fini);
++}
++static _locale_t windows_get_c_locale(void)
++{
++   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
++   util_call_once(&once, windows_c_locale_init);
++   return windows_c_locale;
++}
++#endif
++
+ #if defined(_GNU_SOURCE) && defined(HAVE_STRTOD_L)
+ 
+ static locale_t loc;
+@@ -70,7 +92,14 @@
+ double
+ _mesa_strtod(const char *s, char **end)
+ {
+-#if defined(_GNU_SOURCE) && defined(HAVE_STRTOD_L)
++#if defined(_WIN32)
++   _locale_t locale = windows_get_c_locale();
++   if (!locale) {
++      if (end) *end = (char *)s;
++      return 0.0;
++   }
++   return _strtod_l(s, end, locale);
++#elif defined(_GNU_SOURCE) && defined(HAVE_STRTOD_L)
+    return strtod_l(s, end, _mesa_get_locale());
+ #else
+    return strtod(s, end);
+@@ -85,7 +114,9 @@
+ float
+ _mesa_strtof(const char *s, char **end)
+ {
+-#if defined(_GNU_SOURCE) && defined(HAVE_STRTOD_L)
++#if defined(_WIN32)
++   return (float)_mesa_strtod(s, end);
++#elif defined(_GNU_SOURCE) && defined(HAVE_STRTOD_L)
+    return strtof_l(s, end, _mesa_get_locale());
+ #elif defined(HAVE_STRTOF)
+    return strtof(s, end);
+--- a/src/gallium/auxiliary/nir/tgsi_to_nir.c
++++ b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+@@ -1359,10 +1359,13 @@
+    }
+ 
+    if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TXD) {
++      /* gc_alloc does not initialize src_type. The size helper reads it. */
++      instr->src[src_number].src_type = nir_tex_src_ddx;
+       instr->src[src_number] =
+          nir_tex_src_for_ssa(nir_tex_src_ddx,
+                nir_trim_vector(b, src[1], nir_tex_instr_src_size(instr, src_number)));
+       src_number++;
++      instr->src[src_number].src_type = nir_tex_src_ddy;
+       instr->src[src_number] =
+          nir_tex_src_for_ssa(nir_tex_src_ddy,
+                nir_trim_vector(b, src[2], nir_tex_instr_src_size(instr, src_number)));
+@@ -1408,6 +1411,7 @@
+       src.swizzle[2] = tex_offset->SwizzleZ;
+       src.swizzle[3] = TGSI_SWIZZLE_W;
+ 
++      instr->src[src_number].src_type = nir_tex_src_offset;
+       instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_offset,
+                                                    nir_mov_alu(b, src, nir_tex_instr_src_size(instr, src_number)));
+       src_number++;

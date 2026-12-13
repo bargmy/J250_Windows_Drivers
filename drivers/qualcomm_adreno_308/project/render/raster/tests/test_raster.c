@@ -136,16 +136,16 @@ static void textured(void)
     t.texture_width=16;t.texture_height=8;t.texture_pitch=128;
     t.draw.regions[1]=(struct j250_a3xx_raster_region){0x10040000,1024,1};t.draw.region_count=2;
     assert(j250_a3xx_textured_vertex_program(&bytes) && bytes==64);
-    assert(j250_a3xx_textured_fragment_program(&bytes) && bytes==224);
+    assert(j250_a3xx_textured_fragment_program(&bytes) && bytes==128);
     for(unsigned min=0;min<2;min++)for(unsigned mag=0;mag<2;mag++)
         for(unsigned u=0;u<3;u++)for(unsigned v=0;v<3;v++) {
             static const unsigned wrap[3]={1,0,2};
             t.min_filter=min;t.mag_filter=mag;t.address_u=u;t.address_v=v;
             assert(j250_a3xx_build_textured_draw(&t,words,J250_A3XX_TEXTURED_WORDS,&n)==0);
-            assert(n==391);decode(words,n,&parsed);
+            assert(n==384);decode(words,n,&parsed);
             assert(parsed.draws==1 && parsed.loads==2 && parsed.protected_mode==1);
-            assert(parsed.load_units[0]==1 && parsed.load_units[1]==6);
-            assert(parsed.constant_loads==1 && parsed.sampler_loads==1 && parsed.texture_loads==1 && parsed.mip_loads==1);
+            assert(parsed.load_units[0]==1 && parsed.load_units[1]==3);
+            assert(parsed.constant_loads==0 && parsed.sampler_loads==1 && parsed.texture_loads==1 && parsed.mip_loads==1);
             assert(parsed.sampler[0]==((mag<<2)|(min<<4)|(wrap[u]<<6)|(wrap[v]<<9)|(1u<<12)));
             assert(parsed.sampler[1]==0x8000); /* MAX_LOD=0.125 */
             assert(parsed.texture[0]==((1u<<30)|(51u<<22)|(2u<<4)|(1u<<7)|(3u<<13)));
@@ -154,8 +154,11 @@ static void textured(void)
             assert(parsed.mips[0]==t.texture_address);
             for(unsigned k=1;k<16;k++)assert(parsed.mips[k]==0);
             assert(parsed.regs[0x2340]==0); /* VS texture offset */
-            assert((parsed.regs[0x2205]&0x3ff)==1); /* one FS constant vec4 */
-            assert((parsed.regs[0x22e1]&0x3ff)==1);
+            assert((parsed.regs[0x2205]&0x3ff)==0); /* no FS constants */
+            assert((parsed.regs[0x22e1]&0x3ff)==0);
+            assert(parsed.regs[0x22c7]==(4u|(15u<<9)|(8u<<16)|(3u<<25)));
+            assert((parsed.regs[0x22d0]&0xffffu)==0x0c08u);
+            assert((parsed.regs[0x22f0]&255u)==12u);
             assert((parsed.regs[0x2280]&0xff)==6); /* two UV plus four color lanes */
             assert(parsed.regs[0x224b]==t.draw.vertex_address+32); /* third fetch */
         }
@@ -370,6 +373,7 @@ int main(int argc,char **argv)
     assert(((parsed.draw_mode>>9)&3)==0); /* ignore visibility */
     assert(parsed.draw_mode&(1u<<14)); /* not indexed */
     assert(parsed.load_address[0]==d.vs_address && parsed.load_address[1]==d.fs_address);
+    assert(parsed.regs[0x22c7]==(4u|(15u<<9)));
     assert(parsed.load_block[0]==4 && parsed.load_block[1]==6);
     assert(parsed.load_units[0]==1 && parsed.load_units[1]==2);
     /* Register numbers and encodings from upstream A3xx XML, not builder macros. */
@@ -422,6 +426,6 @@ int main(int argc,char **argv)
     textured();
     dimensions();
     gmem();
-    puts("PASS: color347 and textured391-dword PM4 streams, immutable native metadata, 36 sampler combinations, 9 format combinations, viewport and address rejection; no GPU execution performed.");
+    puts("PASS: color347 and textured384-dword PM4 streams, immutable native metadata, 36 sampler combinations, 9 format combinations, viewport and address rejection; no GPU execution performed.");
     return 0;
 }

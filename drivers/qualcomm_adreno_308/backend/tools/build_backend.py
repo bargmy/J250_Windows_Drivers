@@ -32,7 +32,7 @@ def options(args, vfs):
               '-funwind-tables', '-fstack-protector-strong', '-fstack-usage', '-O2',
               '-Wall', '-Wextra', '-Werror', '-Wno-multichar', '-Wno-pragma-pack',
               '-D_ARM_', '-DNTDDI_VERSION=0x06030000', '-D_WIN32_WINNT=0x0603',
-              '-DJ250_ENABLE_RENDER_BACKEND=1', '-ivfsoverlay', str(vfs)]
+              '-DJ250_ENABLE_RENDER_BACKEND=1', '-DDXGKDDI_INTERFACE_VERSION=0x300E', '-ivfsoverlay', str(vfs)]
     for path in [ROOT/'windows', ROOT.parent/'render-kmd/windows', ROOT.parent/'render-kmd/include',
                  ROOT.parent/'vm/include', PROJECT/'windows/driver/include', PROJECT/'gpu/include',
                  PROJECT/'platform/smmu/include', PROJECT/'platform']:
@@ -92,7 +92,7 @@ def build(args, models=False):
     name = 'backend-model' if models else 'rendering-integration'
     dll, symbol_map = out/(name+'.dll'), out/(name+'.map')
     libraries = args.wdk/'Lib/winv6.3/km/arm'
-    subprocess.run([str(args.lld), '/machine:arm', '/dll', '/noentry', '/nodefaultlib',
+    subprocess.run([str(args.lld), '/machine:arm','/merge:.text_cbstring=.rdata', '/dll', '/noentry', '/nodefaultlib',
                     '/subsystem:native,6.3', '/osversion:6.3', '/dynamicbase', '/nxcompat', '/opt:ref',
                     '/opt:icf', '/Brepro', '/out:'+str(dll), '/map:'+str(symbol_map),
                     *['/export:'+n for n in names], *map(str, objects),
@@ -100,13 +100,23 @@ def build(args, models=False):
                                                  'libcntpr.lib', 'bufferoverflowfastfailk.lib']]], check=True)
     if not models and getattr(args,'miniport',False):
         binary=out/'J250fRender.sys'
-        subprocess.run([str(args.lld),'/machine:arm','/driver','/entry:GsDriverEntry',
+        subprocess.run([str(args.lld),'/machine:arm','/merge:.text_cbstring=.rdata','/driver','/entry:GsDriverEntry',
             '/nodefaultlib','/subsystem:native,6.3','/osversion:6.3','/dynamicbase',
             '/nxcompat','/opt:ref','/opt:icf','/release','/Brepro','/out:'+str(binary),
             '/map:'+str(binary.with_suffix('.map')),*map(str,objects),
             *[str(libraries/n) for n in ['displib.lib','ntoskrnl.lib','hal.lib',
                                         'libcntpr.lib','bufferoverflowfastfailk.lib']]],check=True)
-        pe=PE(binary.read_bytes())
+        # ARM lld tags addresses in executable sections as Thumb functions.
+        # displib stores its UTF-16 paths in .text_cbstring. Keep them in .rdata.
+        import pefile, struct
+        image_bytes=binary.read_bytes()
+        linked=pefile.PE(data=image_bytes)
+        for path in (r"\Device\DxgKrnl",r"\Registry\Machine\System\CurrentControlSet\Services\DXGKrnl"):
+            offset=image_bytes.index((path+"\0").encode("utf-16-le"))
+            va=linked.OPTIONAL_HEADER.ImageBase+linked.get_rva_from_offset(offset)
+            if struct.pack("<I",va) not in image_bytes or struct.pack("<I",va|1) in image_bytes:
+                raise ValueError("Mislinked displib string: "+path)
+        pe=PE(image_bytes)
         if pe.machine!=0x1c4 or pe.subsystem!=1 or pe.os!=(6,3): raise ValueError('Unexpected target')
         symbols=binary.with_suffix('.map').read_text()
         for sym in ('DxgkInitialize','J250WddmAttach','J250RenderCommands','J250RenderPresent',

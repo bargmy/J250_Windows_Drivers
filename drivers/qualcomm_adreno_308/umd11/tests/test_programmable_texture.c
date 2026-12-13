@@ -32,6 +32,17 @@ int main(void)
     J250SwVertex tri[3]={{{-1,1,.5f,1},{.5f,1,.25f,1},{.75f,.25f}},{{1,1,.5f,1},{.5f,1,.25f,1},{.75f,.25f}},{{-1,-1,.5f,1},{.5f,1,.25f,1},{.75f,.25f}}};
     j250_sw_triangle(&t,tri);
     assert(!fault&&pixels[0]==64&&pixels[1]==255&&pixels[2]==0&&pixels[3]==255);
+    /* Remap t127/s15, preserving the sampled value. */
+    memcpy(code,texps,sizeof(code));
+    for(unsigned i=0;i+1<sizeof(code)/4;i++){
+        if(code[i]==0x107000u||code[i]==0x107e46u)code[i+1]=127;
+        if(code[i]==0x106000u)code[i+1]=15;
+    }
+    assert(j250_program(&ps,code,sizeof(code)/4,2)&&ps.resource_slot==127&&ps.sampler_slot==15);
+    assert(j250_execute_full(&ps,in,0,out,j250_vm_sample,&tex)==J250_VM_OK);
+    assert(j250_abs(out[0][0]-64.f/255.f)<.00001f&&out[0][1]==1);
+    for(unsigned i=0;i+1<sizeof(code)/4;i++)if(code[i]==0x106000u)code[i+1]=16;
+    assert(!j250_program(&ps,code,sizeof(code)/4,2));
     /* Reject unexpected slot, resource type, extended opcode or missing sampler. */
     memcpy(code,texps,sizeof(code));for(unsigned i=0;i+1<sizeof(code)/4;i++)if(code[i]==0x107e46u)code[i+1]=1;
     assert(!j250_program(&ps,code,sizeof(code)/4,2));

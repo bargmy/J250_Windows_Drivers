@@ -238,11 +238,11 @@ static void program_state(struct stream *s,const struct j250_a3xx_draw *d,int te
     reg(s,REG_A3XX_SP_VS_PARAM_REG,A3XX_SP_VS_PARAM_REG_POSREGID(PIPE(VS_POSITION_REGID))|
         A3XX_SP_VS_PARAM_REG_PSIZEREGID(PIPE(VS_PSIZE_REGID))|A3XX_SP_VS_PARAM_REG_TOTALVSOUTVAR(textured?2:1));
     reg(s,REG_A3XX_SP_VS_OUT_REG(0),textured?
-        A3XX_SP_VS_OUT_REG_A_REGID(J250_TEX_VS_UV_OUTPUT)|A3XX_SP_VS_OUT_REG_A_COMPMASK(3)|
-        A3XX_SP_VS_OUT_REG_B_REGID(J250_TEX_VS_COLOR_OUTPUT)|A3XX_SP_VS_OUT_REG_B_COMPMASK(15):
+        A3XX_SP_VS_OUT_REG_A_REGID(J250_TEX_VS_COLOR_OUTPUT)|A3XX_SP_VS_OUT_REG_A_COMPMASK(15)|
+        A3XX_SP_VS_OUT_REG_B_REGID(J250_TEX_VS_UV_OUTPUT)|A3XX_SP_VS_OUT_REG_B_COMPMASK(3):
         A3XX_SP_VS_OUT_REG_A_REGID(J250_VS_COLOR_OUTPUT)|A3XX_SP_VS_OUT_REG_A_COMPMASK(15));
     reg(s,REG_A3XX_SP_VS_VPC_DST_REG(0),A3XX_SP_VS_VPC_DST_REG_OUTLOC0(8)|
-        A3XX_SP_VS_VPC_DST_REG_OUTLOC1(textured?10:8)|A3XX_SP_VS_VPC_DST_REG_OUTLOC2(8)|A3XX_SP_VS_VPC_DST_REG_OUTLOC3(8));
+        A3XX_SP_VS_VPC_DST_REG_OUTLOC1(textured?12:8)|A3XX_SP_VS_VPC_DST_REG_OUTLOC2(8)|A3XX_SP_VS_VPC_DST_REG_OUTLOC3(8));
     reg(s,REG_A3XX_SP_VS_OBJ_OFFSET_REG,0);reg(s,REG_A3XX_SP_VS_OBJ_START_REG,d->vs_address);
     reg(s,REG_A3XX_SP_FS_LENGTH_REG,PIPE(FS_INSTRUCTION_GROUPS));
     reg(s,REG_A3XX_SP_FS_CTRL_REG0,A3XX_SP_FS_CTRL_REG0_THREADMODE(MULTI)|
@@ -275,14 +275,7 @@ static void program_state(struct stream *s,const struct j250_a3xx_draw *d,int te
         CP_LOAD_STATE_0_NUM_UNIT(PIPE(FS_INSTRUCTION_GROUPS)));
     word(s,d->fs_address|CP_LOAD_STATE_1_STATE_TYPE(ST_SHADER));
     reg(s,REG_A3XX_VFD_PERFCOUNTER0_SELECT,0);
-    if(textured) {
-        /* The exact immutable FS has one zero immediate at vec4 offset0.
-         * Constant LOAD_STATE units are two dwords, unlike shader units. */
-        packet(s,CP_LOAD_STATE,6);
-        word(s,CP_LOAD_STATE_0_STATE_SRC(SS_DIRECT)|CP_LOAD_STATE_0_STATE_BLOCK(SB_FRAG_SHADER)|CP_LOAD_STATE_0_NUM_UNIT(2));
-        word(s,CP_LOAD_STATE_1_STATE_TYPE(ST_CONSTANTS));
-        for(i=0;i<4;i++)word(s,0);
-    }
+    /* Neither immutable pair needs fragment constants. */
     packet(s,CP_EVENT_WRITE,1);word(s,HLSQ_FLUSH);
 }
 

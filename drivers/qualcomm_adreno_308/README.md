@@ -5,27 +5,35 @@
 > accelerate Start, desktop composition, or apps through Direct3D 11.
 > Keep your working display driver installed.
 
-This is development source for Windows RT 8.1 ARM32. The driver exposes
-no complete Direct3D feature level. The kernel miniport and user-mode DLL
-build locally, but this pair has not been tested on the phone.
+## Hardware status for 0.2.38.60
 
-Changes since Dev21 include event queries, a D16_UNORM depth path in the
-software rasterizer, and support for more affine color and texture-coordinate
-expressions in the native draw path. Six host test programs and 9,672 assertions
-in the ARM callback model passed. These tests do not verify physical GPU output.
+**Do not install this experimental build on a working phone.** On the J250F
+running Windows RT 8.1 ARM32 the kernel driver started, mapped the shared
+primary surface, committed the display mode and accepted its GPU address.
+Desktop Window Manager then exited repeatedly with 0x8898008D
+(`MILERR_NO_HARDWARE_DEVICE`). The interactive session ended. The phone was
+restored to display-only 0.2.38.45 at 960 x 540 landscape, 60 Hz. That version
+uses WARP for composition and still slows down after switching to Desktop.
 
-The Dev18 through Dev21 notes are historical. Some refer to build reports,
-archives and compiler sources omitted from this source snapshot.
+The experimental D3D11 build reports feature level 9_1 when built with
+`--shell-trial-91`. The implementation is incomplete. The default build keeps
+this claim disabled. The kernel accepts a limited set of shader programs.
+The Mesa 24.3 compiler sources under `compiler-win` are for development with
+trusted shader inputs. They are separate from the runtime DLL.
+
+The next step is to trace adapter opening, capability negotiation and device
+creation in the actual DWM session. A successful kernel mode set alone does
+not establish that the runtime accepted the user-mode driver.
 
 ## Build the Windows ARM32 components
 
-Use Python 3, Clang, LLD, and the original Windows SDK/WDK 8.1 headers and ARM
+Use Python 3 with pefile, Clang, LLD, and the original Windows SDK/WDK 8.1 headers and ARM
 libraries. The commands work with a combined kit root. The UMD builder also
 accepts a separate `--sdk` root. Microsoft kit files are not bundled.
 
 ```powershell
 python backend/tools/build_backend.py --miniport --wdk C:/Kits/8.1 --clang clang --lld lld-link --out build/kmd
-python umd11/tools/build_umd11.py --wdk C:/Kits/8.1 --clang clang --lld lld-link --out build/umd11 --fixtures
+python umd11/tools/build_umd11.py --wdk C:/Kits/8.1 --clang clang --lld lld-link --out build/umd11 --shell-trial-91
 python umd/tools/build_umd.py --wdk C:/Kits/8.1 --clang clang --lld lld-link --out build/umd9
 ```
 
@@ -37,13 +45,13 @@ implemented adapter entry point is `OpenAdapter10_2`.
 Rebuild all components together: allocation/batch ABI is `0x00010002`,
 user/adapter ABI is `0x00020002`, and row alignment remains 128 bytes. The
 version change prevents mixing the previous KMD's native rendering behavior
-with the new UMD. The development INF is version `0.2.38.47` and registers the
+with the new UMD. The development INF is version `0.2.38.60` and registers the
 D3D11 DLL in the third `UserModeDriverName` slot.
 
-The source archive contains no Microsoft headers/libraries, proprietary GPU
-firmware, signing keys or signed installable driver package. Separately supplied
-ARM build outputs are unsigned development binaries, with build reports; they
-are not a completed or hardware-validated display-driver release.
+The source tree excludes Microsoft kits, firmware, signing keys and installable
+packages. The optional compiler build needs the Mesa tarball identified by
+`mesa-port/upstream-manifest.json`. Preserve the original bytes of generated
+files and patches because the build checks their SHA-256 hashes.
 
 ## Validation
 

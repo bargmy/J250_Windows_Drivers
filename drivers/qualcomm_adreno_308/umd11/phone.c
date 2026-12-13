@@ -33,6 +33,18 @@ uint32_t ITKmdDestroyAllocation(uint32_t id){
 uint32_t ITKmdRender(const void *wire,uint32_t len,const void *list,uint32_t n){
     const Batch *b=wire;const UINT *w=b->command.word;
     const D3DDDI_ALLOCATIONLIST *l=list;
+    if(len==224){
+        const struct j250_render_command *cmd=(const void*)(&b->header+1);
+        if(n!=2||active!=0xc00||l[0].hAllocation!=10||!l[0].WriteOperation||
+           l[1].hAllocation!=11||l[1].WriteOperation||b->header.command_count!=3||
+           b->header.magic!=J250_RENDER_USER_BATCH_MAGIC||b->header.total_bytes!=len||
+           b->header.version!=J250_RENDER_USER_ABI_VERSION)return E_FAIL;
+        for(unsigned i=0;i<3;i++)if(cmd[i].word[0]!=J250_RENDER_TEXTURE_VERTEX||
+           cmd[i].word[1]!=64||cmd[i].word[11]!=1||
+           cmd[i].word[12]!=(i==0?0:i==1?0x3f000000u:0x3f800000u)||
+           cmd[i].word[13]!=(i==1?0:0x3f800000u))return E_FAIL;
+        executed+=3;return 0;
+    }
     if(len!=sizeof(Batch)||b->header.magic!=J250_RENDER_USER_BATCH_MAGIC||
        b->header.version!=J250_RENDER_USER_ABI_VERSION||b->header.command_count!=1||
        b->header.total_bytes!=len||w[1]!=64||l[0].hAllocation!=10||active!=0xc00)return E_FAIL;

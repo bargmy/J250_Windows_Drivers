@@ -21,7 +21,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING registry)
     KMDDOD_INITIALIZATION_DATA init;
 #endif
     RtlZeroMemory(&init, sizeof(init));
+#if J250_ENABLE_RENDER_BACKEND
+    init.Version = DXGKDDI_INTERFACE_VERSION_WIN8;
+#else
     init.Version = DXGKDDI_INTERFACE_VERSION;
+#endif
 #if J250_ENABLE_RASTER_SMOKE
     init.DxgkDdiEscape = J250DrawEscape;
 #endif
@@ -227,7 +231,33 @@ VOID J250Unmap(J250_DEVICE *d)
     d->Handoff = NULL;
 }
 
-NTSTATUS J250StartDevice(PVOID context, PDXGK_START_INFO start,
+#if J250_ENABLE_RENDER_BACKEND
+VOID J250BootValue(PCWSTR name,NTSTATUS result)
+{
+    OBJECT_ATTRIBUTES attr;
+    HANDLE key;
+    UNICODE_STRING value,path;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
+    RtlInitUnicodeString(&value,name);
+    RtlInitUnicodeString(&path,L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\J250fRender");
+    InitializeObjectAttributes(&attr,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
+    if(NT_SUCCESS(ZwOpenKey(&key,KEY_SET_VALUE,&attr))){
+        (void)ZwSetValueKey(key,&value,0,REG_DWORD,&result,sizeof(result));
+        ZwClose(key);
+    }
+}
+static NTSTATUS StartDisplay(PVOID,PDXGK_START_INFO,PDXGKRNL_INTERFACE,PULONG,PULONG);
+NTSTATUS J250StartDevice(PVOID ctx,PDXGK_START_INFO info,PDXGKRNL_INTERFACE iface,PULONG n,PULONG m)
+{
+    NTSTATUS result=StartDisplay(ctx,info,iface,n,m);
+    J250BootValue(L"StartStatus",result);
+    return result;
+}
+static NTSTATUS StartDisplay(
+#else
+NTSTATUS J250StartDevice(
+#endif
+PVOID context, PDXGK_START_INFO start,
                         PDXGKRNL_INTERFACE interface, PULONG sources, PULONG children)
 {
     J250_DEVICE *d = (J250_DEVICE *)context;
@@ -241,11 +271,12 @@ NTSTATUS J250StartDevice(PVOID context, PDXGK_START_INFO start,
     if (!d || !interface || !sources || !children || d->Started || d->Handoff)
         return STATUS_INVALID_PARAMETER;
     *sources = *children = 0;
-    if (interface->Size < sizeof(DXGKRNL_INTERFACE) ||
+    if (interface->Size < FIELD_OFFSET(DXGKRNL_INTERFACE, DxgkCbAcquirePostDisplayOwnership)+sizeof(interface->DxgkCbAcquirePostDisplayOwnership) ||
         !interface->DxgkCbGetDeviceInformation || !interface->DxgkCbAcquirePostDisplayOwnership ||
         !interface->DxgkCbQueryVidPnInterface)
         return STATUS_NOT_SUPPORTED;
-    d->Dxgk = *interface;
+    RtlZeroMemory(&d->Dxgk,sizeof(d->Dxgk));
+    RtlCopyMemory(&d->Dxgk,interface,min(interface->Size,sizeof(d->Dxgk)));
     RtlZeroMemory(&information, sizeof(information));
     status = d->Dxgk.DxgkCbGetDeviceInformation(d->Dxgk.DeviceHandle, &information);
     if (!NT_SUCCESS(status)) return status;
@@ -361,6 +392,7 @@ NTSTATUS J250StartDevice(PVOID context, PDXGK_START_INFO start,
     InterlockedExchange(&d->SystemDisplay, FALSE);
     InterlockedExchange(&d->Started, TRUE);
 #if J250_ENABLE_RENDER_BACKEND
+    J250BootValue(L"GpuInit",status);
     status=J250WddmAttach(d,information.TranslatedResourceList);
     if(!NT_SUCCESS(status)){
         InterlockedExchange(&d->Started,FALSE);

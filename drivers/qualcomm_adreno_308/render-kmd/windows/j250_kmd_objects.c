@@ -308,7 +308,7 @@ NTSTATUS APIENTRY J250RenderCreateContext(CONST HANDLE handle, DXGKARG_CREATECON
     J250_RENDER_KMD_ADAPTER *a;
     J250_KMD_CONTEXT *c;
     if (!d || d->Magic != DEVICE_MAGIC || !adapter_valid(d->Adapter) || !args ||
-        args->NodeOrdinal != 0u || args->EngineAffinity != 1u ||
+        args->NodeOrdinal != 0u || (args->EngineAffinity & ~1u) != 0u ||
         (args->Flags.Value & ~3u) || args->PrivateDriverDataSize) return STATUS_INVALID_PARAMETER;
     a = d->Adapter;
     c = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*c), OBJECT_TAG);
@@ -385,14 +385,16 @@ NTSTATUS J250RenderSelectPrimary(J250_RENDER_KMD_ADAPTER *a,CONST DXGKARG_SETVID
     J250_KMD_ALLOCATION *p;
     NTSTATUS status=STATUS_INVALID_PARAMETER;
     if(!adapter_valid(a)||!q||!bind||q->VidPnSourceId)return STATUS_INVALID_PARAMETER;
-    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || (q->Flags.Value&~0x21U))return STATUS_NOT_SUPPORTED;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || (q->Flags.Value&~0x23U))return STATUS_NOT_SUPPORTED;
     lock_adapter(a);
     if(!q->hAllocation){
         if(!q->PrimarySegment&&!q->PrimaryAddress.QuadPart)status=bind(context,0,0,0,0);
     }else{
         p=find_allocation(a,q->hAllocation);
         if(p&&p->Primary&&p->Resident&&!p->Poisoned&&!p->DestroyPending&&
-           q->PrimarySegment==1&&q->PrimaryAddress.QuadPart==(LONGLONG)p->ResidentStart*PAGE_SIZE)
+           q->PrimarySegment==1&&
+           (q->PrimaryAddress.QuadPart==(LONGLONG)p->ResidentStart*PAGE_SIZE ||
+            q->PrimaryAddress.QuadPart==J250_VM_BASE+(LONGLONG)p->ResidentStart*PAGE_SIZE))
             status=bind(context,p->CoreHandle,p->Usage.v1.Width,p->Usage.v1.Height,p->Usage.v1.Pitch);
     }
     unlock_adapter(a);
@@ -602,7 +604,10 @@ NTSTATUS APIENTRY J250RenderStandardAllocation(CONST HANDLE handle, DXGKARG_GETS
         if(!m||m->VidPnSourceId)return STATUS_INVALID_PARAMETER;
         width=m->Width;height=m->Height;format=private_format(m->Format);
         if(!PrimarySize(width,height)||(format!=J250_RENDER_FORMAT_BGRA8&&format!=J250_RENDER_FORMAT_BGRX8)||
-           (m->RefreshRate.Numerator&&m->RefreshRate.Numerator!=60ULL*m->RefreshRate.Denominator))
+           (m->RefreshRate.Numerator &&
+            !(m->RefreshRate.Numerator==D3DKMDT_FREQUENCY_NOTSPECIFIED &&
+              m->RefreshRate.Denominator==D3DKMDT_FREQUENCY_NOTSPECIFIED) &&
+            m->RefreshRate.Numerator!=60ULL*m->RefreshRate.Denominator))
             return STATUS_NOT_SUPPORTED;
         break;
     }

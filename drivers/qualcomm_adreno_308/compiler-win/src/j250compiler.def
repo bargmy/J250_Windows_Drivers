@@ -1,0 +1,5 @@
+LIBRARY j250compiler.dll
+EXPORTS
+    j250_ir3_compile_d3d9
+    j250_ir3_compile_tgsi
+    j250_ir3_binary_free

@@ -50,6 +50,12 @@
     f->pfnDrawIndexedInstancedIndirect=drawIndexedInstancedIndirect;
     f->pfnVsSetShader=setVS;
     f->pfnPsSetShader=setPS;
+    f->pfnSoSetTargets=unusedSO;f->pfnSetPredication=setPredicate;
+    f->pfnGsSetShader=f->pfnHsSetShader=f->pfnDsSetShader=f->pfnCsSetShader=unusedShader;
+    f->pfnGsSetShaderResources=f->pfnHsSetShaderResources=f->pfnDsSetShaderResources=
+        f->pfnCsSetShaderResources=f->pfnVsSetShaderResources=unusedResources;
+    f->pfnGsSetSamplers=f->pfnHsSetSamplers=f->pfnDsSetSamplers=
+        f->pfnCsSetSamplers=f->pfnVsSetSamplers=unusedSamplers;
     f->pfnDestroyShader=destroyShader;
     f->pfnResourceMap=f->pfnStagingResourceMap=mapTexture;
     f->pfnResourceUnmap=f->pfnStagingResourceUnmap=unmapTexture;

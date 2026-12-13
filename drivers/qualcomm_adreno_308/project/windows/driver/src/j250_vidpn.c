@@ -5,6 +5,9 @@
 /* Microsoft KMDOD interface model: Copyright (c) Microsoft Corporation.
  * J250F implementation and ownership integration: Copyright (c) 2026. */
 #include "j250_display.h"
+#if J250_ENABLE_RENDER_BACKEND
+#include "j250_wddm_backend.h"
+#endif
 
 static D3DKMDT_VIDPN_PRESENT_PATH_ROTATION J250NormalizeRotation(
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rotation)
@@ -19,6 +22,13 @@ static BOOLEAN J250RotationMatches(ULONG width, ULONG height,
                                    BOOLEAN allowUnpinned)
 {
     rotation = J250NormalizeRotation(rotation);
+#if J250_ENABLE_RENDER_BACKEND
+    /* The render primary can also be landscape. CopyPrimary rotates it
+     * into the fixed panel only when the path requests a quarter turn. */
+    if(width==J250_HEIGHT && height==J250_WIDTH)
+        return rotation==D3DKMDT_VPPR_ROTATE90 || rotation==D3DKMDT_VPPR_ROTATE270 ||
+               (allowUnpinned && rotation==D3DKMDT_VPPR_UNPINNED);
+#endif
     /* VidPN's shared primary uses the NON-ROTATED dimensions. Only the
      * actual PresentDisplayOnly source-image layout swaps when Rotate is
      * set. Requiring a landscape source mode here would incorrectly reject
@@ -173,10 +183,16 @@ NTSTATUS J250IsSupportedVidPn(CONST HANDLE context, DXGKARG_ISSUPPORTEDVIDPN *qu
     status = t->pfnAcquireFirstPathInfo(topology, &path);
     if (!NT_SUCCESS(status)) return status;
     if (!path) return STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
+#if J250_ENABLE_RENDER_BACKEND
+    J250BootValue(L"PathRotation60",path->ContentTransformation.Rotation);
+#endif
     if (J250PathValid(path, TRUE)) {
         status = J250CheckPinned(v, query->hDesiredVidPn, path, FALSE, &supported, &width, &height);
         if (NT_SUCCESS(status)) query->IsVidPnSupported = supported;
     }
+#if J250_ENABLE_RENDER_BACKEND
+    J250BootValue(L"Supported60",query->IsVidPnSupported);
+#endif
     (void)t->pfnReleasePathInfo(topology, path);
     return status;
 }
@@ -190,7 +206,7 @@ NTSTATUS J250RecommendFunctionalVidPn(CONST HANDLE context,
 }
 
 static NTSTATUS J250AddSourceMode(const DXGK_VIDPNSOURCEMODESET_INTERFACE *i,
-                                  D3DKMDT_HVIDPNSOURCEMODESET set, ULONG width, ULONG height)
+                                  D3DKMDT_HVIDPNSOURCEMODESET set, ULONG width, ULONG height, D3DDDIFORMAT format)
 {
     D3DKMDT_VIDPN_SOURCE_MODE *m = NULL;
     NTSTATUS status = i->pfnCreateNewModeInfo(set, &m);
@@ -201,8 +217,12 @@ static NTSTATUS J250AddSourceMode(const DXGK_VIDPNSOURCEMODESET_INTERFACE *i,
     m->Format.Graphics.PrimSurfSize.cx = width;
     m->Format.Graphics.PrimSurfSize.cy = height;
     m->Format.Graphics.VisibleRegionSize = m->Format.Graphics.PrimSurfSize;
+#if J250_ENABLE_RENDER_BACKEND
+    m->Format.Graphics.Stride = (width*4U+J250_RENDER_ROW_ALIGNMENT-1U)&~(J250_RENDER_ROW_ALIGNMENT-1U);
+#else
     m->Format.Graphics.Stride = width * 4U;
-    m->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
+#endif
+    m->Format.Graphics.PixelFormat = format;
     /* The inherited panel consumes the same BGRX bytes that Windows supplies. */
     m->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
     m->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
@@ -239,8 +259,19 @@ static NTSTATUS J250EnsureSourceSet(const DXGK_VIDPN_INTERFACE *v,
     if (!NT_SUCCESS(status)) return status;
     status = v->pfnCreateNewSourceModeSet(args->hConstrainingVidPn, 0, &set, &i);
     if (!NT_SUCCESS(status)) return status;
-    status = J250AddSourceMode(i, set, J250_WIDTH, J250_HEIGHT);
+    status = J250AddSourceMode(i, set, J250_WIDTH, J250_HEIGHT, D3DDDIFMT_A8R8G8B8);
     if (!NT_SUCCESS(status)) goto out;
+#if J250_ENABLE_RENDER_BACKEND
+    status=J250AddSourceMode(i,set,J250_WIDTH,J250_HEIGHT,D3DDDIFMT_X8R8G8B8);
+    if(!NT_SUCCESS(status))goto out;
+    if(rotation==D3DKMDT_VPPR_ROTATE90 || rotation==D3DKMDT_VPPR_ROTATE270 ||
+       rotation==D3DKMDT_VPPR_UNPINNED){
+        status=J250AddSourceMode(i,set,J250_HEIGHT,J250_WIDTH,D3DDDIFMT_A8R8G8B8);
+        if(!NT_SUCCESS(status))goto out;
+        status=J250AddSourceMode(i,set,J250_HEIGHT,J250_WIDTH,D3DDDIFMT_X8R8G8B8);
+        if(!NT_SUCCESS(status))goto out;
+    }
+#endif
     status = v->pfnAssignSourceModeSet(args->hConstrainingVidPn, 0, set);
     if (NT_SUCCESS(status)) set = 0; /* Ownership passed to dxgkrnl. */
 out:
@@ -335,6 +366,9 @@ NTSTATUS J250EnumVidPnCofuncModality(CONST HANDLE context,
     if (changed) status = t->pfnUpdatePathSupportInfo(topology, &update);
 out:
     (void)t->pfnReleasePathInfo(topology, path);
+#if J250_ENABLE_RENDER_BACKEND
+    J250BootValue(L"Enumerate60",status);
+#endif
     return status;
 }
 
@@ -349,6 +383,9 @@ NTSTATUS J250CommitVidPn(CONST HANDLE context, CONST DXGKARG_COMMITVIDPN *commit
     ULONG width, height;
     BOOLEAN supported;
     NTSTATUS status;
+#if J250_ENABLE_RENDER_BACKEND
+    J250BootValue(L"EnterCommit60",1);
+#endif
     if (!d || !commit || (commit->AffectedVidPnSourceId != 0 &&
         commit->AffectedVidPnSourceId != D3DDDI_ID_ALL)) return STATUS_INVALID_PARAMETER;
     status = J250OpenVidPn(d, commit->hFunctionalVidPn, &v, &topology, &t, &paths);
@@ -393,6 +430,9 @@ NTSTATUS J250CommitVidPn(CONST HANDLE context, CONST DXGKARG_COMMITVIDPN *commit
     ExReleaseFastMutex(&d->PresentMutex);
 out:
     (void)t->pfnReleasePathInfo(topology, path);
+#if J250_ENABLE_RENDER_BACKEND
+    J250BootValue(L"Commit60",status);
+#endif
     return status;
 }
 
@@ -437,6 +477,9 @@ NTSTATUS J250RecommendMonitorModes(CONST HANDLE context,
     mode->ColorCoeffDynamicRanges.FourthChannel = 0;
     status = i->pfnAddMode(recommend->hMonitorSourceModeSet, mode);
     if (!NT_SUCCESS(status)) (void)i->pfnReleaseModeInfo(recommend->hMonitorSourceModeSet, mode);
+#if J250_ENABLE_RENDER_BACKEND
+    J250BootValue(L"Monitor60",status);
+#endif
     return status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET ? STATUS_SUCCESS : status;
 }
 

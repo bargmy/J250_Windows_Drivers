@@ -1,5 +1,6 @@
 #include "private.h"
 #include "texture_programs.h"
+#include "sm4_texture.h"
 #include "j250_triangles.h"
 #include "j250_native_clip.h"
 #define J250_MAX_BUFFER_BYTES (16u*1024u*1024u)
@@ -475,7 +476,7 @@ static void APIENTRY topology(D3D10DDI_HDEVICE h,D3D10_DDI_PRIMITIVE_TOPOLOGY t)
 static BOOL lowerMoves(Shader *s,const UINT *code,UINT stage)
 {
     UINT n=code[1],i=2,declared=0,written=0;
-    if(n<3 || n>64 || code[0]!=(stage==1?0x10050U:0x50U))return FALSE;
+    if(n<3 || n>64 || (code[0]!=(stage==1?0x10050U:0x50U) && code[0]!=(stage==1?0x10040U:0x40U)))return FALSE;
     if(code[i]==0x100086aU)i++;
     while(i<n){
         const UINT *a=code+i;
@@ -515,6 +516,7 @@ static void createShader(Device *d,Shader *s,const UINT *code,UINT stage)
     if(!s || !code){fail(d,E_INVALIDARG);return;}
     memset(s,0,sizeof(*s));
     const UINT *program=stage==1?texvs:texps;
+    if(code[0]==(stage==1?0x10040u:0x40u))program=stage==1?sm4texvs:sm4texps;
     if(code[1]==program[1]){
         UINT j=0;
         while(j<program[1]&&code[j]==program[j])j++;
@@ -572,6 +574,10 @@ static UINT swapRB(UINT c)
  * Commit the new history only after successful readback and unlock. */
 /* One typed vertex per command. The runtime may shrink the command
  * buffer after any submit. Keep triangle boundaries across replacements. */
+static Sampler *drawSampler(Device *d)
+{
+    return d->samplers[d->ps->programmable?d->ps->program.sampler_slot:0];
+}
 static void submitVertices(Device *d,Texture *t,Texture *input,UINT count)
 {
     UINT sent=0;
@@ -596,7 +602,7 @@ static void submitVertices(Device *d,Texture *t,Texture *input,UINT count)
             cmd[i].word[15]=d->clipMax|(d->blend?d->blend->mode:0)|((d->raster?d->raster->cull:6)<<2);
             if(input){
                 cmd[i].word[11]=1;cmd[i].word[12]=d->uv[j][0];cmd[i].word[13]=d->uv[j][1];
-                cmd[i].word[14]|=d->sampler->bits;
+                cmd[i].word[14]|=drawSampler(d)->bits;
             }
         }
         memset(d->list,0,(input?2:1)*sizeof(*d->list));
@@ -767,7 +773,7 @@ static void softwareDraw(Device *d,Texture *t,Texture *input,J250TriangleStream 
         hr=lockTexture(d,input,D3D10_DDI_CPU_ACCESS_READ,0,&texmap);
         if(FAILED(hr)){fail(d,hr);return;}
         tex.pixels=texmap.pData;tex.width=input->width;tex.height=input->height;tex.pitch=texmap.RowPitch;
-        tex.bgra=colorLayout(input->format);tex.bits=d->sampler->bits;target.texture=&tex;
+        tex.bgra=colorLayout(input->format);tex.bits=drawSampler(d)->bits;target.texture=&tex;
     }
     hr=lockTexture(d,t,D3D10_DDI_CPU_ACCESS_MASK,0,&map);
     if(FAILED(hr)){if(input)releaseMap(d,input);fail(d,hr);return;}
@@ -787,6 +793,19 @@ static void softwareDraw(Device *d,Texture *t,Texture *input,J250TriangleStream 
     if(fault){d->failure=E_FAIL;fail(d,d->failure);}
     hr=releaseMap(d,t);if(FAILED(hr))fail(d,hr);
     if(input){hr=releaseMap(d,input);if(FAILED(hr))fail(d,hr);}
+}
+static void storeVertex(Device *d,const J250SwVertex *v,UINT i)
+{
+    UINT *dst=i<3?d->batch.frame.vertices+8u*i:d->batch.extra+8u*(i-3u);
+    memcpy(dst,v->p,16);memcpy(dst+4,v->c,16);memcpy(d->uv[i],v->uv,8);
+}
+static void storeFan(Device *d,const J250SwVertex *poly,UINT n,UINT *total)
+{
+    for(UINT k=1;k+1<n;k++){
+        storeVertex(d,poly,(*total)++);
+        storeVertex(d,poly+k,(*total)++);
+        storeVertex(d,poly+k+1,(*total)++);
+    }
 }
 static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL indexed,UINT instances,UINT first)
 {
@@ -833,8 +852,9 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
         if(need&~have){fail(d,E_INVALIDARG);return;}
     }
     if(d->ps->textured||(d->ps->programmable&&d->ps->program.sampled)){
-        input=d->input?d->input->resource:NULL;
-        if(!input||input->mapped||input->offered||input->allocation==t->allocation||!d->sampler||
+        View *view=d->inputs[d->ps->programmable?d->ps->program.resource_slot:0];
+        input=view?view->resource:NULL;
+        if(!input||input->mapped||input->offered||input->allocation==t->allocation||!drawSampler(d)||
            !colorFormat(input->format)){fail(d,E_INVALIDARG);return;}
 #ifndef J250_TEST_SCRATCH_DRAW
         if(!colorFormat(input->format)||(((input->width*4U+J250_RENDER_ROW_ALIGNMENT-1u)&~(J250_RENDER_ROW_ALIGNMENT-1u))&127U))software=TRUE;
@@ -886,14 +906,14 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
     /* Preflight every expanded vertex and every instance before writing any
      * target. If a native restriction fails, the whole draw uses the reference
      * renderer; never replay an already submitted prefix on the CPU. */
+    /* Cache a complete native batch during preflight. Small draws (including
+     * desktop quads) then need only one pass through VS, clipping and fetch.
+     * No commands are published until the entire draw has passed. */
     UINT order[3],total=0;int next=0;
+    BOOL cached=scheduled&&!software;
     for(UINT instance=0;instance<instances;instance++){
         J250TriangleStream iter=stream;
         while((next=j250_next_triangle(&iter,order))>0){
-            for(UINT j=0;j<3;j++){
-                float attrs[3][4];
-                if(!fetchVertex(d,order[j],instance,first,attrs)){fail(d,E_INVALIDARG);return;}
-            }
             if(!software){
                 J250SwVertex poly[J250_NATIVE_MAX_CLIPPED];UINT n=0;
                 int status=nativePolygon(d,t,order,instance,first,scheduled,nativeCB,poly,&n);
@@ -906,11 +926,26 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
 #endif
                 }else if(!scheduled){
                     if(total>J250_MAX_VERTICES-3u){fail(d,E_INVALIDARG);return;}total+=3;
+                }else if(cached){
+                    UINT needed=n>2?3*(n-2):0;
+                    if(needed>J250_MAX_VERTICES-total)cached=FALSE;
+                    else storeFan(d,poly,n,&total);
+                }
+            }
+            if(software){
+                for(UINT j=0;j<3;j++){
+                    float attrs[3][4];
+                    if(!fetchVertex(d,order[j],instance,first,attrs)){fail(d,E_INVALIDARG);return;}
                 }
             }
         }
         if(next<0){fail(d,E_INVALIDARG);return;}
     }
+    if(!software&&cached){
+        if(total){t->history=t->cleared=0;submitVertices(d,t,input,total);}
+        return;
+    }
+    if(scheduled)total=0;
     if(software){
         if(!colorFormat(t->format)){fail(d,E_NOTIMPL);return;}
         softwareDraw(d,t,input,stream,instances,first);return;
@@ -933,9 +968,7 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
             for(UINT k=1;k+1<n;k++){
                 UINT fan[3]={0,k,k+1u};
                 for(UINT j=0;j<3;j++){
-                    UINT i=total++;const J250SwVertex *v=&poly[fan[j]];
-                    UINT *dst=i<3?request->vertices+8u*i:d->batch.extra+8u*(i-3u);
-                    memcpy(dst,v->p,16);memcpy(dst+4,v->c,16);memcpy(d->uv[i],v->uv,8);
+                    storeVertex(d,&poly[fan[j]],total++);
                 }
                 if(scheduled&&total==J250_MAX_VERTICES){
                     t->history=t->cleared=0;submitVertices(d,t,input,total);total=0;
@@ -1327,7 +1360,7 @@ static void APIENTRY destroySrv(D3D10DDI_HDEVICE h,D3D10DDI_HSHADERRESOURCEVIEW 
 {
     Device *d=h.pDrvPrivate;View *v=handle.pDrvPrivate;
     if(!v||!v->resource||v->resource->owner!=d||!v->resource->views){fail(d,E_INVALIDARG);return;}
-    if(d->input==v)d->input=NULL;
+    for(UINT i=0;i<128;i++)if(d->inputs[i]==v)d->inputs[i]=NULL;
     v->resource->views--;v->resource=NULL;
 }
 static void APIENTRY setInputs(D3D10DDI_HDEVICE h,UINT slot,UINT n,const D3D10DDI_HSHADERRESOURCEVIEW *views)
@@ -1337,9 +1370,9 @@ static void APIENTRY setInputs(D3D10DDI_HDEVICE h,UINT slot,UINT n,const D3D10DD
     if(!views||slot>=128||n>128-slot){fail(d,E_INVALIDARG);return;}
     for(UINT i=0;i<n;i++){
         View *v=views[i].pDrvPrivate;
-        if(v&&(slot+i||!v->resource||v->resource->owner!=d)){fail(d,E_INVALIDARG);return;}
+        if(v&&(!v->resource||v->resource->owner!=d)){fail(d,E_INVALIDARG);return;}
     }
-    if(!slot)d->input=views[0].pDrvPrivate;
+    for(UINT i=0;i<n;i++)d->inputs[slot+i]=views[i].pDrvPrivate;
 }
 static SIZE_T APIENTRY samplerSize(D3D10DDI_HDEVICE h,const D3D10_DDI_SAMPLER_DESC *a)
 {(void)h;(void)a;return sizeof(Sampler);}
@@ -1358,7 +1391,7 @@ static void APIENTRY destroySampler(D3D10DDI_HDEVICE h,D3D10DDI_HSAMPLER handle)
 {
     Device *d=h.pDrvPrivate;Sampler *s=handle.pDrvPrivate;
     if(!s||s->owner!=d){fail(d,E_INVALIDARG);return;}
-    if(d->sampler==s)d->sampler=NULL;
+    for(UINT i=0;i<16;i++)if(d->samplers[i]==s)d->samplers[i]=NULL;
     s->owner=NULL;
 }
 static void APIENTRY setSamplers(D3D10DDI_HDEVICE h,UINT slot,UINT n,const D3D10DDI_HSAMPLER *states)
@@ -1368,10 +1401,35 @@ static void APIENTRY setSamplers(D3D10DDI_HDEVICE h,UINT slot,UINT n,const D3D10
     if(!states||slot>=16||n>16-slot){fail(d,E_INVALIDARG);return;}
     for(UINT i=0;i<n;i++){
         Sampler *s=states[i].pDrvPrivate;
-        if(s&&(slot+i||s->owner!=d)){fail(d,E_INVALIDARG);return;}
+        if(s&&s->owner!=d){fail(d,E_INVALIDARG);return;}
     }
-    if(!slot)d->sampler=states[0].pDrvPrivate;
+    for(UINT i=0;i<n;i++)d->samplers[slot+i]=states[i].pDrvPrivate;
 }
+/* ClearState can unbind slots on stages outside the 9_1 pipeline. Never
+ * dereference a null callback or silently accept an unsupported binding. */
+static void APIENTRY unusedShader(D3D10DDI_HDEVICE h,D3D10DDI_HSHADER s)
+{if(s.pDrvPrivate)fail(h.pDrvPrivate,E_NOTIMPL);}
+static void APIENTRY unusedResources(D3D10DDI_HDEVICE h,UINT start,UINT n,const D3D10DDI_HSHADERRESOURCEVIEW *a)
+{
+    (void)start;
+    for(UINT i=0;a&&i<n;i++)if(a[i].pDrvPrivate){fail(h.pDrvPrivate,E_NOTIMPL);return;}
+}
+static void APIENTRY unusedSamplers(D3D10DDI_HDEVICE h,UINT start,UINT n,const D3D10DDI_HSAMPLER *a)
+{
+    (void)start;
+    for(UINT i=0;a&&i<n;i++)if(a[i].pDrvPrivate){fail(h.pDrvPrivate,E_NOTIMPL);return;}
+}
+static void APIENTRY unusedCB(D3D10DDI_HDEVICE h,UINT start,UINT n,const D3D10DDI_HRESOURCE *a)
+{
+    (void)start;
+    for(UINT i=0;a&&i<n;i++)if(a[i].pDrvPrivate){fail(h.pDrvPrivate,E_NOTIMPL);return;}
+}
+static void APIENTRY unusedCB1(D3D10DDI_HDEVICE h,UINT start,UINT n,const D3D10DDI_HRESOURCE *a,const UINT *first,const UINT *count)
+{(void)first;(void)count;unusedCB(h,start,n,a);}
+static void APIENTRY unusedSO(D3D10DDI_HDEVICE h,UINT n,UINT clearCount,const D3D10DDI_HRESOURCE *a,const UINT *offsets)
+{(void)clearCount;(void)offsets;unusedCB(h,0,n,a);}
+static void APIENTRY setPredicate(D3D10DDI_HDEVICE h,D3D10DDI_HQUERY q,BOOL value)
+{(void)value;if(q.pDrvPrivate)fail(h.pDrvPrivate,E_NOTIMPL);}
 #include "j250_event.inc"
 #include "j250_ddi11_1.inc"
 static void deviceFunctions11_0(D3D11DDI_DEVICEFUNCS *f)
@@ -1388,6 +1446,7 @@ static void deviceFunctions11_0(D3D11DDI_DEVICEFUNCS *f)
     f->pfnResourceCopyRegion=copyRegion;
     f->pfnResourceUpdateSubresourceUP=updatePixels;
     f->pfnDefaultConstantBufferUpdateSubresourceUP=updatePixels;
+    f->pfnGsSetConstantBuffers=f->pfnHsSetConstantBuffers=f->pfnDsSetConstantBuffers=f->pfnCsSetConstantBuffers=unusedCB;
     f->pfnVsSetConstantBuffers=vsConstants;
     f->pfnPsSetConstantBuffers=psConstants;
     f->pfnFlush=flushImmediate;
@@ -1403,6 +1462,7 @@ static void deviceFunctions11_1(D3D11_1DDI_DEVICEFUNCS *f)
     f->pfnCreateVertexShader=createVS11_1;f->pfnCreatePixelShader=createPS11_1;
     f->pfnResourceCopyRegion=copyRegion11_1;f->pfnResourceUpdateSubresourceUP=updatePixels11_1;
     f->pfnDefaultConstantBufferUpdateSubresourceUP=updatePixels11_1;
+    f->pfnGsSetConstantBuffers=f->pfnHsSetConstantBuffers=f->pfnDsSetConstantBuffers=f->pfnCsSetConstantBuffers=unusedCB1;
     f->pfnVsSetConstantBuffers=vsConstants11_1;f->pfnPsSetConstantBuffers=psConstants11_1;
     f->pfnFlush=flush11_1;f->pfnDiscard=discard11_1;f->pfnClearView=clearView11_1;
     f->pfnCheckDirectFlipSupport=directFlip11_1;
@@ -1464,10 +1524,15 @@ static HRESULT APIENTRY caps(D3D10DDI_HADAPTER h,const D3D10_2DDIARG_GETCAPS *a)
     default:return E_NOTIMPL;
     }
     if(a->DataSize!=bytes)return E_INVALIDARG;
-    /* An ABI-correct 11.1 table is not a complete feature-level implementation.
-     * Leave the pipeline mask at zero while required formats/shaders/queries
-     * remain absent. Optional capabilities are also deliberately conservative. */
-    memset(a->pData,0,bytes);return S_OK;
+    memset(a->pData,0,bytes);
+    /* Opt-in shell trial. 9_1 is a test target, not a conformance claim.
+     * Never advertise this in the display-only or scratch build. */
+#if defined(J250_SHELL_TRIAL_91) && !defined(J250_TEST_SCRATCH_DRAW)
+    if(a->Type==D3D11DDICAPS_3DPIPELINESUPPORT)
+        ((D3D11DDI_3DPIPELINESUPPORT_CAPS*)a->pData)->Caps=
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_1);
+#endif
+    return S_OK;
 }
 static HRESULT APIENTRY closeAdapter(D3D10DDI_HADAPTER h)
 { return h.pDrvPrivate==&adapterTag?S_OK:E_INVALIDARG; }

@@ -19,7 +19,7 @@
 
 typedef struct { uint32_t type, index, row, swizzle, mask, mod, literal[4]; } J250Operand;
 typedef struct { uint32_t op, sat, sources, jump, nonzero; J250Operand a[4]; } J250Instruction;
-typedef struct { uint32_t count, stage, inputs[3], outputs[3], sampled, cb_rows[J250_VM_CB]; J250Instruction ins[J250_VM_INS]; } J250Program;
+typedef struct { uint32_t count, stage, inputs[3], outputs[3], sampled, resource_slot, sampler_slot, cb_rows[J250_VM_CB]; J250Instruction ins[J250_VM_INS]; } J250Program;
 typedef struct { const void *data; uint32_t bytes; } J250Constants;
 typedef void (*J250SampleFn)(const void *ctx,float u,float v,float rgba[4]);
 static inline float j250_float(uint32_t v) { float f; memcpy(&f,&v,4); return f; }
@@ -112,11 +112,11 @@ static inline int j250_program(J250Program *p,const uint32_t *code,uint32_t word
         if(op>=88u&&op<=106u){
             if(p->count)return 0;
             if(op==88u){
-                if(stage!=2||resource||len!=4||t!=0x04001858u||a[0]!=0x00107000u||a[1]||a[2]!=0x5555u)return 0;
-                resource=1;
+                if(stage!=2||resource||len!=4||t!=0x04001858u||a[0]!=0x00107000u||a[1]>=128u||a[2]!=0x5555u)return 0;
+                resource=a[1]+1u;
             }else if(op==90u){
-                if(stage!=2||sampler||len!=3||t!=0x0300005au||a[0]!=0x00106000u||a[1])return 0;
-                sampler=1;
+                if(stage!=2||sampler||len!=3||t!=0x0300005au||a[0]!=0x00106000u||a[1]>=16u)return 0;
+                sampler=a[1]+1u;
             }else if(op==106u){if(len!=1||(t&0x00fff800u)>0x800u)return 0;}
             else if(op==104u){if(len!=2||seen_temps||*a>J250_VM_TEMPS||(t&0x00fff800u))return 0;temps=*a;seen_temps=1;}
             else if(op==89u){
@@ -141,7 +141,7 @@ static inline int j250_program(J250Program *p,const uint32_t *code,uint32_t word
                 }
             }
         }else if(op==69u){
-            /* Single 2D float resource t0, ordinary sampler s0. Optional
+            /* Single 2D float resource and ordinary sampler in any declared slots. Optional
              * SM5 resource-dimension/return-type extension, no offsets. */
             if(stage!=2||!resource||!sampler||p->count==J250_VM_INS||(t&0x00ffd800u))return 0;
             if(t&0x80000000u){
@@ -156,7 +156,8 @@ static inline int j250_program(J250Program *p,const uint32_t *code,uint32_t word
                 if(o->type==8u&&o->row>=p->cb_rows[o->index])return 0;
                 if(o->type==2u){if(o->mask&~p->outputs[o->index])return 0;written[o->index]|=o->mask;}
             }
-            if(end-a!=4||(a[0]&~0xff0u)!=0x00107006u||a[1]||a[2]!=0x00106000u||a[3])return 0;
+            if(end-a!=4||(a[0]&~0xff0u)!=0x00107006u||a[1]!=resource-1u||a[2]!=0x00106000u||a[3]!=sampler-1u)return 0;
+            p->resource_slot=a[1];p->sampler_slot=a[3];
             s->a[2].swizzle=(a[0]>>4)&255u;p->sampled=1;
         }else if(j250_flow_op(op)){
             uint32_t cond=j250_flow_cond(op),at=p->count;

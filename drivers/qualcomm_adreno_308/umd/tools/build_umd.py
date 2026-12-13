@@ -48,13 +48,13 @@ def flags(clang, wdk, vfs):
               '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-pragma-pack', '-fstack-usage',
               '-ivfsoverlay', str(vfs), '-I', str(ROOT / 'include'),
               '-I', str(ROOT.parent / 'render-kmd/include')]
-    for inc in [builtin, wdk/'Include/um', wdk/'Include/shared', wdk/'Include/km/crt']:
+    for inc in [builtin, wdk/'Include/um', wdk/'Include/shared', Path('C:/Program Files (x86)/Windows Kits/8.1/Include/um'),Path('C:/Program Files (x86)/Windows Kits/8.1/Include/shared'),wdk/'Include/km/crt']:
         result += ['-isystem', str(inc)]
     return result
 
 
 def library(wdk, name):
-    matches = [p for p in (wdk/'Lib/winv6.3/um/arm').iterdir() if p.name.lower() == name.lower()]
+    matches = [p for p in (wdk/'Lib/winv6.3/um/arm' if (wdk/'Lib/winv6.3/um/arm').exists() else Path('C:/Program Files (x86)/Windows Kits/8.1/Lib/winv6.3/um/arm')).iterdir() if p.name.lower() == name.lower()]
     if len(matches) != 1:
         raise FileNotFoundError(name)
     return matches[0]

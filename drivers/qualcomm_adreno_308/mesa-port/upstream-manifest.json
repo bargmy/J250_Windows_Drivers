@@ -1,0 +1,11 @@
+{
+  "mesa_version": "24.3.0",
+  "archive_url": "https://archive.mesa3d.org/mesa-24.3.0.tar.xz",
+  "archive_file": "mesa-24.3.0.tar.xz",
+  "archive_sha256": "97813fe65028ef21b4d4e54164563059e8408d8fee3489a2323468d198bf2efc",
+  "patch_file": "ir3-export.patch",
+  "patch_sha256": "979c5cdf23b0b6e540a9c956e4fcb7555aa92f6254288fd47532cc60863e57ad",
+  "patched_file": "src/gallium/drivers/freedreno/ir3/ir3_cmdline.c",
+  "original_file_sha256": "a24687207439b6b006cc3c246ea02e081463a22ac4dfdac2deda229904086719",
+  "patched_file_sha256": "7055327079c28c77d54751512a2990b6a5a43afa7d6bd6d5711dbb5a42249dec"
+}

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifdef PHONE_TEST
 #include "private.h"
+#include "sm4_texture.h"
 #else
 #include "j250umd11.c"
 #include "programs.h"
@@ -217,8 +218,8 @@ UINT J250IntegrationResources(UINT bgra){
         f.pfnIaSetTopology(d,D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         static Shader shaders[2];
         D3D10DDI_HSHADER vs={shaders},ps={shaders+1};
-        f.pfnCreateVertexShader(d,vsCode,vs,(D3D10DDI_HRTSHADER){0},NULL);
-        f.pfnCreatePixelShader(d,psCode,ps,(D3D10DDI_HRTSHADER){0},NULL);
+        f.pfnCreateVertexShader(d,bgra?sm4solidvs:vsCode,vs,(D3D10DDI_HRTSHADER){0},NULL);
+        f.pfnCreatePixelShader(d,bgra?sm4solidps:psCode,ps,(D3D10DDI_HRTSHADER){0},NULL);
         f.pfnVsSetShader(d,vs);f.pfnPsSetShader(d,ps);T(!error);
         f.pfnCreateResource(d,&b,vertex,(D3D10DDI_HRTRESOURCE){(HANDLE)13});T(!error);
         f.pfnIaSetVertexBuffers(d,0,1,&vertex,&stride,&offset);T(!error);
@@ -237,6 +238,7 @@ UINT J250IntegrationResources(UINT bgra){
         View inputView={0};D3D10DDI_HSHADERRESOURCEVIEW ih={&inputView};
         f.pfnCreateShaderResourceView(d,&srv,ih,(D3D10DDI_HRTSHADERRESOURCEVIEW){0});
         f.pfnPsSetShaderResources(d,0,1,&ih);T(!error&&sampled.views==1);
+        f.pfnPsSetShaderResources(d,127,1,&ih);T(!error&&storage.inputs[127]==&inputView);
         Sampler sampler={0};D3D10DDI_HSAMPLER sh={&sampler};
         D3D10_DDI_SAMPLER_DESC sd={0};
         sd.Filter=D3D10_DDI_FILTER_MIN_MAG_MIP_LINEAR;
@@ -245,8 +247,9 @@ UINT J250IntegrationResources(UINT bgra){
         sd.AddressU=D3D10_DDI_TEXTURE_ADDRESS_WRAP;
         f.pfnCreateSampler(d,&sd,sh,(D3D10DDI_HRTSAMPLER){0});T(!error&&sampler.bits==39);
         f.pfnPsSetSamplers(d,0,1,&sh);
-        f.pfnCreateVertexShader(d,texvs,vs,(D3D10DDI_HRTSHADER){0},NULL);
-        f.pfnCreatePixelShader(d,texps,ps,(D3D10DDI_HRTSHADER){0},NULL);
+        f.pfnPsSetSamplers(d,15,1,&sh);T(!error&&storage.samplers[15]==&sampler);
+        f.pfnCreateVertexShader(d,bgra?sm4texvs:texvs,vs,(D3D10DDI_HRTSHADER){0},NULL);
+        f.pfnCreatePixelShader(d,bgra?sm4texps:texps,ps,(D3D10DDI_HRTSHADER){0},NULL);
         f.pfnVsSetShader(d,vs);f.pfnPsSetShader(d,ps);T(!error);
         FLOAT tv[30]={-1,-1,.5f,1,1,1,1,1,0,1, 0,1,.5f,1,1,1,1,1,.5f,0, 1,-1,.5f,1,1,1,1,1,1,1};
         stride=40;initial.pSysMem=tv;dim.TexelWidth=dim.PhysicalWidth=sizeof(tv);
@@ -285,14 +288,57 @@ UINT J250IntegrationResources(UINT bgra){
         f.pfnSetBlendState(d,bh,NULL,0);f.pfnDraw(d,3,0);T(!error&&ITKmdExecuted()==15);
         f.pfnSetBlendState(d,bh,NULL,~0U);
         f.pfnDraw(d,3,0);T(!error&&ITKmdExecuted()==18);
+        /* Exercise both sides of the 192-vertex preflight cache boundary. */
+        f.pfnDrawInstanced(d,3,64,0,0);T(!error&&ITKmdExecuted()==210);
+        f.pfnDrawInstanced(d,3,65,0,0);T(!error&&ITKmdExecuted()==405);
         f.pfnDestroyDepthStencilState(d,dh);f.pfnDestroyRasterizerState(d,rh);
         f.pfnDestroyElementLayout(d,lh);
         f.pfnDestroyBlendState(d,bh);T(!storage.blend);
-        f.pfnDestroySampler(d,sh);f.pfnDraw(d,3,0);T(error==E_INVALIDARG&&ITKmdExecuted()==18);error=0;
-        f.pfnDestroyShaderResourceView(d,ih);T(!sampled.views);
+        f.pfnDestroySampler(d,sh);f.pfnDraw(d,3,0);T(error==E_INVALIDARG&&ITKmdExecuted()==405&&!storage.samplers[15]);error=0;
+        f.pfnDestroyShaderResourceView(d,ih);T(!sampled.views&&!storage.inputs[0]&&!storage.inputs[127]);
         f.pfnDestroyResource(d,sampleResource);f.pfnDestroyShader(d,vs);f.pfnDestroyShader(d,ps);
         f.pfnDestroyResource(d,vertex);f.pfnDestroyRenderTargetView(d,colorHandle);
         f.pfnDestroyResource(d,colorTarget);T(!error);
+    }
+#endif
+#ifdef PHONE_TEST
+    {
+        static Shader shader[2];static Texture vertex;
+        D3D10DDI_HSHADER vs={shader},ps={shader+1};
+        D3D10DDI_HRESOURCE vb={&vertex};
+        D3D10DDI_HSHADERRESOURCEVIEW ih={0};View input={0};ih.pDrvPrivate=&input;
+        D3D11DDIARG_CREATESHADERRESOURCEVIEW srv={0};
+        f.pfnDestroyResource(d,dst);T(!error);
+        res.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;
+        f.pfnCreateResource(d,&res,dst,(D3D10DDI_HRTRESOURCE){(HANDLE)11});T(!error);
+        srv.hDrvResource=dst;srv.ResourceDimension=res.ResourceDimension;srv.Format=res.Format;
+        srv.Tex2D.MipLevels=srv.Tex2D.ArraySize=1;
+        f.pfnCreateShaderResourceView(d,&srv,ih,(D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+        f.pfnPsSetShaderResources(d,0,1,&ih);
+        f.pfnSetRenderTargets(d,&v,1,0,(D3D10DDI_HDEPTHSTENCILVIEW){0},NULL,NULL,1,0,0,0);
+        f.pfnIaSetTopology(d,D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        f.pfnCreateVertexShader(d,sm4texvs,vs,(D3D10DDI_HRTSHADER){0},NULL);
+        f.pfnCreatePixelShader(d,sm4texps,ps,(D3D10DDI_HRTSHADER){0},NULL);
+        f.pfnVsSetShader(d,vs);f.pfnPsSetShader(d,ps);
+        T(!error&&shader[0].textured&&shader[1].textured);
+        Sampler sampler={0};D3D10DDI_HSAMPLER sh={&sampler};D3D10_DDI_SAMPLER_DESC sd={0};
+        sd.Filter=D3D10_DDI_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU=sd.AddressV=sd.AddressW=D3D10_DDI_TEXTURE_ADDRESS_CLAMP;
+        f.pfnCreateSampler(d,&sd,sh,(D3D10DDI_HRTSAMPLER){0});f.pfnPsSetSamplers(d,0,1,&sh);T(!error);
+        FLOAT tv[30]={-1,-1,.5f,1,1,1,1,1,0,1, 0,1,.5f,1,1,1,1,1,.5f,0, 1,-1,.5f,1,1,1,1,1,1,1};
+        UINT stride=40,offset=0;
+        D3D10_DDIARG_SUBRESOURCE_UP initial={tv,0,0};
+        D3D10DDI_MIPINFO dim={120,1,1,120,1,1};
+        D3D11DDIARG_CREATERESOURCE b={0};
+        b.ResourceDimension=D3D10DDIRESOURCE_BUFFER;b.BindFlags=D3D10_DDI_BIND_VERTEX_BUFFER;
+        b.Usage=D3D10_DDI_USAGE_IMMUTABLE;b.pMipInfoList=&dim;b.pInitialDataUP=&initial;
+        b.ArraySize=b.MipLevels=1;
+        f.pfnCreateResource(d,&b,vb,(D3D10DDI_HRTRESOURCE){(HANDLE)13});
+        f.pfnIaSetVertexBuffers(d,0,1,&vb,&stride,&offset);T(!error);
+        f.pfnDraw(d,3,0);T(!error&&ITKmdExecuted()==5);
+        f.pfnDestroyResource(d,vb);f.pfnDestroySampler(d,sh);
+        f.pfnDestroyShader(d,vs);f.pfnDestroyShader(d,ps);
+        f.pfnDestroyShaderResourceView(d,ih);T(!error);
     }
 #endif
     UINT expected=calls+1;

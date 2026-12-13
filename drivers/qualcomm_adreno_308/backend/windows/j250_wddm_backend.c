@@ -381,7 +381,14 @@ NTSTATUS APIENTRY J250WddmSetSource(CONST HANDLE handle,CONST DXGKARG_SETVIDPNSO
 {
     J250_DEVICE *d=handle;
     if(!d||!d->RenderOnline||!d->RenderBackend)return STATUS_DEVICE_NOT_READY;
-    return J250RenderSelectPrimary(d->RenderBackend->Adapter,args,BindPrimary,d->RenderBackend);
+    NTSTATUS result=J250RenderSelectPrimary(d->RenderBackend->Adapter,args,BindPrimary,d->RenderBackend);
+    if(args && args->hAllocation && KeGetCurrentIrql()==PASSIVE_LEVEL){
+        J250BootValue(L"SourceFlags60",args->Flags.Value);
+        J250BootValue(L"SourceSegment60",args->PrimarySegment);
+        J250BootValue(L"SourceOffset60",args->PrimaryAddress.LowPart);
+        J250BootValue(L"SourceResult60",result);
+    }
+    return result;
 }
 
 static VOID KickWorker(PVOID context)
@@ -768,11 +775,13 @@ NTSTATUS J250WddmBackendCreate(J250_DEVICE *display,const CM_RESOURCE_LIST *reso
     status=J250GpuLease(display,&b->Lease);
     if(!NT_SUCCESS(status)){ExFreePoolWithTag(b,BACKEND_TAG);return status;}
     low.QuadPart=PAGE_SIZE;high.QuadPart=0xffffffffULL;boundary.QuadPart=0;
+    J250BootValue(L"BackendStep",1);
     b->Tables=MmAllocateContiguousMemorySpecifyCache(J250_VM_TABLE_BYTES,low,high,boundary,MmNonCached);
     b->Owners=ExAllocatePoolWithTag(NonPagedPoolNx,J250_VM_PAGES*sizeof(*b->Owners),BACKEND_TAG);
     b->Bindings=ExAllocatePoolWithTag(NonPagedPoolNx,
         J250_RENDER_MAX_JOB_REFS*sizeof(*b->Bindings),BACKEND_TAG);
     if(!b->Tables||!b->Owners||!b->Bindings){status=STATUS_INSUFFICIENT_RESOURCES;goto fail;}
+    J250BootValue(L"BackendStep",2);
     physical=MmGetPhysicalAddress(b->Tables);
     if(physical.QuadPart<=0||(ULONGLONG)physical.QuadPart+J250_VM_TABLE_BYTES>0x100000000ULL||
        (physical.LowPart&(PAGE_SIZE-1U))||((ULONG_PTR)b->Tables&(PAGE_SIZE-1U))){
@@ -793,28 +802,36 @@ NTSTATUS J250WddmBackendCreate(J250_DEVICE *display,const CM_RESOURCE_LIST *reso
     vm.authorize_dummy=AuthorizeDummy;vm.publish_root=Publish;
     mmu.context=b;mmu.read32=ReadMmu;mmu.write32=WriteMmu;mmu.barrier=Barrier;
     mmu.clean_tables=CleanTables;mmu.now_us=Now;mmu.delay_us=Delay;mmu.quiesced=Quiesced;mmu.route_valid=Route;
+    J250BootValue(L"BackendStep",3);
     if(j250_vm_switch_init(&b->Switch,&mmu,b->Tables,physical.LowPart,J250_VM_TABLE_BYTES,GPU_WAIT_US)!=J250_VM_OK||
        j250_vm_build(&b->Vm,&vm,&config)!=J250_VM_OK){status=STATUS_DEVICE_CONFIGURATION_ERROR;goto fail;}
+    J250BootValue(L"BackendStep",4);
     status=GpuStatus(j250_gpu_quiesce(b->Lease.Core,GPU_WAIT_US));
     if(!NT_SUCCESS(status))goto fail;
+    J250BootValue(L"BackendStep",5);
     if(j250_vm_activate(&b->Vm)!=J250_VM_OK){status=STATUS_DEVICE_HARDWARE_ERROR;goto fail;}
     if(b->Lease.Core->config.region_count>=J250_GPU_MAX_REGIONS){status=STATUS_DEVICE_CONFIGURATION_ERROR;goto fail;}
     {
         struct j250_gpu_region *region=&b->Lease.Core->config.regions[b->Lease.Core->config.region_count++];
         region->gpu_address=J250_VM_BASE;region->bytes=J250_VM_BYTES;region->access=J250_GPU_READ|J250_GPU_WRITE;
     }
+    J250BootValue(L"BackendStep",6);
     status=GpuStatus(j250_gpu_restart(b->Lease.Core,GPU_WAIT_US));
     if(!NT_SUCCESS(status))goto fail;
     RtlZeroMemory(&paging,sizeof(paging));paging.Context=b;paging.Ready=Ready;paging.Enter=PagingEnter;paging.Leave=PagingLeave;
+    J250BootValue(L"BackendStep",7);
     status=J250RenderKmdCreateAdapter(&display->Dxgk,&paging,&b->Adapter);
     if(!NT_SUCCESS(status))goto fail;
+    J250BootValue(L"BackendStep",8);
     status=StartWorker(b);
     if(!NT_SUCCESS(status))goto fail;
     InterlockedExchange(&b->Ready,TRUE);
     RtlZeroMemory(&rendering,sizeof(rendering));rendering.Context=b;rendering.Ready=Ready;
     rendering.KickWorker=KickWorker;rendering.StopAndHalt=StopAndHalt;rendering.Restart=Restart;
+    J250BootValue(L"BackendStep",9);
     status=J250RenderKmdConfigureRendering(b->Adapter,&rendering);
     if(!NT_SUCCESS(status))goto fail;
+    J250BootValue(L"BackendStep",10);
     b->Configured=TRUE;*out=b;return STATUS_SUCCESS;
 fail:
     cleanup=J250WddmBackendDestroy(b);

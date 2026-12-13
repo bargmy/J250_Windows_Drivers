@@ -113,7 +113,7 @@ def build(args):
 
         memory = compile_source(PROJECT / 'umd/src/j250_memory.c')
         if not args.vsync_only:
-            driver = compile_source(ROOT / 'j250umd11.c')
+            driver = compile_source(ROOT / 'j250umd11.c', defines=['-DJ250_SHELL_TRIAL_91=1'] if args.shell_trial_91 else [])
             link('j250umd11.dll', [memory, driver],
                  options=['/dll', '/noentry', '/export:OpenAdapter10_2', '/export:OpenAdapter10',
                           '/implib:' + str(out / 'j250umd11.lib')])
@@ -137,12 +137,14 @@ def build(args):
             link('scratch.dll', [memory, scratch],
                  options=['/dll', '/noentry', '/export:OpenAdapter10_2', '/export:OpenAdapter10',
                           '/implib:' + str(out / 'scratch.lib')])
+            headless = compile_source(ROOT / 'headless.c', 'headless', fixture=True)
+            link('headless.exe', [memory, headless], [out / 'scratch.lib', kernel32], ['/entry:mainCRTStartup'])
             draw = compile_source(ROOT / 'draw.c', fixture=True)
             present = compile_source(ROOT / 'present.c', fixture=True)
             link('draw11.exe', [memory, draw, present],
                  [out / 'scratch.lib', kernel32, user32, d3d11], ['/entry:mainCRTStartup'])
 
-    source_files = [ROOT / 'j250umd11.c', ROOT / 'private.h', ROOT / 'texture_programs.h',
+    source_files = [ROOT / 'j250umd11.c', ROOT / 'private.h', ROOT / 'texture_programs.h', ROOT / 'sm4_texture.h',
                     PROJECT / 'umd/src/j250_memory.c',
                     PROJECT / 'render-kmd/include/j250_render_wire.h',
                     PROJECT / 'project/windows/driver/include/j250_draw.h',
@@ -150,7 +152,7 @@ def build(args):
     if args.fixtures:
         source_files += [ROOT / 'phone.c', ROOT / 'test.c']
     if args.scratch_fixture:
-        source_files += [ROOT / 'draw.c', ROOT / 'draw_fixture.inc', ROOT / 'present.c', ROOT / 'programs.h']
+        source_files += [ROOT / 'headless.c', ROOT / 'draw.c', ROOT / 'draw_fixture.inc', ROOT / 'present.c', ROOT / 'programs.h']
     if args.vsync_only:
         source_files += [ROOT / 'vsync.c']
     report = {'status': 'PASS', 'target': 'ARMNT / Windows RT 8.1',
@@ -159,7 +161,7 @@ def build(args):
               'source_sha256': {str(p.relative_to(PROJECT)): hashlib.sha256(p.read_bytes()).hexdigest()
                                 for p in source_files},
               'windows_runtime_or_gpu_executed': False,
-              'feature_level_conformance_verified': False}
+              'shell_trial_91':args.shell_trial_91,'feature_level_conformance_verified': False}
     (out / 'umd11-build.json').write_text(json.dumps(report, indent=2) + '\n')
     return report
 
@@ -171,6 +173,7 @@ def main():
     p.add_argument('--clang', default='clang')
     p.add_argument('--lld', default='lld-link')
     p.add_argument('--out', type=Path, default=ROOT / 'build')
+    p.add_argument('--shell-trial-91', action='store_true', help='Experimental 9_1 shell trial only, incomplete support')
     p.add_argument('--fixtures', action='store_true', help='Also build the standalone callback test executable')
     p.add_argument('--scratch-fixture', action='store_true',
                    help='Also build the historical private-escape scratch draw fixture; not a runtime test')

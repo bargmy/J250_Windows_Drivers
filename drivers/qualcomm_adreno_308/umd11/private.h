@@ -35,8 +35,8 @@ typedef struct Device {
     /* D3D11.1 offsets/counts are in 16-byte constants, not bytes. */
     UINT constantFirst[2][J250_VM_CB],constantCount[2][J250_VM_CB];
     UINT vertexOffset[J250_IA_SLOTS],stride[J250_IA_SLOTS],indexOffset,indexSize;
-    struct View *target,*input,*depthView;
-    Sampler *sampler;
+    struct View *target,*inputs[128],*depthView;
+    Sampler *samplers[16];
     Blend *blend;
     FLOAT blendFactor[4];
     Layout *layout;
