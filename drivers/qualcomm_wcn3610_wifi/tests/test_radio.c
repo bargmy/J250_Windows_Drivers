@@ -275,11 +275,12 @@ static void process_command(struct machine *m,const uint8_t *p,size_t bytes)
     case 14:
         assert(bytes==9&&p[8]==0&&m->self_configured);n=13;
         m->self_configured=m->self_dpu=m->self_signature=0;break;
-    case 16:assert(bytes==470&&!memcmp(p+8,ap_mac,6));n=29;bss_response(q+8);
+    case 16:assert(p[362]==12&&p[363]==12);assert(bytes==470&&!memcmp(p+8,ap_mac,6));n=29;bss_response(q+8);
         if(p[77])put32(q+8,(uint32_t)m->post_bss_status);
         break;
     case 18:assert(bytes==9&&p[8]==0&&!m->self_configured);n=13;break;
-    case 20:assert(bytes==31&&p[14]==6&&!memcmp(p+8,ap_mac,6));n=13;break;
+    case 20:assert(bytes==31&&p[14]==6&&!memcmp(p+8,ap_mac,6)&&p[30]==0xbf);
+        n=13;q[12]=12;break;
     case 12:
         assert(bytes==114&&p[41]==1&&!memcmp(p+18,own_mac,6));n=21;q[12]=0;q[13]=0;q[14]=1;
         q[15]=3;q[16]=4;q[17]=2;q[18]=4;q[19]=5;
@@ -711,7 +712,20 @@ static void test_join_rejection_and_unsolicited_loss(void)
     assert(join_ap(m,&a)==RADIO_TIMEOUT);
     assert(m->tx_management==3);
     assert(m->now-begin<=7000&&m->commands[16]==1&&!m->commands[22]);
-    assert(m->commands[18]==1&&!m->report[REPORT_SLOT+10]);stop_and_destroy(m);
+    assert(m->commands[18]==1&&!m->report[REPORT_SLOT+10]);
+    assert(a.auth_retry_safe && m->now-begin<3000 && !wcnss_radio_bss(m->radio)->count);
+    m->no_auth=0;
+    assert(scan_channel(m,1000)==RADIO_OK&&join_ap(m,&a)==RADIO_OK&&!a.auth_retry_safe);
+    stop_and_destroy(m);
+
+    /* Build 241 field failure: no authentication response, then no
+     * DELETE_BSS response. A fresh join must not reuse the firmware state. */
+    m=start(0);assert(scan_channel(m,1000)==RADIO_OK);
+    m->no_auth=1;m->drop_request=18;
+    assert(join_ap(m,&a)==RADIO_TIMEOUT&&!a.auth_retry_safe);
+    assert(m->commands[18]==1&&m->report[REPORT_SLOT+10]);
+    assert(scan_channel(m,1000)==RADIO_NOT_READY);
+    stop_and_destroy(m);
 
     m=start(0);assert(scan_channel(m,1000)==RADIO_OK);m->avoid_during_auth=1;
     assert(join_ap(m,&a)==RADIO_REJECTED);

@@ -61,7 +61,7 @@ static void record(struct wcnss_radio *r,unsigned stage,int result)
     p[12]=(uint32_t)r->last_error;p[13]=r->avoided_channels;
     p[14]=r->bss_created?r->bss.bss_index:255;
     p[15]=r->self_created?r->self.station_index:255;
-    p[16]=241;p[17]=r->last_request;p[18]=r->last_reply;p[19]=r->firmware_status;
+    p[16]=243;p[17]=r->last_request;p[18]=r->last_reply;p[19]=r->firmware_status;
     p[20]=r->last_channel;p[21]=r->scan_mask;p[22]=(uint32_t)r->dma.failed;
     p[23]=(uint32_t)r->dma.tx[0].pending;p[24]=(uint32_t)r->dma.tx[1].pending;
     r->report[244] = r->dma.error_mask;
@@ -146,8 +146,10 @@ static int preflight(struct wcnss_radio *r)
     for(unsigned i=0;i<32;++i) {
         int rc=wcnss_smd_receive(&r->channel,r->reply,sizeof(r->reply),&r->reply_bytes);
         if(rc==SMD_AGAIN)return RADIO_OK;
-        if(rc!=SMD_OK||indication(r,r->reply,r->reply_bytes)!=1)
+        if(rc!=SMD_OK||indication(r,r->reply,r->reply_bytes)!=1) {
+            if(rc==SMD_OK && r->reply_bytes>=2)r->last_reply=le16(r->reply);
             return poison(r,RADIO_RESET_REQUIRED);
+        }
     }
     return poison(r,RADIO_RESET_REQUIRED);
 }
@@ -179,7 +181,10 @@ static int exchange(struct wcnss_radio *r,size_t bytes)
                 if(le16(r->reply)==expected) {
                     r->last_reply=expected;return RADIO_OK;
                 }
-                if(indication(r,r->reply,r->reply_bytes)!=1)return poison(r,RADIO_RESET_REQUIRED);
+                if(indication(r,r->reply,r->reply_bytes)!=1) {
+                    r->last_reply=le16(r->reply);
+                    return poison(r,RADIO_RESET_REQUIRED);
+                }
             } else if(rc!=SMD_AGAIN)return poison(r,RADIO_IO);
         }
         rc=progress(r,1);
@@ -517,6 +522,8 @@ int wcnss_radio_join(struct wcnss_radio *r,const struct wcnss_radio_join *reques
     if(!duration||duration>9000)duration=9000;
     int rc=set_deadline(r,duration);if(rc)return rc;
     rc=wcnss_station_prepare(&r->station,request,r->mac,now(r));if(rc)return rc;
+    int unanswered=0;
+    r->last_channel=channel;
     r->station.deadline_ms=r->deadline;
     r->report[250]=0;r->report[251]=r->report[252]=UINT32_MAX;
     r->busy=1;r->disconnect_pending=0;wcnss_security_clear(&r->security);record(r,20,0);
@@ -528,12 +535,19 @@ int wcnss_radio_join(struct wcnss_radio *r,const struct wcnss_radio_join *reques
     if(rc)goto done;
     r->link_prepared=1;
     rc=prima(r,wcnss_prima_join(r->command,sizeof(r->command),r->profile,
-            r->station.profile.bssid,r->mac,channel,0,0),&response);
+            r->station.profile.bssid,r->mac,channel,0,-65),&response);
     if(rc)goto done;
-    if(wcnss_station_prima_bss(&r->station,0,255,255,0,&bss)) {rc=RADIO_BAD;goto done;}
+    /* Match wcn36xx JOIN (0xbf). Carry the firmware-selected power
+     * into both BSS configurations instead of forcing a zero ceiling.
+     * Reject implausible values and never raise the firmware limit. */
+    int8_t power=response.tx_mgmt_power;
+    r->report[251]=(uint8_t)power;
+    if(power < -30 || power > 30)power=0;
+    if(wcnss_station_prima_bss(&r->station,0,255,255,power,&bss)) {rc=RADIO_BAD;goto done;}
     rc=prima(r,wcnss_prima_config_bss(r->command,sizeof(r->command),r->profile,&bss),&response);
     if(rc)goto done;
     if(!valid_bss_result(r,&response.bss)) {rc=poison(r,RADIO_IO);goto done;}
+    r->report[252]=(uint8_t)response.bss.tx_mgmt_power;
     r->bss=response.bss;r->bss_created=1;record(r,21,0);
     uint64_t last_tx=0;
     unsigned attempts=0;
@@ -560,6 +574,11 @@ int wcnss_radio_join(struct wcnss_radio *r,const struct wcnss_radio_join *reques
                 else if(rc!=RADIO_NO_SPACE)break;
             }
             r->report[auth?253:254]=attempts;
+            /* Reserve time for a fresh scan instead of idling for the
+             * remainder of the Windows connect deadline after TX drains. */
+            if(auth && attempts==3 && tick-last_tx>=1000 && !r->dma.tx[1].pending) {
+                unanswered=1;rc=RADIO_TIMEOUT;break;
+            }
         }
         rc=progress(r,1);if(rc)break;
         rc=RADIO_PENDING;
@@ -568,7 +587,7 @@ int wcnss_radio_join(struct wcnss_radio *r,const struct wcnss_radio_join *reques
     r->report[249] = (uint32_t)r->station.phase;
     (void)wcnss_station_result(&r->station,association);
     if(rc)goto done;
-    if(wcnss_station_prima_bss(&r->station,1,r->bss.station_index,r->bss.bss_index,0,&bss)||
+    if(wcnss_station_prima_bss(&r->station,1,r->bss.station_index,r->bss.bss_index,power,&bss)||
        wcnss_station_prima_self(&r->station,r->self.station_index,r->bss.bss_index,&self)) {
         rc=RADIO_BAD;goto done;
     }
@@ -609,6 +628,10 @@ done:
             cleanup = disconnect_core(r, 3, 0);
         r->ignore_cancel=0;
         if(cleanup)poison(r,cleanup);
+        else if(unanswered) {
+            association->auth_retry_safe=1;
+            wcnss_bss_cache_init(&r->cache,r->entries,WCNSS_RADIO_BSS_CAPACITY);
+        }
     }
     r->busy=0;record(r,22,rc);return rc;
 }

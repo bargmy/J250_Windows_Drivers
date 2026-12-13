@@ -31,14 +31,17 @@ static BOOLEAN Excluded(JW_ADAPTER *a,const UCHAR bssid[6])
         if(JwMacEqual(bssid,a->Excluded[i])||JwMacEqual(a->Excluded[i],broadcast))return TRUE;
     return FALSE;
 }
-static const struct wcnss_bss_entry *Candidate(JW_ADAPTER *a)
+static const struct wcnss_bss_entry *Candidate(JW_ADAPTER *a,const UCHAR *required)
 {
     const struct wcnss_bss_cache *c=wcnss_radio_bss(a->Radio);
     const struct wcnss_bss_entry *best=NULL;
     static const UCHAR broadcast[6]={255,255,255,255,255,255};
+    ULONGLONG now=JwNowMs(a);
     if(!c||c->count>WCNSS_RADIO_BSS_CAPACITY)return NULL;
     for(size_t i=0;i<c->count;++i){
         const struct wcnss_bss_entry *e=&c->entries[i];
+        if((required&&!JwMacEqual(required,e->info.bssid))||
+           e->host_timestamp_ms>now||now-e->host_timestamp_ms>5000)continue;
         if(e->info.channel<1||e->info.channel>11||!(e->info.capability&1)||
            e->info.ssid_length!=a->DesiredSsid.uSSIDLength||
            RtlCompareMemory(e->info.ssid,a->DesiredSsid.ucSSID,e->info.ssid_length)!=e->info.ssid_length||
@@ -104,7 +107,7 @@ void JwRunConnect(JW_ADAPTER *a)
     JwIndicate(a,NDIS_STATUS_DOT11_CONNECTION_START,&start,sizeof(start),NULL);
     status=DOT11_CONNECTION_STATUS_CANDIDATE_LIST_EXHAUSTED;
     if(a->Halting||a->Shutdown||a->Paused||a->CancelOperation){status=DOT11_CONNECTION_STATUS_CANCELLED;goto done;}
-    candidate=Candidate(a);
+    candidate=Candidate(a,NULL);
     if(!candidate){
         static const UCHAR channels[11]={1,2,3,4,5,6,7,8,9,10,11};
         struct wcnss_radio_scan scan={channels,11,120,3500};
@@ -116,7 +119,7 @@ void JwRunConnect(JW_ADAPTER *a)
             if(rc==RADIO_IO||rc==RADIO_RESET_REQUIRED)InterlockedExchange(&a->RadioFailed,1);
             goto done;
         }
-        candidate=Candidate(a);if(!candidate)goto done;
+        candidate=Candidate(a,NULL);if(!candidate)goto done;
     }
     a->CurrentBss=*candidate;a->CurrentBss.info.ies=a->CurrentBss.ies;
     RtlZeroMemory(&a->Association,sizeof(a->Association));
@@ -128,6 +131,26 @@ void JwRunConnect(JW_ADAPTER *a)
     ULONGLONG now=JwNowMs(a);
     join.timeout_ms=now<deadline?(ULONG)(deadline-now):0;
     rc=join.timeout_ms?wcnss_radio_join(a->Radio,&join,&a->Association):RADIO_TIMEOUT;
+    /* One rescan, same BSSID and security policy, inside the original
+     * deadline. Never replay a rejected join or an uncertain HAL command. */
+    now=JwNowMs(a);
+    if(rc==RADIO_TIMEOUT && a->Association.auth_retry_safe &&
+       now<deadline && deadline-now>=4500 && !a->CancelOperation && !a->Halting && !a->Shutdown){
+        static const UCHAR channels[11]={1,2,3,4,5,6,7,8,9,10,11};
+        struct wcnss_radio_scan scan={channels,11,150,3000};
+        rc=wcnss_radio_scan(a->Radio,&scan);
+        if(rc==RADIO_OK){
+            candidate=Candidate(a,a->CurrentBss.info.bssid);
+            now=JwNowMs(a);
+            rc=RADIO_TIMEOUT;
+            if(candidate && now<deadline && deadline-now>=1500){
+                a->CurrentBss=*candidate;a->CurrentBss.info.ies=a->CurrentBss.ies;
+                JoinParameters(a,&a->CurrentBss,&join);
+                join.timeout_ms=(ULONG)(deadline-now);
+                rc=wcnss_radio_join(a->Radio,&join,&a->Association);
+            }
+        }
+    }
     a->Report[239] = (ULONG)rc;
     if(rc==RADIO_OK){
         /* Polling during join may update/evict cache entries. Use our owned

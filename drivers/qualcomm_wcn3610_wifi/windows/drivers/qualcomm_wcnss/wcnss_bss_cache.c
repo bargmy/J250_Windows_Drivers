@@ -27,7 +27,7 @@ int wcnss_bss_cache_insert(struct wcnss_bss_cache *c, const struct wcnss_dxe_mpd
     }
     size_t i;
     for (i=0;i<c->count;++i)
-        if (equal(c->entries[i].info.bssid,b.bssid,6) && c->entries[i].info.channel==b.channel) break;
+        if (equal(c->entries[i].info.bssid,b.bssid,6)) break;
     if (i==c->count) {
         if (i==c->capacity) { inc(&c->dropped); return 1; }
         ++c->count;

@@ -365,7 +365,7 @@ NDIS_STATUS JwInitialize(NDIS_HANDLE handle, NDIS_HANDLE driverContext,
     NTSTATUS ntstatus;
     const char *stage = "allocate";
     UNREFERENCED_PARAMETER(driverContext);
-    DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_INFO_LEVEL, "J250fWifi: initialize 240\n");
+    DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_INFO_LEVEL, "J250fWifi: initialize 243\n");
     a = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*a), JW_TAG);
     if (!a) return NDIS_STATUS_RESOURCES;
     RtlZeroMemory(a, sizeof(*a));
@@ -505,7 +505,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING registryPath)
         NDIS_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_2,
         NDIS_SIZEOF_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_2);
     c.MajorNdisVersion = 6; c.MinorNdisVersion = 40;
-    c.MajorDriverVersion = 0; c.MinorDriverVersion = 240;
+    c.MajorDriverVersion = 0; c.MinorDriverVersion = 243;
     c.InitializeHandlerEx = JwInitialize; c.HaltHandlerEx = JwHalt;
     c.UnloadHandler = JwUnload; c.PauseHandler = JwPause; c.RestartHandler = JwRestart;
     c.OidRequestHandler = JwOidRequest; c.CancelOidRequestHandler = JwCancelOid;

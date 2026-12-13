@@ -17,6 +17,9 @@ int main(void)
     assert(entries[0].info.ies==entries[0].ies && entries[0].ies[2]=='J');
     payload[14]='K'; assert(entries[0].ies[2]=='J');
     assert(wcnss_bss_cache_insert(&c,&m,6)==0 && c.count==1 && entries[0].ies[2]=='K');
+    payload[sizeof(payload)-1]=5;
+    assert(!wcnss_bss_cache_insert(&c,&m,5)&&c.count==1&&entries[0].info.channel==5);
+    payload[sizeof(payload)-1]=6;
     m.payload=hidden;m.payload_size=sizeof(hidden);
     hidden[10]=0x11;hidden[0]=42;
     assert(wcnss_bss_cache_insert(&c,&m,6)==0 && entries[0].info.ssid_length==3);

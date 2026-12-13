@@ -63,6 +63,7 @@ struct wcnss_radio_association {
     uint8_t request[WCNSS_RADIO_MAX_ASSOC_FRAME];
     uint8_t response[WCNSS_RADIO_MAX_ASSOC_FRAME];
     size_t request_length,response_length;
+    int auth_retry_safe; /* No reply and firmware confirmed teardown. */
 };
 struct wcnss_radio_key {
     int pairwise,remove;
