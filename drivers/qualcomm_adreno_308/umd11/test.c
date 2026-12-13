@@ -1,0 +1,309 @@
+/* SPDX-License-Identifier: MIT */
+#ifdef PHONE_TEST
+#include "private.h"
+#else
+#include "j250umd11.c"
+#include "programs.h"
+#endif
+#include "../render-kmd/tests/integration_bridge.h"
+/* Keep row padding visible: a 16-pixel texture has a 128-byte row. */
+#define TEST_ROW_WORDS (J250_RENDER_ROW_ALIGNMENT / sizeof(UINT))
+#define TEST_PIXEL(x,y) ((y) * TEST_ROW_WORDS + (x))
+static UINT pixels[4][1024],commands[2][64],slot,calls,checks;
+static UINT *allocationPixels(UINT id){
+    if(id==10||id==11)return pixels[id-10];
+#ifndef PHONE_TEST
+    if(id==12||id==14)return pixels[id==12?2:3];
+#endif
+    return NULL;
+}
+static D3DDDI_ALLOCATIONLIST lists[2][2];
+static HRESULT error;
+#ifndef PHONE_TEST
+extern uint32_t ITKmdPresentTest(void);
+static UINT mapped,busyAllocation,failedLockAllocation,lockCalls;
+static HRESULT APIENTRY mockLock(HANDLE rt,D3DDDICB_LOCK *l){
+    UINT id=l->hAllocation;UINT *backing=allocationPixels(id);
+    if(rt!=(HANDLE)1||!backing||!l->Flags.LockEntire||(mapped&(1u<<id)))return E_FAIL;
+    lockCalls++;
+    if(id==failedLockAllocation)return E_OUTOFMEMORY;
+    if(id==busyAllocation)return l->Flags.DonotWait?DXGI_ERROR_WAS_STILL_DRAWING:E_FAIL;
+    mapped|=1u<<id;l->pData=backing;return S_OK;
+}
+static HRESULT APIENTRY mockUnlock(HANDLE rt,const D3DDDICB_UNLOCK *u){
+    if(rt!=(HANDLE)1||u->NumAllocations!=1||!u->phAllocations)return E_FAIL;
+    UINT id=*u->phAllocations;
+    if(!allocationPixels(id)||!(mapped&(1u<<id)))return E_FAIL;
+    mapped&=~(1u<<id);return S_OK;
+}
+static HRESULT APIENTRY presentTest(HANDLE rt,const DXGIDDICB_PRESENT *p){
+    if(rt!=(HANDLE)1||p->hContext!=(HANDLE)7||p->hSrcAllocation!=10||p->hDstAllocation!=11||
+       p->pDXGIContext!=(PVOID)0x6210||p->BroadcastContextCount)return E_FAIL;
+    return ITKmdPresentTest()?E_FAIL:S_OK;
+}
+#endif
+static int reject,broken;
+static HRESULT APIENTRY query(HANDLE h,const D3DDDICB_QUERYADAPTERINFO *a){
+    if(reject)return E_FAIL;
+    return ITKmdQuery(a->pPrivateDriverData,a->PrivateDriverDataSize);
+}
+static HRESULT APIENTRY context(HANDLE h,D3DDDICB_CREATECONTEXT *a){
+    a->hContext= (HANDLE)7;a->pCommandBuffer=commands[0];a->CommandBufferSize=sizeof(commands[0]);
+    a->pAllocationList=lists[0];a->AllocationListSize=2;
+    return ITKmdCreateContext();
+}
+static HRESULT APIENTRY drop(HANDLE h,const D3DDDICB_DESTROYCONTEXT *a){
+    return a->hContext== (HANDLE)7?(HRESULT)ITKmdDestroyContext():E_FAIL;
+}
+static HRESULT APIENTRY allocate(HANDLE h,D3DDDICB_ALLOCATE *a){
+    UINT token=a->hResource?(UINT)a->hResource:12;
+    UINT *backing=allocationPixels(token);
+    if(!backing||a->NumAllocations!=1)return E_FAIL;
+    a->pAllocationInfo->hAllocation=token;
+    return ITKmdAllocate(token,a->pAllocationInfo->pPrivateDriverData,a->pAllocationInfo->PrivateDriverDataSize,
+                         backing,sizeof(pixels[0]));
+}
+static HRESULT APIENTRY release(HANDLE h,const D3DDDICB_DEALLOCATE *a){
+    return ITKmdDestroyAllocation(a->hResource?(UINT)a->hResource:a->HandleList[0]);
+}
+static HRESULT APIENTRY render(HANDLE h,D3DDDICB_RENDER *a){
+    ++calls;
+    if(a->hContext!= (HANDLE)7 || (a->CommandLength!=96&&a->CommandLength!=224))return E_FAIL;
+    if(broken)return S_OK;
+    HRESULT hr=ITKmdRender(commands[slot],a->CommandLength,lists[slot],a->NumAllocations);
+    if(FAILED(hr))return hr;
+    slot^=1;a->pNewCommandBuffer=commands[slot];a->NewCommandBufferSize=sizeof(commands[slot]);
+    a->pNewAllocationList=lists[slot];a->NewAllocationListSize=2;return S_OK;
+}
+static void APIENTRY setError(D3D10DDI_HRTCORELAYER layer,HRESULT hr){error=hr;}
+UINT J250IntegrationError(void){return ITKmdError();}
+UINT J250IntegrationExecuted(void){return ITKmdExecuted();}
+UINT J250IntegrationAssertions(void){return checks+ITKmdAssertions();}
+#define T(x) do{++checks;if(!(x))return __LINE__;}while(0)
+UINT J250IntegrationResources(UINT bgra){
+    static D3D10_2DDI_ADAPTERFUNCS af;
+    static D3DDDI_ADAPTERCALLBACKS ac;
+    static D3DDDI_DEVICECALLBACKS cb;
+    static D3D11DDI_CORELAYER_DEVICECALLBACKS layer;
+    static D3D11DDI_DEVICEFUNCS f;
+    static Device storage;
+    static Texture tex[2];
+    static View view;
+    D3D10DDIARG_OPENADAPTER open={0};D3D10DDIARG_CREATEDEVICE device={0};
+    D3D10DDI_HDEVICE d={&storage};D3D10DDI_HRESOURCE src={tex},dst={tex+1};
+    D3D10DDI_HRENDERTARGETVIEW v={&view};
+    D3D11DDIARG_CREATERESOURCE res={0};D3D10DDIARG_CREATERENDERTARGETVIEW rt={0};
+    D3D10DDI_MIPINFO mip={16,16,1,16,16,1};
+    UINT n=0,i;UINT64 version[2]={0};
+    FLOAT rgba[4]={1.25f,0.5f,-1.0f,0.25f};
+    UINT color=bgra?0x40ff8000:0x400080ff;
+    T(!ITKmdInitialize());ac.pfnQueryAdapterInfoCb=query;
+    open.pAdapterFuncs_2=&af;open.pAdapterCallbacks=&ac;
+    reject=1;T(FAILED(OpenAdapter10_2(&open)));reject=0;
+    T(OpenAdapter10_2(&open)==S_OK);
+    T(!af.pfnGetSupportedVersions(open.hAdapter,&n,NULL)&&n==2);
+    n=1;T(af.pfnGetSupportedVersions(open.hAdapter,&n,version)==DXGI_ERROR_MORE_DATA&&n==2&&!version[0]);
+    T(!af.pfnGetSupportedVersions(open.hAdapter,&n,version)&&n==2&&
+        version[0]==D3D11_1_DDI_SUPPORTED&&version[1]==D3D11_0_DDI_SUPPORTED);
+    cb.pfnCreateContextCb=context;cb.pfnDestroyContextCb=drop;
+    cb.pfnAllocateCb=allocate;cb.pfnDeallocateCb=release;cb.pfnRenderCb=render;
+    layer.pfnSetErrorCb=setError;device.hDrvDevice=d;device.p11DeviceFuncs=&f;
+    device.hRTDevice.handle=(HANDLE)1;device.pKTCallbacks=&cb;device.p11UMCallbacks=&layer;
+#ifndef PHONE_TEST
+    DXGI1_1_DDI_BASE_FUNCTIONS dx={0};DXGI_DDI_BASE_CALLBACKS dxcb={0};
+    cb.pfnLockCb=mockLock;cb.pfnUnlockCb=mockUnlock;
+    dxcb.pfnPresentCb=presentTest;
+    device.DXGIBaseDDI.pDXGIBaseCallbacks=&dxcb;
+    device.DXGIBaseDDI.pDXGIDDIBaseFunctions2=&dx;
+#endif
+    T(!ITKmdCreateDevice());
+    device.Interface=D3D10_0_DDI_INTERFACE_VERSION;
+    T(FAILED(af.pfnCreateDevice(open.hAdapter,&device)));
+    device.Interface=D3D11_0_DDI_INTERFACE_VERSION;
+    device.Version=D3D11_0_DDI_BUILD_VERSION<<16;
+    T(!af.pfnCreateDevice(open.hAdapter,&device));
+    res.pMipInfoList=&mip;res.MipLevels=res.ArraySize=res.SampleDesc.Count=1;
+    res.BindFlags=D3D10_DDI_BIND_RENDER_TARGET;res.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;
+    res.Format=bgra?DXGI_FORMAT_B8G8R8A8_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM;
+    T(f.pfnCalcPrivateResourceSize(d,&res)==sizeof(Texture));
+    f.pfnCreateResource(d,&res,src,(D3D10DDI_HRTRESOURCE){(HANDLE)10});T(!error);
+    f.pfnCreateResource(d,&res,dst,(D3D10DDI_HRTRESOURCE){(HANDLE)11});T(!error);
+    rt.hDrvResource=src;rt.Format=res.Format;rt.ResourceDimension=res.ResourceDimension;rt.Tex2D.ArraySize=1;
+    f.pfnCreateRenderTargetView(d,&rt,v,(D3D10DDI_HRTRENDERTARGETVIEW){0});T(!error);
+    f.pfnDestroyResource(d,src);T(error==E_INVALIDARG);error=0;
+    f.pfnResourceCopy(d,src,src);T(error==E_INVALIDARG&&!calls);error=0;
+    f.pfnClearRenderTargetView(d,v,rgba);T(!error);
+    f.pfnResourceCopy(d,dst,src);T(!error && calls==2 && ITKmdExecuted()==2);
+    for(i=0;i<1024;i++){
+        UINT x=i%TEST_ROW_WORDS,y=i/TEST_ROW_WORDS;
+        T(pixels[0][i]==(x<16&&y<16?color:0)&&pixels[1][i]==pixels[0][i]);
+    }
+#ifndef PHONE_TEST
+    DXGI_DDI_ARG_PRESENT p={0};
+    DXGI_DDI_HRESOURCE pair[2]={(UINT_PTR)tex,(UINT_PTR)(tex+1)};
+    DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES rot={(UINT_PTR)&storage,pair,2};
+    UINT support=0;
+    f.pfnCheckFormatSupport(d,res.Format,&support);T(support==(D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_BLENDABLE));
+    f.pfnCheckMultisampleQualityLevels(d,res.Format,4,&support);T(!support);
+    f.pfnFlush(d);T(!error);
+    T(!dx.pfnRotateResourceIdentities(&rot)&&tex[0].allocation==11);
+    T(!dx.pfnRotateResourceIdentities(&rot)&&tex[0].allocation==10);
+    p.hDevice=rot.hDevice;p.hSurfaceToPresent=pair[0];p.hDstResource=pair[1];
+    p.pDXGIContext=(PVOID)0x6210;p.Flags.Flip=1;
+    T(dx.pfnPresent(&p)==DXGI_ERROR_UNSUPPORTED);
+    p.Flags.Value=1;p.SrcSubResourceIndex=1;
+    T(dx.pfnPresent(&p)==E_INVALIDARG&&ITKmdExecuted()==2);
+    p.SrcSubResourceIndex=0;
+    T(!dx.pfnPresent(&p)&&ITKmdExecuted()==5);
+    for(i=0;i<1024;i++){
+        UINT x=i%TEST_ROW_WORDS,y=i/TEST_ROW_WORDS;
+        UINT copy=(x>=3&&x<6&&y>=4&&y<7)||(x>=9&&x<13&&y>=8&&y<10);
+        T(pixels[1][i]==(x>=16||y>=16?0:copy?color:0x12345678u));
+    }
+    extern uint32_t ITKmdGdiTest(void);
+    T(!ITKmdGdiTest() && ITKmdExecuted()==8);
+    for(i=0;i<1024;i++){
+        UINT x=i%TEST_ROW_WORDS,y=i/TEST_ROW_WORDS;
+        UINT copy=(x>=2&&x<4&&y>=3&&y<5)||(x>=10&&y>=11);
+        T(pixels[1][i]==(x>=16||y>=16?0:copy?color:0x76543210u));
+    }
+#endif
+#ifndef PHONE_TEST
+    {
+        UINT input[6]={1,2,0xfeed,3,4,0xbeef};
+        D3D10_DDI_BOX box={1,2,0,3,4,1};
+        f.pfnResourceUpdateSubresourceUP(d,src,0,&box,input,12,0);
+        T(!error&&!mapped&&pixels[0][TEST_PIXEL(1,2)]==1&&pixels[0][TEST_PIXEL(2,2)]==2&&pixels[0][TEST_PIXEL(1,3)]==3&&pixels[0][TEST_PIXEL(2,3)]==4);
+        f.pfnResourceCopyRegion(d,dst,0,4,5,0,src,0,&box);
+        T(!error&&ITKmdExecuted()==9&&pixels[1][TEST_PIXEL(4,5)]==1&&pixels[1][TEST_PIXEL(5,6)]==4);
+        f.pfnResourceCopyRegion(d,dst,0,15,5,0,src,0,&box);
+        T(error==E_INVALIDARG&&ITKmdExecuted()==9);error=0;
+        J250_PRIMARY_DESC desc={0};
+        D3DDDI_OPENALLOCATIONINFO info={10,&desc,sizeof(desc)};
+        D3D10DDIARG_OPENRESOURCE openArgs={0};static Texture alias;
+        openArgs.NumAllocations=1;openArgs.pOpenAllocationInfo=&info;
+        desc.Desc.size=sizeof(desc.Desc);desc.Desc.version=J250_RENDER_ABI_VERSION;
+        desc.Desc.kind=J250_RENDER_TEXTURE2D;desc.Desc.levels=desc.Desc.array_size=1;
+        desc.Desc.format=J250_RENDER_FORMAT_BGRA8;desc.Desc.width=540;desc.Desc.height=960;
+        desc.Desc.bind_flags=J250_RENDER_BIND_COPY_DESTINATION|J250_RENDER_BIND_RENDER_TARGET;
+        T(f.pfnCalcPrivateOpenedResourceSize(d,&openArgs)==sizeof(Texture));
+        f.pfnOpenResource(d,&openArgs,(D3D10DDI_HRESOURCE){&alias},(D3D10DDI_HRTRESOURCE){(HANDLE)10});
+        T(error==E_INVALIDARG&&!alias.owner);error=0;desc.Tag=PRIMARY_TAG;
+        f.pfnOpenResource(d,&openArgs,(D3D10DDI_HRESOURCE){&alias},(D3D10DDI_HRTRESOURCE){(HANDLE)10});
+        T(!error&&alias.owner==&storage&&alias.allocation==10&&alias.width==540&&alias.height==960);
+    }
+#endif
+#ifndef PHONE_TEST
+    {
+        static Texture vb,output;
+        static View colorView;
+        D3D10DDI_HRESOURCE vertex={&vb},colorTarget={&output};
+        D3D10DDI_HRENDERTARGETVIEW colorHandle={&colorView};
+        UINT stride=32,offset=0;
+        FLOAT points[48]={-.5f,-.5f,.5f,1,1,0,0,1, 0,.5f,.5f,1,1,0,0,1, .5f,-.5f,.5f,1,1,0,0,1};
+        memcpy(points+24,points,96);
+        D3D10_DDIARG_SUBRESOURCE_UP initial={points,0,0};
+        D3D10DDI_MIPINFO dim={192,1,1,192,1,1};
+        D3D11DDIARG_CREATERESOURCE b={0};
+        b.ResourceDimension=D3D10DDIRESOURCE_BUFFER;b.BindFlags=D3D10_DDI_BIND_VERTEX_BUFFER;
+        b.Usage=D3D10_DDI_USAGE_IMMUTABLE;b.pMipInfoList=&dim;b.pInitialDataUP=&initial;
+        b.ArraySize=b.MipLevels=1;
+        mip.TexelWidth=mip.PhysicalWidth=32;res.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        res.BindFlags|=D3D10_DDI_BIND_PRESENT;
+        f.pfnCreateResource(d,&res,colorTarget,(D3D10DDI_HRTRESOURCE){(HANDLE)12});T(!error);
+        rt.hDrvResource=colorTarget;rt.Format=res.Format;
+        f.pfnCreateRenderTargetView(d,&rt,colorHandle,(D3D10DDI_HRTRENDERTARGETVIEW){0});T(!error);
+        f.pfnSetRenderTargets(d,&colorHandle,1,0,(D3D10DDI_HDEPTHSTENCILVIEW){0},NULL,NULL,1,0,0,0);
+        f.pfnIaSetTopology(d,D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        static Shader shaders[2];
+        D3D10DDI_HSHADER vs={shaders},ps={shaders+1};
+        f.pfnCreateVertexShader(d,vsCode,vs,(D3D10DDI_HRTSHADER){0},NULL);
+        f.pfnCreatePixelShader(d,psCode,ps,(D3D10DDI_HRTSHADER){0},NULL);
+        f.pfnVsSetShader(d,vs);f.pfnPsSetShader(d,ps);T(!error);
+        f.pfnCreateResource(d,&b,vertex,(D3D10DDI_HRTRESOURCE){(HANDLE)13});T(!error);
+        f.pfnIaSetVertexBuffers(d,0,1,&vertex,&stride,&offset);T(!error);
+        UINT before=calls;
+        f.pfnDraw(d,6,0);
+        T(!error&&calls==before+2&&ITKmdExecuted()==15);
+        f.pfnDestroyResource(d,vertex);
+        f.pfnDestroyShader(d,vs);f.pfnDestroyShader(d,ps);
+        static Texture sampled;
+        D3D10DDI_HRESOURCE sampleResource={&sampled};
+        res.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;
+        f.pfnCreateResource(d,&res,sampleResource,(D3D10DDI_HRTRESOURCE){(HANDLE)14});T(!error);
+        D3D11DDIARG_CREATESHADERRESOURCEVIEW srv={0};
+        srv.hDrvResource=sampleResource;srv.ResourceDimension=res.ResourceDimension;
+        srv.Format=res.Format;srv.Tex2D.MipLevels=srv.Tex2D.ArraySize=1;
+        View inputView={0};D3D10DDI_HSHADERRESOURCEVIEW ih={&inputView};
+        f.pfnCreateShaderResourceView(d,&srv,ih,(D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+        f.pfnPsSetShaderResources(d,0,1,&ih);T(!error&&sampled.views==1);
+        Sampler sampler={0};D3D10DDI_HSAMPLER sh={&sampler};
+        D3D10_DDI_SAMPLER_DESC sd={0};
+        sd.Filter=D3D10_DDI_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU=D3D10_DDI_TEXTURE_ADDRESS_BORDER;sd.AddressV=D3D10_DDI_TEXTURE_ADDRESS_MIRROR;
+        f.pfnCreateSampler(d,&sd,sh,(D3D10DDI_HRTSAMPLER){0});T(error==E_INVALIDARG);error=0;
+        sd.AddressU=D3D10_DDI_TEXTURE_ADDRESS_WRAP;
+        f.pfnCreateSampler(d,&sd,sh,(D3D10DDI_HRTSAMPLER){0});T(!error&&sampler.bits==39);
+        f.pfnPsSetSamplers(d,0,1,&sh);
+        f.pfnCreateVertexShader(d,texvs,vs,(D3D10DDI_HRTSHADER){0},NULL);
+        f.pfnCreatePixelShader(d,texps,ps,(D3D10DDI_HRTSHADER){0},NULL);
+        f.pfnVsSetShader(d,vs);f.pfnPsSetShader(d,ps);T(!error);
+        FLOAT tv[30]={-1,-1,.5f,1,1,1,1,1,0,1, 0,1,.5f,1,1,1,1,1,.5f,0, 1,-1,.5f,1,1,1,1,1,1,1};
+        stride=40;initial.pSysMem=tv;dim.TexelWidth=dim.PhysicalWidth=sizeof(tv);
+        f.pfnCreateResource(d,&b,vertex,(D3D10DDI_HRTRESOURCE){(HANDLE)13});
+        f.pfnIaSetVertexBuffers(d,0,1,&vertex,&stride,&offset);T(!error);
+        Layout layout={0};Raster raster={0};Depth depth={0};
+        D3D10DDI_HELEMENTLAYOUT lh={&layout};D3D10DDI_HRASTERIZERSTATE rh={&raster};
+        D3D10DDI_HDEPTHSTENCILSTATE dh={&depth};
+        D3D10DDIARG_INPUT_ELEMENT_DESC elements[3]={0};
+        for(UINT e=0;e<3;e++){
+            elements[e].InputRegister=e;elements[e].AlignedByteOffset=e*16;
+            elements[e].Format=e==2?DXGI_FORMAT_R32G32_FLOAT:DXGI_FORMAT_R32G32B32A32_FLOAT;
+        }
+        D3D10DDIARG_CREATEELEMENTLAYOUT il={elements,3};
+        f.pfnCreateElementLayout(d,&il,lh,(D3D10DDI_HRTELEMENTLAYOUT){0});T(!error&&layout.owner==&storage&&layout.mask==7&&
+            layout.element[2].offset==32&&j250_input_size(layout.element[2].format)==8);
+        f.pfnIaSetInputLayout(d,lh);
+        D3D10_DDI_RASTERIZER_DESC rd={0};rd.FillMode=D3D10_DDI_FILL_SOLID;rd.CullMode=D3D10_DDI_CULL_NONE;
+        rd.ScissorEnable=TRUE;rd.DepthClipEnable=TRUE;
+        f.pfnCreateRasterizerState(d,&rd,rh,(D3D10DDI_HRTRASTERIZERSTATE){0});
+        f.pfnSetRasterizerState(d,rh);
+        D3D10_DDI_DEPTH_STENCIL_DESC ds={0};
+        f.pfnCreateDepthStencilState(d,&ds,dh,(D3D10DDI_HRTDEPTHSTENCILSTATE){0});
+        f.pfnSetDepthStencilState(d,dh,0);T(!error);
+        D3D10_DDI_VIEWPORT vp={4,2,24,12,0,1};
+        RECT clip={6,1,40,12};
+        f.pfnSetViewports(d,1,0,&vp);f.pfnSetScissorRects(d,1,0,&clip);
+        D3D10_1_DDI_BLEND_DESC blend={0};Blend state={0};
+        D3D10DDI_HBLENDSTATE bh={&state};
+        D3D10_DDI_RENDER_TARGET_BLEND_DESC1 *br=&blend.RenderTarget[0];
+        br->RenderTargetWriteMask=15;br->BlendEnable=1;
+        br->BlendOp=br->BlendOpAlpha=D3D10_DDI_BLEND_OP_ADD;
+        br->SrcBlend=br->SrcBlendAlpha=D3D10_DDI_BLEND_ONE;
+        br->DestBlend=br->DestBlendAlpha=D3D10_DDI_BLEND_INV_SRC_ALPHA;
+        f.pfnCreateBlendState(d,&blend,bh,(D3D10DDI_HRTBLENDSTATE){0});T(!error&&state.mode==1);
+        f.pfnSetBlendState(d,bh,NULL,0);f.pfnDraw(d,3,0);T(!error&&ITKmdExecuted()==15);
+        f.pfnSetBlendState(d,bh,NULL,~0U);
+        f.pfnDraw(d,3,0);T(!error&&ITKmdExecuted()==18);
+        f.pfnDestroyDepthStencilState(d,dh);f.pfnDestroyRasterizerState(d,rh);
+        f.pfnDestroyElementLayout(d,lh);
+        f.pfnDestroyBlendState(d,bh);T(!storage.blend);
+        f.pfnDestroySampler(d,sh);f.pfnDraw(d,3,0);T(error==E_INVALIDARG&&ITKmdExecuted()==18);error=0;
+        f.pfnDestroyShaderResourceView(d,ih);T(!sampled.views);
+        f.pfnDestroyResource(d,sampleResource);f.pfnDestroyShader(d,vs);f.pfnDestroyShader(d,ps);
+        f.pfnDestroyResource(d,vertex);f.pfnDestroyRenderTargetView(d,colorHandle);
+        f.pfnDestroyResource(d,colorTarget);T(!error);
+    }
+#endif
+    UINT expected=calls+1;
+    broken=1;f.pfnResourceCopy(d,dst,src);T(error==E_FAIL && calls==expected);
+    error=0;f.pfnClearRenderTargetView(d,v,rgba);T(error==E_FAIL && calls==expected);error=0;
+    f.pfnDestroyRenderTargetView(d,v);f.pfnDestroyResource(d,src);f.pfnDestroyResource(d,dst);
+    f.pfnDestroyDevice(d);T(!error);T(!ITKmdDestroyDevice());
+    T(!af.pfnCloseAdapter(open.hAdapter));T(!ITKmdShutdown());return 0;
+}
+
+
+#ifndef PHONE_TEST
+#include "test_11_1.inc"
+#endif

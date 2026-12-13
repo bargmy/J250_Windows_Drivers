@@ -1,0 +1,1495 @@
+#include "private.h"
+#include "texture_programs.h"
+#include "j250_triangles.h"
+#include "j250_native_clip.h"
+#define J250_MAX_BUFFER_BYTES (16u*1024u*1024u)
+static const UINT adapterTag=J250_RENDER_ADAPTER_MAGIC;
+static void fail(Device *d,HRESULT status) { d->error(d->layer,status); }
+static int buffers(Device *d,void *cmd,UINT bytes,D3DDDI_ALLOCATIONLIST *list,UINT entries)
+{
+    if (!cmd || !list || bytes<sizeof(Batch) || entries<2 ||
+        (((ULONG_PTR)cmd|(ULONG_PTR)list)&3))return 0;
+    d->commands=cmd; d->list=list;d->commandBytes=bytes;
+    return 1;
+}
+static void submitRect(Device *d,Texture *dst,Texture *src,UINT pixel,UINT x,UINT y,UINT dx,UINT dy,UINT wdt,UINT hgt)
+{
+    Batch batch={0};
+    D3DDDICB_RENDER request={0};
+    UINT *w=batch.command.word;
+    if(FAILED(d->failure)){fail(d,d->failure);return;}
+    if(dst->offered||(src&&src->offered)){fail(d,E_INVALIDARG);return;}
+    batch.header.magic=J250_RENDER_USER_BATCH_MAGIC;
+    batch.header.version=J250_RENDER_USER_ABI_VERSION;
+    batch.header.total_bytes=sizeof(batch);
+    batch.header.command_count=1;
+    w[1]=sizeof(batch.command);
+    request.NumAllocations=src?2:1;
+    memset(d->list,0,request.NumAllocations*sizeof(*d->list));
+    if(src){
+        w[0]=J250_RENDER_COPY_TEXTURE2D;w[3]=1;
+        w[6]=x;w[7]=y;w[8]=dx;w[9]=dy;w[10]=wdt;w[11]=hgt;
+        d->list[0].hAllocation=src->allocation;
+    }else{
+        w[0]=J250_RENDER_CLEAR_TEXTURE2D;
+        w[4]=dx;w[5]=dy;w[6]=wdt;w[7]=hgt;w[8]=pixel;
+    }
+    d->list[!!src].hAllocation=dst->allocation;
+    d->list[!!src].WriteOperation=1;
+    memcpy(d->commands,&batch,sizeof(batch));
+    request.hContext=d->context;request.CommandLength=sizeof(batch);
+    d->failure=d->cb->pfnRenderCb(d->rt,&request);
+    /* Once submitted, never reuse a buffer on an ambiguous result. */
+    if(SUCCEEDED(d->failure) && !buffers(d,request.pNewCommandBuffer,request.NewCommandBufferSize,
+        request.pNewAllocationList,request.NewAllocationListSize))d->failure=E_FAIL;
+    if(FAILED(d->failure))fail(d,d->failure);
+}
+
+static void send(Device *d,Texture *dst,Texture *src,UINT pixel)
+{
+    submitRect(d,dst,src,pixel,0,0,0,0,dst->width,dst->height);
+}
+static BOOL bufferRange(const Texture *t,const D3D10_DDI_BOX *b,UINT *offset,UINT *bytes)
+{
+    *offset=0;*bytes=t->byteCount;
+    if(!b)return TRUE;
+    if(b->top||b->front||b->bottom!=1||b->back!=1||b->left<0||b->left>=b->right||
+       (UINT)b->right>t->byteCount)return FALSE;
+    *offset=(UINT)b->left;*bytes=(UINT)b->right-*offset;return TRUE;
+}
+static BOOL box2D(const Texture *t,const D3D10_DDI_BOX *b)
+{
+    return !b||(!b->front&&b->back==1&&b->left>=0&&b->top>=0&&b->left<b->right&&b->top<b->bottom&&
+           (UINT)b->right<=t->width&&(UINT)b->bottom<=t->height);
+}
+static void APIENTRY copyRegion(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE dest,UINT ds,
+    UINT dx,UINT dy,UINT dz,D3D10DDI_HRESOURCE source,UINT ss,const D3D10_DDI_BOX *box)
+{
+    Device *d=h.pDrvPrivate;
+    Texture *dst=dest.pDrvPrivate,*src=source.pDrvPrivate;
+    if(dst&&src&&(dst->isDepth||src->isDepth)){
+        if(ds||ss||dx||dy||dz||box||dst==src||!dst->isDepth||!src->isDepth||dst->owner!=d||src->owner!=d||
+           dst->mapped||src->mapped||dst->format!=src->format||dst->width!=src->width||dst->height!=src->height){fail(d,E_INVALIDARG);return;}
+        memcpy(dst->buffer,src->buffer,src->byteCount);return;
+    }
+    if(dst&&src&&(dst->isBuffer||src->isBuffer)){
+        UINT off,bytes;
+        if(ds||ss||dy||dz||dst==src||!dst->isBuffer||!src->isBuffer||dst->owner!=d||src->owner!=d||
+           dst->mapped||src->mapped||dst->usage==D3D10_DDI_USAGE_IMMUTABLE||
+           !bufferRange(src,box,&off,&bytes)||dx>dst->byteCount||bytes>dst->byteCount-dx||
+           ((dst->bind&D3D10_DDI_BIND_CONSTANT_BUFFER)&&(dx||bytes!=dst->byteCount))){fail(d,E_INVALIDARG);return;}
+        memcpy(dst->buffer+dx,src->buffer+off,bytes);return;
+    }
+    if(ds||ss||dz||!dst||!src||dst==src||dst->owner!=d||src->owner!=d||
+       !dst->allocation||!src->allocation||dst->mapped||src->mapped||dst->offered||src->offered||dst->usage==D3D10_DDI_USAGE_IMMUTABLE||src->format!=dst->format||
+       !box2D(src,box)){fail(d,E_INVALIDARG);return;}
+    UINT w=box?(UINT)(box->right-box->left):src->width,hgt=box?(UINT)(box->bottom-box->top):src->height;
+    if(dx>dst->width||dy>dst->height||w>dst->width-dx||hgt>dst->height-dy){fail(d,E_INVALIDARG);return;}
+    dst->history=dst->cleared=0;
+    submitRect(d,dst,src,0,box?box->left:0,box?box->top:0,dx,dy,w,hgt);
+}
+static HRESULT releaseMap(Device *d,Texture *t)
+{
+    D3DDDICB_UNLOCK u={0};
+    u.NumAllocations=1;u.phAllocations=&t->allocation;
+    HRESULT hr=d->cb->pfnUnlockCb(d->rt,&u);
+    if(FAILED(hr))d->failure=hr;
+    else t->mapped=0;
+    return hr;
+}
+static HRESULT lockTexture(Device *d,Texture *t,UINT access,UINT flags,D3D10DDI_MAPPED_SUBRESOURCE *out)
+{
+    D3DDDICB_LOCK lock={0};
+    if(FAILED(d->failure))return d->failure;
+    if(!d->cb->pfnLockCb||!d->cb->pfnUnlockCb)return DXGI_ERROR_UNSUPPORTED;
+    if(t->mapped||t->offered||!t->allocation)return E_INVALIDARG;
+    lock.hAllocation=t->allocation;lock.Flags.LockEntire=1;
+    lock.Flags.WriteOnly=access==D3D10_DDI_CPU_ACCESS_WRITE;
+    lock.Flags.ReadOnly=access==D3D10_DDI_CPU_ACCESS_READ;
+    lock.Flags.DonotWait=!!(flags&D3D10_DDI_MAP_FLAG_DONOTWAIT);
+    HRESULT hr=d->cb->pfnLockCb(d->rt,&lock);
+    if(FAILED(hr))return hr;
+    if(!lock.hAllocation){d->failure=E_FAIL;return E_FAIL;}
+    t->allocation=lock.hAllocation;t->mapped=access;
+    if(!lock.pData){hr=releaseMap(d,t);return FAILED(hr)?hr:E_FAIL;}
+    out->pData=lock.pData;out->RowPitch=(t->width*4U+J250_RENDER_ROW_ALIGNMENT-1u)&~(J250_RENDER_ROW_ALIGNMENT-1u);
+    out->DepthPitch=out->RowPitch*t->height;
+    if(access&D3D10_DDI_CPU_ACCESS_WRITE)t->history=t->cleared=0;
+    return S_OK;
+}
+static void APIENTRY mapTexture(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT sub,
+    D3D10_DDI_MAP mode,UINT flags,D3D10DDI_MAPPED_SUBRESOURCE *out)
+{
+    Device *d=h.pDrvPrivate;Texture *t=r.pDrvPrivate;
+    if(out)memset(out,0,sizeof(*out));
+    UINT access=mode==D3D10_DDI_MAP_READ?2:mode==D3D10_DDI_MAP_WRITE?1:mode==D3D10_DDI_MAP_READWRITE?3:0;
+    if(t&&t->isBuffer){
+        if(!out||t->owner!=d||sub||t->mapped||(flags&~D3D10_DDI_MAP_FLAG_MASK)){fail(d,E_INVALIDARG);return;}
+        if(t->usage==D3D10_DDI_USAGE_DYNAMIC){
+            if(mode!=D3D10_DDI_MAP_WRITE_DISCARD&&(mode!=D3D10_DDI_MAP_WRITE_NOOVERWRITE||
+               ((t->bind&D3D10_DDI_BIND_CONSTANT_BUFFER)&&
+                d->ddiInterface==D3D11_0_DDI_INTERFACE_VERSION))){fail(d,E_INVALIDARG);return;}
+            access=D3D10_DDI_CPU_ACCESS_WRITE;
+            if(mode==D3D10_DDI_MAP_WRITE_DISCARD)memset(t->buffer,0,t->byteCount);
+        }else if(t->usage!=D3D10_DDI_USAGE_STAGING||!access||(access&~t->access)){fail(d,E_INVALIDARG);return;}
+        t->mapped=access;out->pData=t->buffer;out->RowPitch=out->DepthPitch=t->byteCount;return;
+    }
+    if(!out||!t||t->owner!=d||sub||(flags&~D3D10_DDI_MAP_FLAG_MASK)){
+        fail(d,E_INVALIDARG);return;
+    }
+    /* No renaming is advertised by KMD. A dynamic texture discard takes a
+     * synchronized whole-allocation write lock instead; the old contents
+     * become undefined, and DONOTWAIT is passed through to VidMm. */
+    if(t->usage==D3D10_DDI_USAGE_DYNAMIC){
+        if(mode!=D3D10_DDI_MAP_WRITE_DISCARD||t->access!=D3D10_DDI_CPU_ACCESS_WRITE){fail(d,E_INVALIDARG);return;}
+        access=D3D10_DDI_CPU_ACCESS_WRITE;
+    }else if(t->usage!=D3D10_DDI_USAGE_STAGING||!access||(access&~t->access)){fail(d,E_INVALIDARG);return;}
+    HRESULT hr=lockTexture(d,t,access,flags,out);
+    if(FAILED(hr))fail(d,hr);
+}
+static void APIENTRY unmapTexture(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT sub)
+{
+    Device *d=h.pDrvPrivate;Texture *t=r.pDrvPrivate;
+    if(!t||t->owner!=d||sub||!t->mapped){fail(d,E_INVALIDARG);return;}
+    if(t->isBuffer){t->mapped=0;return;}
+    HRESULT hr=releaseMap(d,t);
+    if(FAILED(hr))fail(d,hr);
+}
+static HRESULT uploadPixels(Device *d,Texture *t,const D3D10_DDI_BOX *box,const void *pixels,UINT stride)
+{
+    D3D10DDI_MAPPED_SUBRESOURCE map={0};
+    if(!t||t->owner!=d||!pixels||!box2D(t,box)||!t->allocation||t->mapped)return E_INVALIDARG;
+    UINT x=box?box->left:0,y=box?box->top:0;
+    UINT bytes=4U*(box?(UINT)box->right-x:t->width),rows=box?(UINT)box->bottom-y:t->height;
+    if(stride<bytes||(UINT64)(rows-1)*stride+bytes>0xffffffffU)return E_INVALIDARG;
+    HRESULT hr=lockTexture(d,t,D3D10_DDI_CPU_ACCESS_WRITE,0,&map);
+    if(FAILED(hr))return hr;
+    for(UINT i=0;i<rows;i++)memcpy((BYTE*)map.pData+(y+i)*map.RowPitch+x*4U,(const BYTE*)pixels+i*stride,bytes);
+    return releaseMap(d,t);
+}
+static void APIENTRY updatePixels(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT sub,
+    const D3D10_DDI_BOX *box,const void *pixels,UINT stride,UINT depth)
+{
+    Device *d=h.pDrvPrivate;Texture *t=r.pDrvPrivate;
+    (void)depth;
+    if(t&&t->isBuffer){
+        UINT off,bytes;
+        if(t->owner!=d||sub||!pixels||t->mapped||t->usage!=D3D10_DDI_USAGE_DEFAULT||
+           !bufferRange(t,box,&off,&bytes)||((t->bind&D3D10_DDI_BIND_CONSTANT_BUFFER)&&box)){
+            fail(d,E_INVALIDARG);return;}
+        memcpy(t->buffer+off,pixels,bytes);return;
+    }
+    if(!t||sub||t->usage!=D3D10_DDI_USAGE_DEFAULT){fail(d,E_INVALIDARG);return;}
+    HRESULT hr=uploadPixels(d,t,box,pixels,stride);
+    if(FAILED(hr))fail(d,hr);
+}
+static BOOL colorFormat(DXGI_FORMAT f){return f==DXGI_FORMAT_B8G8R8A8_UNORM||f==DXGI_FORMAT_R8G8B8A8_UNORM||f==DXGI_FORMAT_B8G8R8X8_UNORM;}
+static UINT colorLayout(DXGI_FORMAT f){return f==DXGI_FORMAT_B8G8R8X8_UNORM?2u:f==DXGI_FORMAT_B8G8R8A8_UNORM?1u:0u;}
+static BOOL depthFormat(DXGI_FORMAT f){return f==DXGI_FORMAT_D16_UNORM||f==DXGI_FORMAT_D32_FLOAT||f==DXGI_FORMAT_D24_UNORM_S8_UINT;}
+static UINT depthBytes(const D3D11DDIARG_CREATERESOURCE *a)
+{
+    if(!a||!a->pMipInfoList||a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D||!depthFormat(a->Format))return 0;
+    UINT w=a->pMipInfoList->TexelWidth,h=a->pMipInfoList->TexelHeight;
+    return w&&h&&w<=4096&&h<=4096?w*h*4u:0;
+}
+static SIZE_T APIENTRY textureSize(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERESOURCE *a)
+{
+    (void)h;
+    if(a&&depthFormat(a->Format)){UINT bytes=depthBytes(a);return bytes?sizeof(Texture)+(SIZE_T)bytes:0;}
+    if(a&&a->ResourceDimension==D3D10DDIRESOURCE_BUFFER&&a->pMipInfoList){
+        UINT n=a->pMipInfoList->TexelWidth;
+        if(n>J250_MAX_BUFFER_BYTES)return 0;
+        if(n>sizeof(((Texture*)0)->vertices))return sizeof(Texture)+(SIZE_T)n;
+    }
+    return sizeof(Texture);
+}
+static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERESOURCE *a,
+    D3D10DDI_HRESOURCE out,D3D10DDI_HRTRESOURCE rt)
+{
+    Device *d=h.pDrvPrivate; Texture *t=out.pDrvPrivate;
+    struct j250_render_resource_desc desc={0};
+    J250_PRIMARY_DESC primary={0};
+    D3DDDICB_ALLOCATE alloc={0};
+    D3DDDI_ALLOCATIONINFO info={0};
+    HRESULT hr;
+    if(!t){fail(d,E_INVALIDARG);return;}
+    memset(t,0,sizeof(*t));
+    if(a && a->ResourceDimension==D3D10DDIRESOURCE_BUFFER){
+        UINT n=a->pMipInfoList?a->pMipInfoList->TexelWidth:0;
+        UINT bind=a->BindFlags,usage=a->Usage,access=a->MapFlags;
+        const void *initial=a->pInitialDataUP?a->pInitialDataUP->pSysMem:NULL;
+        UINT allowed=D3D10_DDI_BIND_VERTEX_BUFFER|D3D10_DDI_BIND_INDEX_BUFFER|D3D10_DDI_BIND_CONSTANT_BUFFER;
+        if(!n||n>J250_MAX_BUFFER_BYTES||a->MipLevels!=1||a->ArraySize!=1||
+           (a->MiscFlags&~D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS)||
+           (a->MiscFlags&&(usage!=D3D10_DDI_USAGE_DEFAULT||(bind&D3D10_DDI_BIND_CONSTANT_BUFFER)))||
+           a->pPrimaryDesc||a->Format!=DXGI_FORMAT_UNKNOWN||a->ByteStride||
+           (bind&~allowed)||((bind&D3D10_DDI_BIND_CONSTANT_BUFFER)&&
+           (bind!=D3D10_DDI_BIND_CONSTANT_BUFFER||(n&15u)||
+            (n>65536u&&d->ddiInterface==D3D11_0_DDI_INTERFACE_VERSION)))||
+           (a->pInitialDataUP&&!initial)||
+           (usage==D3D10_DDI_USAGE_IMMUTABLE?(!initial||access||!bind):
+            usage==D3D10_DDI_USAGE_DEFAULT?access!=0:
+            usage==D3D10_DDI_USAGE_DYNAMIC?(access!=D3D10_DDI_CPU_ACCESS_WRITE||!bind):
+            usage==D3D10_DDI_USAGE_STAGING?(!access||(access&~D3D10_DDI_CPU_ACCESS_MASK)||bind):TRUE)){
+            fail(d,E_INVALIDARG);return;
+        }
+        t->byteCount=n;t->isBuffer=1;t->usage=usage;t->access=access;t->misc=a->MiscFlags;
+        t->buffer=n<=sizeof(t->vertices)?(BYTE*)t->vertices:(BYTE*)(t+1);
+        if(initial)memcpy(t->buffer,initial,n);else memset(t->buffer,0,n);
+        t->bind=bind;t->owner=d;return;
+    }
+    if(a&&depthFormat(a->Format)){
+        UINT bytes=depthBytes(a);
+        if(!bytes||a->MipLevels!=1||a->ArraySize!=1||a->SampleDesc.Count!=1||a->SampleDesc.Quality||
+           a->pMipInfoList->TexelDepth!=1||a->BindFlags!=D3D10_DDI_BIND_DEPTH_STENCIL||
+           a->Usage!=D3D10_DDI_USAGE_DEFAULT||a->MapFlags||a->MiscFlags||a->ByteStride||a->pPrimaryDesc||a->pInitialDataUP){
+            fail(d,E_NOTIMPL);return;
+        }
+        t->owner=d;t->isDepth=1;t->format=a->Format;t->bind=a->BindFlags;t->usage=a->Usage;
+        t->width=a->pMipInfoList->TexelWidth;t->height=a->pMipInfoList->TexelHeight;
+        t->byteCount=bytes;t->buffer=(BYTE*)(t+1);memset(t->buffer,0,bytes);return;
+    }
+    if(!rt.handle || !a || !a->pMipInfoList || a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D ||
+       a->MipLevels!=1 || a->ArraySize!=1 || a->SampleDesc.Count!=1 || a->SampleDesc.Quality ||
+       (a->Usage==D3D10_DDI_USAGE_STAGING?
+          (!a->MapFlags||(a->MapFlags&~D3D10_DDI_CPU_ACCESS_MASK)||a->BindFlags||a->MiscFlags):
+        a->Usage==D3D10_DDI_USAGE_DYNAMIC?
+          (a->MapFlags!=D3D10_DDI_CPU_ACCESS_WRITE||a->BindFlags!=D3D10_DDI_BIND_SHADER_RESOURCE||a->MiscFlags):
+        a->Usage==D3D10_DDI_USAGE_IMMUTABLE?
+          (a->MapFlags||a->BindFlags!=D3D10_DDI_BIND_SHADER_RESOURCE||a->MiscFlags||!a->pInitialDataUP):
+          (a->Usage!=D3D10_DDI_USAGE_DEFAULT||a->MapFlags)) ||
+        (a->MiscFlags&~D3D10_DDI_RESOURCE_MISC_SHARED) || a->ByteStride ||
+       (a->BindFlags&~(D3D10_DDI_BIND_RENDER_TARGET|D3D10_DDI_BIND_PRESENT|D3D10_DDI_BIND_SHADER_RESOURCE))){
+        fail(d,E_INVALIDARG);return;
+    }
+    desc.width=a->pMipInfoList->TexelWidth;desc.height=a->pMipInfoList->TexelHeight;
+    if(!desc.width || !desc.height || desc.width>4096 || desc.height>4096 ||
+       a->pMipInfoList->TexelDepth!=1){fail(d,E_INVALIDARG);return;}
+    if(a->pInitialDataUP&&(!a->pInitialDataUP->pSysMem||a->pInitialDataUP->SysMemPitch<desc.width*4u||
+       (UINT64)(desc.height-1u)*a->pInitialDataUP->SysMemPitch+desc.width*4u>0xffffffffU)){fail(d,E_INVALIDARG);return;}
+    if(a->Format==DXGI_FORMAT_R8G8B8A8_UNORM)desc.format=J250_RENDER_FORMAT_RGBA8;
+    else if(a->Format==DXGI_FORMAT_B8G8R8A8_UNORM)desc.format=J250_RENDER_FORMAT_BGRA8;
+    else if(a->Format==DXGI_FORMAT_B8G8R8X8_UNORM)desc.format=J250_RENDER_FORMAT_BGRX8;
+    else {fail(d,E_INVALIDARG);return;}
+    desc.size=sizeof(desc);desc.version=J250_RENDER_ABI_VERSION;
+    desc.kind=J250_RENDER_TEXTURE2D;desc.levels=desc.array_size=1;
+    desc.bind_flags=J250_RENDER_BIND_COPY_SOURCE|J250_RENDER_BIND_COPY_DESTINATION;
+    if(a->BindFlags&D3D10_DDI_BIND_SHADER_RESOURCE)desc.bind_flags|=J250_RENDER_BIND_SHADER_RESOURCE;
+    if(a->BindFlags&D3D10_DDI_BIND_RENDER_TARGET)desc.bind_flags|=J250_RENDER_BIND_RENDER_TARGET;
+    info.pPrivateDriverData=&desc;info.PrivateDriverDataSize=sizeof(desc);
+    if(a->pPrimaryDesc){
+        DXGI_DDI_PRIMARY_DESC *m=a->pPrimaryDesc;
+        if(!(a->BindFlags&D3D10_DDI_BIND_PRESENT)||m->VidPnSourceId||
+           m->ModeDesc.Width!=desc.width||m->ModeDesc.Height!=desc.height||
+           m->ModeDesc.Format!=a->Format||(desc.format!=J250_RENDER_FORMAT_BGRA8&&desc.format!=J250_RENDER_FORMAT_BGRX8)||
+           !((desc.width==540&&desc.height==960)||(desc.width==960&&desc.height==540))||
+           (m->ModeDesc.RefreshRate.Numerator&&
+            m->ModeDesc.RefreshRate.Numerator!=60ULL*m->ModeDesc.RefreshRate.Denominator)){
+            fail(d,E_INVALIDARG);return;
+        }
+        primary.Desc=desc;primary.Tag=PRIMARY_TAG;
+        info.pPrivateDriverData=&primary;info.PrivateDriverDataSize=sizeof(primary);
+        info.Flags.Primary=1;info.VidPnSourceId=0;m->DriverFlags=0;
+    }
+    alloc.hResource=rt.handle;alloc.pAllocationInfo=&info;alloc.NumAllocations=1;
+    hr=d->cb->pfnAllocateCb(d->rt,&alloc);
+    if(FAILED(hr)){fail(d,hr);return;}
+    if(!info.hAllocation){
+        D3DDDICB_DEALLOCATE cleanup={0};cleanup.hResource=rt.handle;
+        d->cb->pfnDeallocateCb(d->rt,&cleanup);fail(d,E_FAIL);return;
+    }
+    t->owner=d;t->rt=rt.handle;t->allocation=info.hAllocation;
+    t->width=desc.width;t->height=desc.height;t->format=a->Format;t->bind=a->BindFlags;t->access=a->MapFlags;t->usage=a->Usage;
+    if(a->pInitialDataUP){
+        hr=uploadPixels(d,t,NULL,a->pInitialDataUP->pSysMem,a->pInitialDataUP->SysMemPitch);
+        if(FAILED(hr)){
+            /* An ambiguous unlock failure is latched; retain the allocation
+             * for device teardown rather than pretending a successful create. */
+            if(!t->mapped){D3DDDICB_DEALLOCATE cleanup={0};cleanup.hResource=rt.handle;
+                HRESULT released=d->cb->pfnDeallocateCb(d->rt,&cleanup);
+                if(SUCCEEDED(released))memset(t,0,sizeof(*t));else d->failure=released;
+            }
+            fail(d,hr);
+        }
+    }
+}
+static SIZE_T APIENTRY openedSize(D3D10DDI_HDEVICE h,const D3D10DDIARG_OPENRESOURCE *a)
+{(void)h;(void)a;return sizeof(Texture);}
+static void APIENTRY openTexture(D3D10DDI_HDEVICE h,const D3D10DDIARG_OPENRESOURCE *a,
+    D3D10DDI_HRESOURCE out,D3D10DDI_HRTRESOURCE rt)
+{
+    Device *d=h.pDrvPrivate;
+    Texture *t=out.pDrvPrivate;
+    J250_PRIMARY_DESC data={0};
+    const D3DDDI_OPENALLOCATIONINFO *info=a?a->pOpenAllocationInfo:NULL;
+    const struct j250_render_resource_desc *r=&data.Desc;
+    if(!t){fail(d,E_INVALIDARG);return;}
+    memset(t,0,sizeof(*t));
+    if(!info||!rt.handle||a->NumAllocations!=1||a->PrivateDriverDataSize||
+       !info->hAllocation||!info->pPrivateDriverData||
+       (info->PrivateDriverDataSize!=sizeof(data)&&info->PrivateDriverDataSize!=sizeof(*r))){
+        fail(d,E_INVALIDARG);return;
+    }
+    memcpy(&data,info->pPrivateDriverData,info->PrivateDriverDataSize);
+    if(r->size!=sizeof(*r)||r->version!=J250_RENDER_ABI_VERSION||r->kind!=J250_RENDER_TEXTURE2D||
+       r->levels!=1||r->array_size!=1||!r->width||!r->height||r->width>4096||r->height>4096||
+       r->byte_length||(info->PrivateDriverDataSize==sizeof(data)&&data.Tag!=PRIMARY_TAG)){
+        fail(d,E_INVALIDARG);return;
+    }
+    if(r->format==J250_RENDER_FORMAT_BGRA8)t->format=DXGI_FORMAT_B8G8R8A8_UNORM;
+    else if(r->format==J250_RENDER_FORMAT_RGBA8)t->format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    else if(r->format==J250_RENDER_FORMAT_BGRX8)t->format=DXGI_FORMAT_B8G8R8X8_UNORM;
+    else {fail(d,DXGI_ERROR_UNSUPPORTED);return;}
+    t->allocation=info->hAllocation;t->rt=rt.handle;t->owner=d;t->width=r->width;t->height=r->height;
+    if(r->bind_flags&J250_RENDER_BIND_RENDER_TARGET)t->bind=D3D10_DDI_BIND_RENDER_TARGET;
+    if(r->bind_flags&J250_RENDER_BIND_SHADER_RESOURCE)t->bind|=D3D10_DDI_BIND_SHADER_RESOURCE;
+    if(data.Tag==PRIMARY_TAG)t->bind|=D3D10_DDI_BIND_PRESENT;
+}
+static void APIENTRY destroyTexture(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE res)
+{
+    Device *d=h.pDrvPrivate; Texture *t=res.pDrvPrivate;
+    D3DDDICB_DEALLOCATE a={0};HRESULT status;
+    if(!t || t->owner!=d || t->views || t->mapped){fail(d,E_INVALIDARG);return;}
+    if(t->isDepth){memset(t,0,sizeof(*t));return;}
+    if(t->isBuffer){
+        if(d->ib==t)d->ib=NULL;
+        for(UINT i=0;i<J250_IA_SLOTS;i++)if(d->vb[i]==t)d->vb[i]=NULL;
+        for(UINT stage=0;stage<2;stage++)for(UINT i=0;i<J250_VM_CB;i++)if(d->constant[stage][i]==t)d->constant[stage][i]=NULL;
+        memset(t,0,sizeof(*t));return;
+    }
+    a.hResource=t->rt;status=d->cb->pfnDeallocateCb(d->rt,&a);
+    if(FAILED(status)){fail(d,status);return;}
+    memset(t,0,sizeof(*t));
+}
+static SIZE_T APIENTRY viewSize(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATERENDERTARGETVIEW *a)
+{ (void)h;(void)a;return sizeof(View); }
+static void APIENTRY createView(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATERENDERTARGETVIEW *a,
+    D3D10DDI_HRENDERTARGETVIEW out,D3D10DDI_HRTRENDERTARGETVIEW rt)
+{
+    Device *d=h.pDrvPrivate;Texture *t=a?a->hDrvResource.pDrvPrivate:NULL;
+    View *v=out.pDrvPrivate;(void)rt;
+    if(v)v->resource=NULL;
+    if(!v || !t || t->owner!=d || !(t->bind&D3D10_DDI_BIND_RENDER_TARGET) || a->Format!=t->format ||
+       a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D || a->Tex2D.MipSlice ||
+       a->Tex2D.FirstArraySlice || a->Tex2D.ArraySize!=1 || t->views==0xffffffffu){
+        fail(d,E_INVALIDARG);return;
+    }
+    v->flags=0;v->resource=t;t->views++;
+}
+static void APIENTRY destroyView(D3D10DDI_HDEVICE h,D3D10DDI_HRENDERTARGETVIEW view)
+{
+    Device *d=h.pDrvPrivate;View *v=view.pDrvPrivate;
+    if(!v || !v->resource || v->resource->owner!=d){fail(d,E_INVALIDARG);return;}
+    if(d->target==v)d->target=NULL;
+    v->resource->views--;v->resource=NULL;
+}
+static UINT unorm(float x)
+{
+    float f;UINT n;
+    if(!(x>0))return 0;
+    if(x>=1)return 255;
+    f=x*255.0f;n=(UINT)f;f-=n;
+    return n+(f>0.5f || (f==0.5f && (n&1)));
+}
+static void APIENTRY clear(D3D10DDI_HDEVICE h,D3D10DDI_HRENDERTARGETVIEW view,FLOAT c[4])
+{
+    Device *d=h.pDrvPrivate;View *v=view.pDrvPrivate;
+    if(!v || !v->resource || v->resource->owner!=d || v->resource->mapped || v->resource->offered || !c){fail(d,E_INVALIDARG);return;}
+    UINT first=v->resource->format==DXGI_FORMAT_R8G8B8A8_UNORM?0:2;
+    UINT color=unorm(c[first])|(unorm(c[1])<<8)|(unorm(c[2-first])<<16)|((v->resource->format==DXGI_FORMAT_B8G8R8X8_UNORM?255u:unorm(c[3]))<<24);
+    send(d,v->resource,NULL,color);
+    if(SUCCEEDED(d->failure)){v->resource->background=color;v->resource->cleared=1;v->resource->history=0;}
+}
+static void APIENTRY copy(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE dest,D3D10DDI_HRESOURCE source)
+{
+    Device *d=h.pDrvPrivate;Texture *dst=dest.pDrvPrivate,*src=source.pDrvPrivate;
+    if(src&&dst&&(src->isDepth||dst->isDepth)){
+        copyRegion(h,dest,0,0,0,0,source,0,NULL);return;
+    }
+    if(src&&dst&&(src->isBuffer||dst->isBuffer)){
+        if(!src->isBuffer||!dst->isBuffer||src->byteCount!=dst->byteCount){fail(d,E_INVALIDARG);return;}
+        copyRegion(h,dest,0,0,0,0,source,0,NULL);return;
+    }
+    if(!src || !dst || !src->allocation || !dst->allocation || src==dst || src->mapped || dst->mapped || src->offered || dst->offered || dst->usage==D3D10_DDI_USAGE_IMMUTABLE || src->owner!=d || dst->owner!=d ||
+       src->width!=dst->width || src->height!=dst->height || src->format!=dst->format){
+        fail(d,E_INVALIDARG);return;
+    }
+    dst->cleared=0;dst->history=0;send(d,dst,src,0);
+    if(SUCCEEDED(d->failure) && src->cleared){
+        dst->background=src->background;dst->history=src->history;dst->cleared=1;
+        memcpy(dst->vertices,src->vertices,src->history*32U);
+    }
+}
+/* Input buffers use runtime-owned storage. Only validated, expanded position/color
+ * vertices cross the kernel boundary. Offsets are in bytes. */
+static void APIENTRY bindIndices(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE resource,
+    DXGI_FORMAT format,UINT offset)
+{
+    Device *d=h.pDrvPrivate;
+    Texture *t=resource.pDrvPrivate;
+    d->ib=NULL;
+    if(!t)return;
+    UINT size=format==DXGI_FORMAT_R16_UINT?2U:format==DXGI_FORMAT_R32_UINT?4U:0U;
+    if(t->owner!=d || !(t->bind&D3D10_DDI_BIND_INDEX_BUFFER) || !size ||
+       offset>t->byteCount || (offset&(size-1U))){fail(d,E_INVALIDARG);return;}
+    d->ib=t;d->indexOffset=offset;d->indexSize=size;
+}
+static void APIENTRY bindVertices(D3D10DDI_HDEVICE h,UINT slot,UINT n,
+    const D3D10DDI_HRESOURCE *vb,const UINT *strides,const UINT *offsets)
+{
+    Device *d=h.pDrvPrivate;
+    if(slot>J250_IA_SLOTS||n>J250_IA_SLOTS-slot||(n&&(!vb||!strides||!offsets))){fail(d,E_INVALIDARG);return;}
+    for(UINT i=0;i<n;i++){
+        Texture *t=vb[i].pDrvPrivate;
+        if(t&&(strides[i]>2048u||offsets[i]>t->byteCount||t->owner!=d||!t->isBuffer||
+           !(t->bind&D3D10_DDI_BIND_VERTEX_BUFFER))){fail(d,E_INVALIDARG);return;}
+    }
+    for(UINT i=0;i<n;i++){
+        d->vb[slot+i]=vb[i].pDrvPrivate;d->stride[slot+i]=strides[i];d->vertexOffset[slot+i]=offsets[i];
+    }
+}
+static void APIENTRY bindTargets(D3D10DDI_HDEVICE h,const D3D10DDI_HRENDERTARGETVIEW *views,
+    UINT n,UINT unbind,D3D10DDI_HDEPTHSTENCILVIEW depth,const D3D11DDI_HUNORDEREDACCESSVIEW *uavs,
+    const UINT *counts,UINT start,UINT nu,UINT first,UINT updated)
+{
+    Device *d=h.pDrvPrivate;
+    (void)unbind;(void)uavs;(void)counts;(void)start;(void)first;
+    d->target=NULL;d->depthView=NULL;
+    View *dv=depth.pDrvPrivate;
+    if(n>1 || (n && !views) || nu || updated||
+       (dv&&(!dv->resource||!dv->resource->isDepth||dv->resource->owner!=d))){fail(d,E_INVALIDARG);return;}
+    d->depthView=dv;
+    if(!n || !views->pDrvPrivate)return;
+    View *v=views->pDrvPrivate;
+    if(!v->resource || v->resource->owner!=d){fail(d,E_INVALIDARG);return;}
+    d->target=v;
+}
+static void APIENTRY topology(D3D10DDI_HDEVICE h,D3D10_DDI_PRIMITIVE_TOPOLOGY t)
+{
+    Device *d=h.pDrvPrivate;d->topology=t;
+}
+
+/* Lower SM5 MOV programs to input permutations for the A3xx pipeline.
+ * A channel selection commutes with linear interpolation. Reject other
+ * instructions and mismatched declarations before submitting any work. */
+static BOOL lowerMoves(Shader *s,const UINT *code,UINT stage)
+{
+    UINT n=code[1],i=2,declared=0,written=0;
+    if(n<3 || n>64 || code[0]!=(stage==1?0x10050U:0x50U))return FALSE;
+    if(code[i]==0x100086aU)i++;
+    while(i<n){
+        const UINT *a=code+i;
+        UINT len=a[0]>>24,bit;
+        if(!len || len>n-i)return FALSE;
+        if(a[0]==0x100003eU)return i+1==n && written==(stage==1?3U:1U);
+        if(a[0]==0x5000036U){
+            if(declared!=(stage==1?15U:6U) || a[1]!=0x1020f2U ||
+               a[2]>= (stage==1?2U:1U) || (a[3]&~0xff0U)!=0x101006U ||
+               a[4]!=(stage==1?a[2]:1U))return FALSE;
+            bit=1U<<a[2];
+            if(written&bit)return FALSE;
+            written|=bit;
+            if(stage==1 && !a[2])s->position=(a[3]>>4)&255U;
+            else s->color=(a[3]>>4)&255U;
+        }else{
+            if(written)return FALSE;
+            if(stage==1 && a[0]==0x300005fU && a[1]==0x1010f2U && a[2]<2)bit=1U<<a[2];
+            else if(stage==1 && a[0]==0x4000067U && a[1]==0x1020f2U && !a[2] && a[3]==1)bit=4U;
+            else if(stage==2 && a[0]==0x3001062U && a[1]==0x1010f2U && a[2]==1)bit=2U;
+            else if(a[0]==0x3000065U && a[1]==0x1020f2U && a[2]==(stage==1?1U:0U))bit=4U<<a[2];
+            else return FALSE;
+            if(declared&bit)return FALSE;
+            declared|=bit;
+        }
+        i+=len;
+    }
+    return FALSE;
+}
+static SIZE_T APIENTRY shaderSize(D3D10DDI_HDEVICE h,const UINT *code,const D3D10DDIARG_STAGE_IO_SIGNATURES *sig)
+{
+    (void)h;(void)code;(void)sig;
+    return sizeof(Shader);
+}
+static void createShader(Device *d,Shader *s,const UINT *code,UINT stage)
+{
+    if(!s || !code){fail(d,E_INVALIDARG);return;}
+    memset(s,0,sizeof(*s));
+    const UINT *program=stage==1?texvs:texps;
+    if(code[1]==program[1]){
+        UINT j=0;
+        while(j<program[1]&&code[j]==program[j])j++;
+        if(j==program[1]){s->textured=1;s->position=s->color=0xe4;}
+    }
+    if(!s->textured&&!lowerMoves(s,code,stage)){
+        if(!j250_program(&s->program,code,code[1],stage)){fail(d,E_NOTIMPL);return;}
+        s->programmable=1;
+        if(stage==2)s->nativePlan=j250_comp_plan(&s->program,&s->plan);
+    }
+    s->owner=d;s->stage=stage;
+}
+static void APIENTRY createVS(D3D10DDI_HDEVICE h,const UINT *code,D3D10DDI_HSHADER s,
+    D3D10DDI_HRTSHADER rt,const D3D10DDIARG_STAGE_IO_SIGNATURES *sig)
+{
+    (void)rt;(void)sig;
+    createShader(h.pDrvPrivate,s.pDrvPrivate,code,1);
+}
+static void APIENTRY setVS(D3D10DDI_HDEVICE h,D3D10DDI_HSHADER s)
+{
+    Device *d=h.pDrvPrivate;
+    Shader *shader=s.pDrvPrivate;
+    if(shader && (shader->owner!=d || shader->stage!=1)){fail(d,E_INVALIDARG);return;}
+    d->vs=shader;
+}
+static void APIENTRY createPS(D3D10DDI_HDEVICE h,const UINT *code,D3D10DDI_HSHADER s,
+    D3D10DDI_HRTSHADER rt,const D3D10DDIARG_STAGE_IO_SIGNATURES *sig)
+{
+    (void)rt;(void)sig;
+    createShader(h.pDrvPrivate,s.pDrvPrivate,code,2);
+}
+static void APIENTRY setPS(D3D10DDI_HDEVICE h,D3D10DDI_HSHADER s)
+{
+    Device *d=h.pDrvPrivate;
+    Shader *shader=s.pDrvPrivate;
+    if(shader && (shader->owner!=d || shader->stage!=2)){fail(d,E_INVALIDARG);return;}
+    d->ps=shader;
+}
+static void APIENTRY destroyShader(D3D10DDI_HDEVICE h,D3D10DDI_HSHADER s)
+{
+    Device *d=h.pDrvPrivate;
+    Shader *shader=s.pDrvPrivate;
+    if(!shader || shader->owner!=d){fail(d,E_INVALIDARG);return;}
+    if(d->vs==shader)d->vs=NULL;
+    if(d->ps==shader)d->ps=NULL;
+    memset(shader,0,sizeof(*shader));
+}
+static UINT swapRB(UINT c)
+{
+    return (c&0xff00ff00U)|((c&255U)<<16)|((c>>16)&255U);
+}
+
+/* A3xx clears the scratch tile at each submission. Retain the resolved
+ * vertices per target so subsequent draws replay earlier triangles in order.
+ * Commit the new history only after successful readback and unlock. */
+/* One typed vertex per command. The runtime may shrink the command
+ * buffer after any submit. Keep triangle boundaries across replacements. */
+static void submitVertices(Device *d,Texture *t,Texture *input,UINT count)
+{
+    UINT sent=0;
+    while(sent<count){
+        UINT n=(d->commandBytes-J250_RENDER_BATCH_HEADER_BYTES)/J250_RENDER_COMMAND_BYTES;
+        if(n>J250_RENDER_MAX_COMMANDS)n=J250_RENDER_MAX_COMMANDS;
+        if(n>count-sent)n=count-sent;
+        n-=n%3;
+        if(!n){d->failure=E_OUTOFMEMORY;fail(d,d->failure);return;}
+        struct j250_render_batch_header *header=d->commands;
+        struct j250_render_command *cmd=(void*)(header+1);
+        UINT bytes=sizeof(*header)+n*sizeof(*cmd);
+        memset(header,0,bytes);
+        header->magic=J250_RENDER_USER_BATCH_MAGIC;header->version=J250_RENDER_USER_ABI_VERSION;
+        header->total_bytes=bytes;header->command_count=n;
+        for(UINT i=0;i<n;i++){
+            UINT j=sent+i;
+            const UINT *v=j<3?d->batch.frame.vertices+8*j:d->batch.extra+8*(j-3);
+            cmd[i].word[0]=input?J250_RENDER_TEXTURE_VERTEX:J250_RENDER_COLOR_VERTEX;cmd[i].word[1]=sizeof(*cmd);
+            memcpy(cmd[i].word+3,v,32);
+            cmd[i].word[14]=d->clipMin;
+            cmd[i].word[15]=d->clipMax|(d->blend?d->blend->mode:0)|((d->raster?d->raster->cull:6)<<2);
+            if(input){
+                cmd[i].word[11]=1;cmd[i].word[12]=d->uv[j][0];cmd[i].word[13]=d->uv[j][1];
+                cmd[i].word[14]|=d->sampler->bits;
+            }
+        }
+        memset(d->list,0,(input?2:1)*sizeof(*d->list));
+        if(input)d->list[1].hAllocation=input->allocation;
+        d->list[0].hAllocation=t->allocation;d->list[0].WriteOperation=1;
+        D3DDDICB_RENDER r={0};
+        r.NumAllocations=input?2:1;r.hContext=d->context;r.CommandLength=bytes;
+        d->failure=d->cb->pfnRenderCb(d->rt,&r);
+        if(SUCCEEDED(d->failure)&&!buffers(d,r.pNewCommandBuffer,r.NewCommandBufferSize,
+                                          r.pNewAllocationList,r.NewAllocationListSize))d->failure=E_FAIL;
+        if(FAILED(d->failure)){fail(d,d->failure);return;}
+        sent+=n;
+    }
+}
+static void setConstantRanges(D3D10DDI_HDEVICE h,UINT stage,UINT slot,UINT n,
+    const D3D10DDI_HRESOURCE *resources,const UINT *first,const UINT *count)
+{
+    Device *d=h.pDrvPrivate;
+    if(slot>J250_VM_CB||n>J250_VM_CB-slot||(n&&!resources)||((first==NULL)!=(count==NULL))){
+        fail(d,E_INVALIDARG);return;
+    }
+    for(UINT i=0;i<n;i++){
+        Texture *t=resources[i].pDrvPrivate;
+        if(t&&(t->owner!=d||!t->isBuffer||t->bind!=D3D10_DDI_BIND_CONSTANT_BUFFER||
+              (first&&(first[i]&15u))||(count&&((count[i]&15u)||count[i]>4096u)))){
+            fail(d,E_INVALIDARG);return;
+        }
+    }
+    /* Prevalidate the whole update before replacing any binding. An offset
+     * beyond the resource is legal and reads as zero. Never form an out-of-
+     * allocation C pointer in that case. The shader-visible window is 64KiB. */
+    for(UINT i=0;i<n;i++){
+        d->constant[stage][slot+i]=resources[i].pDrvPrivate;
+        d->constantFirst[stage][slot+i]=first?first[i]:0;
+        d->constantCount[stage][slot+i]=count?count[i]:4096u;
+    }
+}
+static void setConstants(D3D10DDI_HDEVICE h,UINT stage,UINT slot,UINT n,const D3D10DDI_HRESOURCE *r)
+{setConstantRanges(h,stage,slot,n,r,NULL,NULL);}
+static void APIENTRY vsConstants(D3D10DDI_HDEVICE h,UINT slot,UINT n,const D3D10DDI_HRESOURCE *r){setConstants(h,0,slot,n,r);}
+static void APIENTRY psConstants(D3D10DDI_HDEVICE h,UINT slot,UINT n,const D3D10DDI_HRESOURCE *r){setConstants(h,1,slot,n,r);}
+static BOOL constantsForDraw(Device *d,J250Constants cb[2][J250_VM_CB])
+{
+    memset(cb,0,2u*J250_VM_CB*sizeof(J250Constants));
+    for(UINT stage=0;stage<2;stage++)for(UINT i=0;i<J250_VM_CB;i++){
+        Texture *b=d->constant[stage][i];
+        if(!b)continue;
+        if(b->mapped){fail(d,E_INVALIDARG);return FALSE;}
+        UINT64 offset=(UINT64)d->constantFirst[stage][i]*16u;
+        UINT bytes=d->constantCount[stage][i]*16u;
+        if(offset>=b->byteCount||!bytes)continue;
+        UINT remaining=b->byteCount-(UINT)offset;
+        cb[stage][i].data=b->buffer+(UINT)offset;
+        cb[stage][i].bytes=bytes<remaining?bytes:remaining;
+    }
+    return TRUE;
+}
+static UINT vertexInputs(const Shader *s)
+{
+    if(s->programmable){UINT m=0;for(UINT r=0;r<3;r++)if(s->program.inputs[r])m|=1u<<r;return m;}
+    return s->textured?7u:3u;
+}
+static UINT inputCapacity(Device *d,UINT instances,UINT first)
+{
+    UINT available=UINT32_MAX,needed=vertexInputs(d->vs);
+    for(UINT r=0;r<3;r++)if(needed&(1u<<r)){
+        J250InputElement implicit={0,r==2?32u:r*16u,r==2?J250_IA_FLOAT2:J250_IA_FLOAT4,0,0};
+        const J250InputElement *e=d->layout?&d->layout->element[r]:&implicit;
+        if(d->layout&&!(d->layout->mask&(1u<<r)))return 0;
+        Texture *t=d->vb[e->slot];if(!t||t->mapped||t->owner!=d)return 0;
+        J250InputBuffer b={t->buffer,t->byteCount,d->stride[e->slot],d->vertexOffset[e->slot]};
+        if(e->per_instance){if(!j250_input_address(&b,e,0,instances-1u,first))return 0;}
+        else {UINT cap=j250_input_capacity(&b,e);if(cap<available)available=cap;}
+    }
+    return available;
+}
+static int fetchVertex(Device *d,UINT index,UINT instance,UINT first,float attributes[3][4])
+{
+    UINT needed=vertexInputs(d->vs);memset(attributes,0,48);
+    for(UINT r=0;r<3;r++)if(needed&(1u<<r)){
+        J250InputElement implicit={0,r==2?32u:r*16u,r==2?J250_IA_FLOAT2:J250_IA_FLOAT4,0,0};
+        const J250InputElement *e=d->layout?&d->layout->element[r]:&implicit;
+        if(d->layout&&!(d->layout->mask&(1u<<r)))return 0;
+        Texture *t=d->vb[e->slot];if(!t||t->mapped||t->owner!=d)return 0;
+        J250InputBuffer b={t->buffer,t->byteCount,d->stride[e->slot],d->vertexOffset[e->slot]};
+        if(!j250_input_fetch(&b,e,index,instance,first,attributes[r]))return 0;
+    }
+    return 1;
+}
+static int softwareVertex(Device *d,UINT index,UINT instance,UINT first,const J250Constants *cb,J250SwVertex *v)
+{
+    float in[3][4]={{0}},out[3][4]={{0}};
+    if(!fetchVertex(d,index,instance,first,in))return 0;
+    if(d->vs->programmable){if(j250_execute_full(&d->vs->program,in,cb,out,NULL,NULL)!=J250_VM_OK)return 0;}
+    else for(UINT j=0;j<4;j++){
+        out[0][j]=in[0][(d->vs->position>>(2*j))&3U];
+        out[1][j]=in[1][(d->vs->color>>(2*j))&3U];
+    }
+    memcpy(v->p,out[0],16);memcpy(v->c,out[1],16);
+    v->uv[0]=v->uv[1]=0.f;
+    if(d->vs->textured)memcpy(v->uv,in[2],8);
+    else if(d->vs->programmable)memcpy(v->uv,out[2],8);
+    return 1;
+}
+/* 1: native eligible, 0: requires reference renderer, -1: invalid fetch. */
+static int nativeVertex(Device *d,UINT index,UINT instance,UINT first,J250SwVertex *v,const J250Constants cb[2][J250_VM_CB])
+{
+    float color[4],coord[2]={0};
+    if(!softwareVertex(d,index,instance,first,cb[0],v))return d->vs->programmable?0:-1;
+    if(d->ps->programmable){
+        float in[3][4]={{0}};memcpy(in[1],v->c,16);memcpy(in[2],v->uv,8);
+        if(!d->ps->nativePlan||!j250_comp_vertex(&d->ps->plan,in,cb[1],color,coord))return 0;
+    }else{
+        for(UINT j=0;j<4;j++)color[j]=v->c[(d->ps->color>>(2*j))&3u];
+        if(d->ps->textured)memcpy(coord,v->uv,8);
+    }
+    memcpy(v->c,color,16);memcpy(v->uv,coord,8);return 1;
+}
+static int nativePolygon(Device *d,Texture *t,const UINT order[3],UINT instance,UINT first,BOOL scheduled,
+                         const J250Constants cb[2][J250_VM_CB],J250SwVertex out[J250_NATIVE_MAX_CLIPPED],UINT *n)
+{
+    J250SwVertex v[3];
+    for(UINT j=0;j<3;j++){
+        int r=nativeVertex(d,order[j],instance,first,&v[j],cb);
+        if(r!=1)return r;
+    }
+    if(scheduled){if(!j250_native_clip(v,out,n))return 0;}
+    else{memcpy(out,v,sizeof(v));*n=3;}
+    if(d->hasViewport)for(UINT j=0;j<*n;j++){
+        float *xy=out[j].p;
+        xy[0]=((xy[0]+1)*d->viewport.Width+2*d->viewport.TopLeftX)/t->width-1;
+        xy[1]=1-((1-xy[1])*d->viewport.Height+2*d->viewport.TopLeftY)/t->height;
+        if(scheduled){xy[0]=j250_native_clamp(xy[0],-1.f,1.f);xy[1]=j250_native_clamp(xy[1],-1.f,1.f);}
+    }
+    return 1;
+}
+static void softwareDraw(Device *d,Texture *t,Texture *input,J250TriangleStream stream,UINT instances,UINT first)
+{
+    J250Constants cb[2][J250_VM_CB]={0};
+    D3D10DDI_MAPPED_SUBRESOURCE map={0};
+    if(!constantsForDraw(d,cb))return;
+    J250SwTarget target={0};
+    target.width=t->width;target.height=t->height;target.bgra=colorLayout(t->format);
+    target.blend=d->blend?d->blend->mode:0;target.cull=d->raster?d->raster->cull:6;
+    target.max_depth=1.f;
+    if(d->blend){target.bs=&d->blend->state;memcpy(target.blend_factor,d->blendFactor,16);}
+    target.w=(FLOAT)t->width;target.h=(FLOAT)t->height;target.right=(LONG)t->width;target.bottom=(LONG)t->height;
+    target.ps=d->ps->programmable?&d->ps->program:NULL;target.constants=cb[1];target.swizzle=d->ps->color;
+    if(d->hasViewport){target.x=d->viewport.TopLeftX;target.y=d->viewport.TopLeftY;target.w=d->viewport.Width;target.h=d->viewport.Height;target.min_depth=d->viewport.MinDepth;target.max_depth=d->viewport.MaxDepth;}
+    if(d->raster&&d->raster->scissor){
+        if(!d->hasScissor)return;
+        if(d->scissor.left>target.left)target.left=d->scissor.left;
+        if(d->scissor.top>target.top)target.top=d->scissor.top;
+        if(d->scissor.right<target.right)target.right=d->scissor.right;
+        if(d->scissor.bottom<target.bottom)target.bottom=d->scissor.bottom;
+    }
+    if(target.left>=target.right||target.top>=target.bottom)return;
+    J250DepthState default_depth={0};default_depth.depth_enable=default_depth.depth_write=1;default_depth.depth_func=2;
+    if(d->depthView){
+        Texture *z=d->depthView->resource;
+        if(z->width!=t->width||z->height!=t->height){fail(d,E_INVALIDARG);return;}
+        target.depth=(uint32_t*)z->buffer;target.depth_pitch=z->width;target.depth16=z->format==DXGI_FORMAT_D16_UNORM;target.depth24=z->format==DXGI_FORMAT_D24_UNORM_S8_UINT;
+        target.ds=d->depth?&d->depth->state:&default_depth;target.depth_flags=d->depthView->flags;target.stencil_ref=d->stencilRef;
+    }
+    D3D10DDI_MAPPED_SUBRESOURCE texmap={0};J250SwTexture tex={0};
+    HRESULT hr;
+    if(input){
+        hr=lockTexture(d,input,D3D10_DDI_CPU_ACCESS_READ,0,&texmap);
+        if(FAILED(hr)){fail(d,hr);return;}
+        tex.pixels=texmap.pData;tex.width=input->width;tex.height=input->height;tex.pitch=texmap.RowPitch;
+        tex.bgra=colorLayout(input->format);tex.bits=d->sampler->bits;target.texture=&tex;
+    }
+    hr=lockTexture(d,t,D3D10_DDI_CPU_ACCESS_MASK,0,&map);
+    if(FAILED(hr)){if(input)releaseMap(d,input);fail(d,hr);return;}
+    target.pixels=map.pData;target.pitch=map.RowPitch;
+    UINT order[3];int next=0,fault=0;target.execution_fault=&fault;
+    for(UINT instance=0;instance<instances&&!fault;instance++){
+        J250TriangleStream iter=stream;
+        while((next=j250_next_triangle(&iter,order))>0){
+            J250SwVertex v[3];
+            for(UINT j=0;j<3;j++)if(!softwareVertex(d,order[j],instance,first,cb[0],&v[j])){fault=1;break;}
+            if(fault)break;
+            j250_sw_triangle(&target,v);if(fault)break;
+        }
+        if(next<0)break;
+    }
+    if(next<0)fail(d,E_INVALIDARG);
+    if(fault){d->failure=E_FAIL;fail(d,d->failure);}
+    hr=releaseMap(d,t);if(FAILED(hr))fail(d,hr);
+    if(input){hr=releaseMap(d,input);if(FAILED(hr))fail(d,hr);}
+}
+static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL indexed,UINT instances,UINT first)
+{
+    Device *d=h.pDrvPrivate;
+    Texture *t=d->target?d->target->resource:NULL;
+    D3DDDICB_ESCAPE call={0};
+    J250_DRAW *request=&d->batch.frame;
+    if(FAILED(d->failure)){fail(d,d->failure);return;}
+    if(count<3||!instances||d->suppressDraw)return;
+    if(instances-1u>UINT32_MAX-first){fail(d,E_INVALIDARG);return;}
+    BOOL strip=d->topology==D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+    BOOL scheduled=t&&colorFormat(t->format)&&t->width<=4096&&
+        !(((t->width*4U+J250_RENDER_ROW_ALIGNMENT-1u)&~(J250_RENDER_ROW_ALIGNMENT-1u))&127U);
+#ifdef J250_TEST_SCRATCH_DRAW
+    scheduled=FALSE;
+#endif
+    BOOL software=d->vs&&d->ps&&
+        ((d->ps->programmable&&!d->ps->nativePlan)||d->depthView||!scheduled||(d->blend&&d->blend->mode==3));
+    if(d->hasViewport==1){
+        D3D10_DDI_VIEWPORT *vp=&d->viewport;
+        if(t&&(vp->TopLeftX<0||vp->TopLeftY<0||vp->TopLeftX+vp->Width>t->width||vp->TopLeftY+vp->Height>t->height||
+               vp->TopLeftX!=(LONG)vp->TopLeftX||vp->TopLeftY!=(LONG)vp->TopLeftY||vp->Width!=(LONG)vp->Width||vp->Height!=(LONG)vp->Height))software=TRUE;
+    }
+#ifdef J250_TEST_SCRATCH_DRAW
+    software=FALSE;
+#endif
+    if(!d->vs || !d->ps || !t || (indexed&&d->ib&&d->ib->mapped) || t->mapped || t->offered || count<3 ||
+       (!strip && d->topology!=D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST) ||
+       (!software&&!scheduled&&(!t->cleared||t->width!=64||t->height!=64||!d->cb->pfnEscapeCb||
+                     !d->cb->pfnLockCb||!d->cb->pfnUnlockCb))||(indexed&&!d->ib)){
+        fail(d,E_INVALIDARG);return;
+    }
+
+#ifdef J250_TEST_SCRATCH_DRAW
+    if(d->vs->programmable||d->ps->programmable||d->depthView){fail(d,E_NOTIMPL);return;}
+#endif
+    J250Constants nativeCB[2][J250_VM_CB]={0};
+    if(!constantsForDraw(d,nativeCB))return;
+    if(!software&&d->blend&&(d->blend->mode==3||(!scheduled&&d->blend->mode))){fail(d,E_NOTIMPL);return;}
+    Texture *input=NULL;
+    for(UINT r=1;r<3;r++){
+        UINT need=d->ps->programmable?d->ps->program.inputs[r]:r==1?15u:d->ps->textured?3u:0u;
+        UINT have=d->vs->programmable?d->vs->program.outputs[r]:r==1?15u:d->vs->textured?3u:0u;
+        if(need&~have){fail(d,E_INVALIDARG);return;}
+    }
+    if(d->ps->textured||(d->ps->programmable&&d->ps->program.sampled)){
+        input=d->input?d->input->resource:NULL;
+        if(!input||input->mapped||input->offered||input->allocation==t->allocation||!d->sampler||
+           !colorFormat(input->format)){fail(d,E_INVALIDARG);return;}
+#ifndef J250_TEST_SCRATCH_DRAW
+        if(!colorFormat(input->format)||(((input->width*4U+J250_RENDER_ROW_ALIGNMENT-1u)&~(J250_RENDER_ROW_ALIGNMENT-1u))&127U))software=TRUE;
+#else
+        if(!scheduled){fail(d,E_NOTIMPL);return;}
+#endif
+    }
+    if(d->hasViewport==2)return;
+    LONG left=0,top=0,right=(LONG)t->width,bottom=(LONG)t->height;
+    if(!software&&d->hasViewport){
+        D3D10_DDI_VIEWPORT *vp=&d->viewport;
+        if(!vp->Width||!vp->Height)return;
+        if(vp->TopLeftX<0||vp->TopLeftY<0||vp->TopLeftX+vp->Width>t->width||
+           vp->TopLeftY+vp->Height>t->height||vp->TopLeftX!=(LONG)vp->TopLeftX||
+           vp->TopLeftY!=(LONG)vp->TopLeftY||vp->Width!=(LONG)vp->Width||vp->Height!=(LONG)vp->Height){
+            fail(d,E_NOTIMPL);return;
+        }
+        left=(LONG)vp->TopLeftX;top=(LONG)vp->TopLeftY;
+        right=left+(LONG)vp->Width;bottom=top+(LONG)vp->Height;
+    }
+    if(d->raster&&d->raster->scissor){
+        if(!d->hasScissor)return;
+        if(d->scissor.left>left)left=d->scissor.left;
+        if(d->scissor.top>top)top=d->scissor.top;
+        if(d->scissor.right<right)right=d->scissor.right;
+        if(d->scissor.bottom<bottom)bottom=d->scissor.bottom;
+    }
+    if(left>=right||top>=bottom)return;
+    /* JRB2 currently allocates ten X bits to the optional scissor. Unclipped
+     * 4K targets fit the native hardware fields; a wide clipped target must
+     * not silently truncate X into the Y field. */
+    if(!software&&(left||top||right!=(LONG)t->width||bottom!=(LONG)t->height)&&
+       (left>1023||right>1024))software=TRUE;
+    d->clipMin=d->clipMax=0;
+    if(!software&&(left||top||right!=(LONG)t->width||bottom!=(LONG)t->height)){
+        if(!scheduled){fail(d,E_NOTIMPL);return;}
+        d->clipMin=((UINT)left<<8)|((UINT)top<<18);
+        d->clipMax=32U|((UINT)(right-1)<<8)|((UINT)(bottom-1)<<18);
+    }
+    UINT available=inputCapacity(d,instances,first);
+    if(!available){fail(d,E_INVALIDARG);return;}
+    UINT limit=indexed?((d->ib->byteCount-d->indexOffset)>>(d->indexSize==2?1:2)):available;
+    if(start>limit||count>limit-start){fail(d,E_INVALIDARG);return;}
+    J250TriangleStream stream={0};stream.start=start;stream.count=count;stream.strip=strip;
+    stream.available=available;stream.base=base;
+    if(indexed){stream.indices=d->ib->buffer+d->indexOffset;stream.index_size=d->indexSize;stream.index_count=limit;}
+    if(!j250_validate_draw(&stream)){fail(d,E_INVALIDARG);return;}
+    {J250TriangleStream probe=stream;UINT tri[3];if(!j250_next_triangle(&probe,tri))return;}
+    /* Preflight every expanded vertex and every instance before writing any
+     * target. If a native restriction fails, the whole draw uses the reference
+     * renderer; never replay an already submitted prefix on the CPU. */
+    UINT order[3],total=0;int next=0;
+    for(UINT instance=0;instance<instances;instance++){
+        J250TriangleStream iter=stream;
+        while((next=j250_next_triangle(&iter,order))>0){
+            for(UINT j=0;j<3;j++){
+                float attrs[3][4];
+                if(!fetchVertex(d,order[j],instance,first,attrs)){fail(d,E_INVALIDARG);return;}
+            }
+            if(!software){
+                J250SwVertex poly[J250_NATIVE_MAX_CLIPPED];UINT n=0;
+                int status=nativePolygon(d,t,order,instance,first,scheduled,nativeCB,poly,&n);
+                if(status<0){fail(d,E_INVALIDARG);return;}
+                if(!status){
+#ifdef J250_TEST_SCRATCH_DRAW
+                    fail(d,E_INVALIDARG);return;
+#else
+                    software=TRUE;
+#endif
+                }else if(!scheduled){
+                    if(total>J250_MAX_VERTICES-3u){fail(d,E_INVALIDARG);return;}total+=3;
+                }
+            }
+        }
+        if(next<0){fail(d,E_INVALIDARG);return;}
+    }
+    if(software){
+        if(!colorFormat(t->format)){fail(d,E_NOTIMPL);return;}
+        softwareDraw(d,t,input,stream,instances,first);return;
+    }
+    UINT history=scheduled?0:t->history;
+    if(history>J250_MAX_VERTICES-total){fail(d,E_INVALIDARG);return;}
+    BOOL bgra=colorLayout(t->format)!=0;
+    request->result=0;request->fence=0;request->magic=J250_DRAW_MAGIC;
+    request->background=bgra?swapRB(t->background):t->background;
+    for(UINT i=0;i<history;i++){
+        UINT *dst=i<3?request->vertices+8u*i:d->batch.extra+8u*(i-3u);
+        memcpy(dst,t->vertices+8u*i,32u);
+    }
+    total=history;
+    for(UINT instance=0;instance<instances;instance++){
+        J250TriangleStream iter=stream;
+        while((next=j250_next_triangle(&iter,order))>0){
+            J250SwVertex poly[J250_NATIVE_MAX_CLIPPED];UINT n=0;
+            if(nativePolygon(d,t,order,instance,first,scheduled,nativeCB,poly,&n)!=1){fail(d,E_FAIL);return;}
+            for(UINT k=1;k+1<n;k++){
+                UINT fan[3]={0,k,k+1u};
+                for(UINT j=0;j<3;j++){
+                    UINT i=total++;const J250SwVertex *v=&poly[fan[j]];
+                    UINT *dst=i<3?request->vertices+8u*i:d->batch.extra+8u*(i-3u);
+                    memcpy(dst,v->p,16);memcpy(dst+4,v->c,16);memcpy(d->uv[i],v->uv,8);
+                }
+                if(scheduled&&total==J250_MAX_VERTICES){
+                    t->history=t->cleared=0;submitVertices(d,t,input,total);total=0;
+                    if(FAILED(d->failure))return;
+                }
+            }
+        }
+        if(next<0){fail(d,E_INVALIDARG);return;}
+    }
+    if(scheduled){if(total){t->history=t->cleared=0;submitVertices(d,t,input,total);}return;}
+    if(total==history)return;
+    call.pPrivateDriverData=request;call.PrivateDriverDataSize=sizeof(*request);
+    if(total>3){
+        request->magic=J250_BATCH_MAGIC;
+        d->batch.count=total;
+        call.PrivateDriverDataSize=sizeof(d->batch);
+    }
+    call.Flags.HardwareAccess=1;
+    HRESULT status=d->cb->pfnEscapeCb(d->rt,&call);
+    if(FAILED(status) || request->result!=J250_DRAW_COMPLETE || !request->fence){
+        fail(d,FAILED(status)?status:E_FAIL);return;
+    }
+    /* Synchronize with the preceding clear. Never keep the allocation locked
+       across an escape or expose stale contents after an unlock failure. */
+    D3DDDICB_LOCK lock={0};
+    lock.hAllocation=t->allocation;
+    lock.Flags.LockEntire=1;lock.Flags.WriteOnly=1;
+    status=d->cb->pfnLockCb(d->rt,&lock);
+    if(FAILED(status)){fail(d,status);return;}
+    D3DDDICB_UNLOCK unlock={0};
+    unlock.NumAllocations=1;unlock.phAllocations=&lock.hAllocation;
+    BOOL valid=lock.pData && lock.hAllocation==t->allocation;
+    if(bgra)for(UINT i=0;i<4096;i++)request->pixels[i]=swapRB(request->pixels[i]);
+    if(valid)memcpy(lock.pData,request->pixels,sizeof(request->pixels));
+    status=d->cb->pfnUnlockCb(d->rt,&unlock);
+    if(FAILED(status) || !valid){
+        d->failure=FAILED(status)?status:E_FAIL;
+        fail(d,d->failure);return;
+    }
+    memcpy(t->vertices,request->vertices,96U);
+    if(total>3)memcpy(t->vertices+24,d->batch.extra,(total-3)*32U);
+    t->history=total;
+}
+static void APIENTRY drawTriangle(D3D10DDI_HDEVICE h,UINT count,UINT start)
+{emitDraw(h,count,start,0,FALSE,1,0);}
+static void APIENTRY drawIndexed(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base)
+{emitDraw(h,count,start,base,TRUE,1,0);}
+static void APIENTRY drawInstanced(D3D10DDI_HDEVICE h,UINT count,UINT instances,UINT start,UINT first)
+{emitDraw(h,count,start,0,FALSE,instances,first);}
+static void APIENTRY drawIndexedInstanced(D3D10DDI_HDEVICE h,UINT count,UINT instances,UINT start,INT base,UINT first)
+{emitDraw(h,count,start,base,TRUE,instances,first);}
+static void indirectDraw(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT offset,BOOL indexed)
+{
+    Device *d=h.pDrvPrivate;Texture *t=r.pDrvPrivate;J250IndirectDraw a;
+    if(!t||t->owner!=d||!t->isBuffer||t->mapped||!(t->misc&D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS)||
+       !j250_indirect_draw(t->buffer,t->byteCount,offset,indexed,&a)){fail(d,E_INVALIDARG);return;}
+    emitDraw(h,a.count,a.start,a.base,indexed,a.instances,a.first);
+}
+static void APIENTRY drawInstancedIndirect(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT offset)
+{indirectDraw(h,r,offset,FALSE);}
+static void APIENTRY drawIndexedInstancedIndirect(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT offset)
+{indirectDraw(h,r,offset,TRUE);}
+static void APIENTRY destroyDevice(D3D10DDI_HDEVICE h)
+{
+    Device *d=h.pDrvPrivate;D3DDDICB_DESTROYCONTEXT a={0};a.hContext=d->context;
+    HRESULT hr=d->cb->pfnDestroyContextCb(d->rt,&a);
+    if(FAILED(hr))fail(d,hr);
+    else memset(d,0,sizeof(*d));
+}
+static Texture *surface(Device *d,DXGI_DDI_HRESOURCE h)
+{
+    Texture *t=(Texture*)h;
+    return d&&t&&t->owner==d&&t->allocation&&!t->mapped&&!t->offered?t:NULL;
+}
+static HRESULT APIENTRY presentFrame(DXGI_DDI_ARG_PRESENT *a)
+{
+    DXGIDDICB_PRESENT p={0};
+    Device *d;
+    Texture *src,*dst;
+    if(!a||!a->hDevice||a->SrcSubResourceIndex||a->DstSubResourceIndex)return E_INVALIDARG;
+    d=(Device*)a->hDevice;
+    if(!d->present||!d->context||(a->Flags.Value&~1U))return DXGI_ERROR_UNSUPPORTED;
+    src=surface(d,a->hSurfaceToPresent);dst=surface(d,a->hDstResource);
+    if(!src||(a->hDstResource&&!dst)||src==dst)return E_INVALIDARG;
+    if(FAILED(d->failure))return d->failure;
+    p.hContext=d->context;p.pDXGIContext=a->pDXGIContext;
+    p.hSrcAllocation=src->allocation;p.hDstAllocation=dst?dst->allocation:0;
+    return d->present(d->rt,&p);
+}
+static HRESULT APIENTRY mode(DXGI_DDI_ARG_SETDISPLAYMODE *a)
+{
+    D3DDDICB_SETDISPLAYMODE m={0};
+    Texture *t=a?surface((Device*)a->hDevice,a->hResource):NULL;
+    if(!t||a->SubResourceIndex)return E_INVALIDARG;
+    if(!t->owner->cb->pfnSetDisplayModeCb)return DXGI_ERROR_UNSUPPORTED;
+    m.hPrimaryAllocation=t->allocation;
+    return t->owner->cb->pfnSetDisplayModeCb(t->owner->rt,&m);
+}
+static HRESULT APIENTRY priority(DXGI_DDI_ARG_SETRESOURCEPRIORITY *a)
+{
+    D3DDDICB_SETPRIORITY p={0};
+    Texture *t=a?surface((Device*)a->hDevice,a->hResource):NULL;
+    if(!t)return E_INVALIDARG;
+    if(!t->owner->cb->pfnSetPriorityCb)return DXGI_ERROR_UNSUPPORTED;
+    p.NumAllocations=1;p.HandleList=&t->allocation;p.pPriorities=&a->Priority;
+    return t->owner->cb->pfnSetPriorityCb(t->owner->rt,&p);
+}
+static HRESULT APIENTRY residency(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *a)
+{
+    D3DDDICB_QUERYRESIDENCY q={0};
+    D3DDDI_RESIDENCYSTATUS status;
+    Device *d;
+    if(!a||!a->hDevice||!a->pStatus||!a->pResources||!a->Resources)return E_INVALIDARG;
+    d=(Device*)a->hDevice;
+    if(!d->cb->pfnQueryResidencyCb)return DXGI_ERROR_UNSUPPORTED;
+    q.NumAllocations=1;q.pResidencyStatus=&status;
+    for(UINT i=0;i<a->Resources;i++){
+        Texture *t=surface(d,a->pResources[i]);HRESULT hr;
+        if(!t)return E_INVALIDARG;
+        q.HandleList=&t->allocation;status=0;
+        hr=d->cb->pfnQueryResidencyCb(d->rt,&q);
+        if(FAILED(hr))return hr;
+        if(status<1||status>3)return E_FAIL;
+        a->pStatus[i]=(DXGI_DDI_RESIDENCY)status;
+    }
+    return S_OK;
+}
+static HRESULT APIENTRY gammaCaps(DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *a)
+{
+    if(!a||!a->pGammaCapabilities)return E_INVALIDARG;
+    memset(a->pGammaCapabilities,0,sizeof(*a->pGammaCapabilities));
+    return DXGI_ERROR_UNSUPPORTED;
+}
+static HRESULT APIENTRY rotateResources(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
+{
+    Device *d;
+    Texture *first;
+    if(!a||!a->pResources||!a->Resources||a->Resources>16)return E_INVALIDARG;
+    d=(Device*)a->hDevice;first=surface(d,a->pResources[0]);
+    if(!first)return E_INVALIDARG;
+    for(UINT i=1;i<a->Resources;i++){
+        Texture *t=surface(d,a->pResources[i]);
+        if(!t||t->width!=first->width||t->height!=first->height||t->format!=first->format||
+           t->bind!=first->bind)return E_INVALIDARG;
+        for(UINT j=0;j<i;j++)if(a->pResources[i]==a->pResources[j])return E_INVALIDARG;
+    }
+    D3DKMT_HANDLE saved=first->allocation;
+    for(UINT i=0;i<a->Resources;i++){
+        Texture *t=(Texture*)a->pResources[i];
+        t->allocation=i+1<a->Resources?((Texture*)a->pResources[i+1])->allocation:saved;
+        t->history=t->cleared=0;
+    }
+    return S_OK;
+}
+static HRESULT APIENTRY bltFrame(DXGI_DDI_ARG_BLT *a)
+{
+    if(!a)return E_INVALIDARG;
+    Device *d=(Device*)a->hDevice;
+    Texture *src=surface(d,a->hSrcResource),*dst=surface(d,a->hDstResource);
+    if(!src||!dst||src==dst)return E_INVALIDARG;
+    if(a->Flags.Value||a->Rotate>DXGI_DDI_MODE_ROTATION_IDENTITY||a->SrcSubresource||
+       a->DstSubresource||a->DstLeft||a->DstTop||a->DstRight!=dst->width||a->DstBottom!=dst->height||
+       src->width!=dst->width||src->height!=dst->height||src->format!=dst->format)return DXGI_ERROR_UNSUPPORTED;
+    copy((D3D10DDI_HDEVICE){d},(D3D10DDI_HRESOURCE){dst},(D3D10DDI_HRESOURCE){src});
+    return d->failure;
+}
+static void APIENTRY checkFormat(D3D10DDI_HDEVICE h,DXGI_FORMAT format,UINT *out)
+{
+    (void)h;
+    if(out)*out=colorFormat(format)?D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_BLENDABLE:0;
+}
+static void APIENTRY checkSamples(D3D10DDI_HDEVICE h,DXGI_FORMAT format,UINT samples,UINT *out)
+{
+    UINT support=0;checkFormat(h,format,&support);
+    if(out)*out=(support||depthFormat(format))&&samples==1;
+}
+static void APIENTRY flushImmediate(D3D10DDI_HDEVICE h)
+{
+    Device *d=h.pDrvPrivate;
+    /* Every batch is submitted by send before returning to the runtime. */
+    if(FAILED(d->failure))fail(d,d->failure);
+}
+static SIZE_T APIENTRY layoutSize(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATEELEMENTLAYOUT *a)
+{(void)h;(void)a;return sizeof(Layout);}
+static void APIENTRY createLayout(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATEELEMENTLAYOUT *a,
+                                  D3D10DDI_HELEMENTLAYOUT out,D3D10DDI_HRTELEMENTLAYOUT rt)
+{
+    Device *d=h.pDrvPrivate;Layout *l=out.pDrvPrivate;
+    (void)rt;
+    if(!l||!a||!a->NumElements||a->NumElements>3||!a->pVertexElements){fail(d,E_INVALIDARG);return;}
+    memset(l,0,sizeof(*l));
+    for(UINT i=0;i<a->NumElements;i++){
+        const D3D10DDIARG_INPUT_ELEMENT_DESC *e=a->pVertexElements+i;
+        UINT r=e->InputRegister,fmt=0;
+        switch(e->Format){
+        case DXGI_FORMAT_R32_FLOAT:fmt=J250_IA_FLOAT1;break;
+        case DXGI_FORMAT_R32G32_FLOAT:fmt=J250_IA_FLOAT2;break;
+        case DXGI_FORMAT_R32G32B32_FLOAT:fmt=J250_IA_FLOAT3;break;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:fmt=J250_IA_FLOAT4;break;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:fmt=J250_IA_UNORM8;break;
+        case DXGI_FORMAT_R8G8B8A8_UINT:fmt=J250_IA_UINT8;break;
+        case DXGI_FORMAT_R8G8B8A8_SINT:fmt=J250_IA_SINT8;break;
+        case DXGI_FORMAT_R8G8B8A8_SNORM:fmt=J250_IA_SNORM8;break;
+        default:break;
+        }
+        UINT per=e->InputSlotClass==D3D10_DDI_INPUT_PER_INSTANCE_DATA;
+        if(r>=J250_IA_REGS||(l->mask&(1U<<r))||e->InputSlot>=J250_IA_SLOTS||!fmt||
+           (!per&&(e->InputSlotClass!=D3D10_DDI_INPUT_PER_VERTEX_DATA||e->InstanceDataStepRate))||
+           e->AlignedByteOffset>2048u-j250_input_size(fmt)){fail(d,E_INVALIDARG);return;}
+        for(UINT j=0;j<J250_IA_REGS;j++)if((l->mask&(1u<<j))&&l->element[j].slot==e->InputSlot&&
+            (l->element[j].per_instance!=per||l->element[j].step!=e->InstanceDataStepRate)){fail(d,E_INVALIDARG);return;}
+        l->element[r]=(J250InputElement){e->InputSlot,e->AlignedByteOffset,fmt,per,e->InstanceDataStepRate};l->mask|=1u<<r;
+    }
+    l->owner=d;
+}
+static SIZE_T APIENTRY rasterSize(D3D10DDI_HDEVICE h,const D3D10_DDI_RASTERIZER_DESC *a)
+{(void)h;(void)a;return sizeof(Raster);}
+static void APIENTRY createRaster(D3D10DDI_HDEVICE h,const D3D10_DDI_RASTERIZER_DESC *a,
+                                  D3D10DDI_HRASTERIZERSTATE out,D3D10DDI_HRTRASTERIZERSTATE rt)
+{
+    Device *d=h.pDrvPrivate;Raster *r=out.pDrvPrivate;
+    (void)rt;
+    if(!r||!a||a->FillMode!=D3D10_DDI_FILL_SOLID||a->CullMode<1||a->CullMode>3||
+       a->DepthBias||a->SlopeScaledDepthBias!=0||!a->DepthClipEnable){fail(d,E_NOTIMPL);return;}
+    r->owner=d;r->cull=(a->CullMode-1U)|(a->FrontCounterClockwise?0:4);
+    r->scissor=a->ScissorEnable;
+}
+static SIZE_T APIENTRY depthSize(D3D10DDI_HDEVICE h,const D3D10_DDI_DEPTH_STENCIL_DESC *a)
+{(void)h;(void)a;return sizeof(Depth);}
+static BOOL stencilFace(J250StencilFace *f,const D3D10_DDI_DEPTH_STENCILOP_DESC *a,UINT enable)
+{
+    if(!enable)return TRUE;
+    if(a->StencilFunc<1||a->StencilFunc>8||a->StencilFailOp<1||a->StencilFailOp>8||
+       a->StencilDepthFailOp<1||a->StencilDepthFailOp>8||a->StencilPassOp<1||a->StencilPassOp>8)return FALSE;
+    f->enable=1;f->func=a->StencilFunc;f->fail=a->StencilFailOp;f->depth_fail=a->StencilDepthFailOp;f->pass=a->StencilPassOp;return TRUE;
+}
+static void APIENTRY createDepth(D3D10DDI_HDEVICE h,const D3D10_DDI_DEPTH_STENCIL_DESC *a,
+                                 D3D10DDI_HDEPTHSTENCILSTATE out,D3D10DDI_HRTDEPTHSTENCILSTATE rt)
+{
+    Device *d=h.pDrvPrivate;Depth *s=out.pDrvPrivate;(void)rt;
+    if(s)memset(s,0,sizeof(*s));
+    if(!s||!a||(a->DepthEnable&&(a->DepthFunc<1||a->DepthFunc>8||a->DepthWriteMask>1))||
+       (a->StencilEnable&&(!stencilFace(&s->state.face[0],&a->FrontFace,a->FrontEnable)||
+        !stencilFace(&s->state.face[1],&a->BackFace,a->BackEnable)))){fail(d,E_INVALIDARG);return;}
+    s->state.depth_enable=!!a->DepthEnable;s->state.depth_write=a->DepthWriteMask==1;s->state.depth_func=a->DepthFunc;
+    s->state.stencil_enable=!!a->StencilEnable;s->state.read_mask=a->StencilReadMask;s->state.write_mask=a->StencilWriteMask;
+    s->owner=d;
+}
+static void APIENTRY setDepth(D3D10DDI_HDEVICE h,D3D10DDI_HDEPTHSTENCILSTATE state,UINT ref)
+{
+    Device *d=h.pDrvPrivate;Depth *s=state.pDrvPrivate;
+    if(s&&s->owner!=d){fail(d,E_INVALIDARG);return;}
+    d->depth=s;d->stencilRef=ref&255u;
+}
+static SIZE_T APIENTRY depthViewSize(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATEDEPTHSTENCILVIEW *a)
+{(void)h;(void)a;return sizeof(View);}
+static void APIENTRY createDepthView(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATEDEPTHSTENCILVIEW *a,
+    D3D10DDI_HDEPTHSTENCILVIEW out,D3D10DDI_HRTDEPTHSTENCILVIEW rt)
+{
+    Device *d=h.pDrvPrivate;View *v=out.pDrvPrivate;Texture *t=a?a->hDrvResource.pDrvPrivate:NULL;(void)rt;
+    if(v)memset(v,0,sizeof(*v));
+    if(!v||!t||t->owner!=d||!t->isDepth||a->Format!=t->format||a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D||
+       a->Tex2D.MipSlice||a->Tex2D.FirstArraySlice||a->Tex2D.ArraySize!=1||(a->Flags&~3u)||
+       (a->Format!=DXGI_FORMAT_D24_UNORM_S8_UINT&&(a->Flags&2u))||t->views==~0u){fail(d,E_INVALIDARG);return;}
+    v->resource=t;v->flags=a->Flags;t->views++;
+}
+static void APIENTRY destroyDepthView(D3D10DDI_HDEVICE h,D3D10DDI_HDEPTHSTENCILVIEW view)
+{
+    Device *d=h.pDrvPrivate;View *v=view.pDrvPrivate;
+    if(!v||!v->resource||v->resource->owner!=d||!v->resource->isDepth||!v->resource->views){fail(d,E_INVALIDARG);return;}
+    if(d->depthView==v)d->depthView=NULL;
+    v->resource->views--;memset(v,0,sizeof(*v));
+}
+static void APIENTRY clearDepthView(D3D10DDI_HDEVICE h,D3D10DDI_HDEPTHSTENCILVIEW view,UINT flags,FLOAT depth,UINT8 stencil)
+{
+    Device *d=h.pDrvPrivate;View *v=view.pDrvPrivate;Texture *t=v?v->resource:NULL;
+    if(!t||t->owner!=d||!t->isDepth||(flags&~3u)||(flags&v->flags)||
+       (t->format!=DXGI_FORMAT_D24_UNORM_S8_UINT&&(flags&2u))){fail(d,E_INVALIDARG);return;}
+    uint32_t *pixels=(uint32_t*)t->buffer;
+    if(t->format==DXGI_FORMAT_D16_UNORM){
+        UINT value=j250_depth16(depth);
+        if(flags&1u)for(UINT i=0;i<t->byteCount/4u;i++)pixels[i]=value;
+        return;
+    }
+    for(UINT i=0;i<t->byteCount/4u;i++)pixels[i]=j250_depth_clear(pixels[i],t->format==DXGI_FORMAT_D24_UNORM_S8_UINT,flags,depth,stencil);
+}
+static void APIENTRY viewports(D3D10DDI_HDEVICE h,UINT n,UINT clearCount,const D3D10_DDI_VIEWPORT *v)
+{
+    Device *d=h.pDrvPrivate;(void)clearCount;
+    if(n>1||(n&&(!v||!(v->Width>=0&&v->Height>=0&&v->Width<=16384&&v->Height<=16384&&
+        v->TopLeftX>=-16384&&v->TopLeftX<=16384&&v->TopLeftY>=-16384&&v->TopLeftY<=16384&&
+        v->MinDepth>=0&&v->MaxDepth<=1&&v->MinDepth<=v->MaxDepth)))){fail(d,E_INVALIDARG);return;}
+    d->hasViewport=n?1:2;if(n)d->viewport=*v;
+}
+static void APIENTRY scissors(D3D10DDI_HDEVICE h,UINT n,UINT clearCount,const D3D10_DDI_RECT *r)
+{
+    Device *d=h.pDrvPrivate;(void)clearCount;
+    if(n>1||(n&&!r)){fail(d,E_INVALIDARG);return;}
+    d->hasScissor=n;if(n)d->scissor=*r;
+}
+static void APIENTRY setLayout(D3D10DDI_HDEVICE h,D3D10DDI_HELEMENTLAYOUT state)
+{
+    Device *d=h.pDrvPrivate;Layout *s=state.pDrvPrivate;
+    if(s&&s->owner!=d){fail(d,E_INVALIDARG);return;}
+    d->layout=s;
+}
+static void APIENTRY destroyLayout(D3D10DDI_HDEVICE h,D3D10DDI_HELEMENTLAYOUT state)
+{
+    Device *d=h.pDrvPrivate;Layout *s=state.pDrvPrivate;
+    if(!s||s->owner!=d){fail(d,E_INVALIDARG);return;}
+    if(d->layout==s)d->layout=NULL;
+    s->owner=NULL;
+}
+static void APIENTRY setRaster(D3D10DDI_HDEVICE h,D3D10DDI_HRASTERIZERSTATE state)
+{
+    Device *d=h.pDrvPrivate;Raster *s=state.pDrvPrivate;
+    if(s&&s->owner!=d){fail(d,E_INVALIDARG);return;}
+    d->raster=s;
+}
+static void APIENTRY destroyRaster(D3D10DDI_HDEVICE h,D3D10DDI_HRASTERIZERSTATE state)
+{
+    Device *d=h.pDrvPrivate;Raster *s=state.pDrvPrivate;
+    if(!s||s->owner!=d){fail(d,E_INVALIDARG);return;}
+    if(d->raster==s)d->raster=NULL;
+    s->owner=NULL;
+}
+static void APIENTRY destroyDepth(D3D10DDI_HDEVICE h,D3D10DDI_HDEPTHSTENCILSTATE state)
+{
+    Device *d=h.pDrvPrivate;Depth *s=state.pDrvPrivate;
+    if(!s||s->owner!=d){fail(d,E_INVALIDARG);return;}
+    if(d->depth==s)d->depth=NULL;
+    s->owner=NULL;
+}
+static SIZE_T APIENTRY blendSize(D3D10DDI_HDEVICE h,const D3D10_1_DDI_BLEND_DESC *a)
+{ (void)h;(void)a;return sizeof(Blend); }
+static void APIENTRY createBlend(D3D10DDI_HDEVICE h,const D3D10_1_DDI_BLEND_DESC *a,
+    D3D10DDI_HBLENDSTATE out,D3D10DDI_HRTBLENDSTATE rt)
+{
+    Device *d=h.pDrvPrivate;Blend *b=out.pDrvPrivate;
+    (void)rt;
+    if(b)memset(b,0,sizeof(*b));
+    if(!b||!a||a->AlphaToCoverageEnable){fail(d,E_INVALIDARG);return;}
+    const D3D10_DDI_RENDER_TARGET_BLEND_DESC1 *r=&a->RenderTarget[0];
+    if(r->RenderTargetWriteMask&~15u){fail(d,E_INVALIDARG);return;}
+    J250BlendState *bs=&b->state;
+    bs->mask=r->RenderTargetWriteMask;bs->enable=!!r->BlendEnable;
+    if(bs->enable){
+        if(!j250_blend_valid(r->SrcBlend)||!j250_blend_valid(r->DestBlend)||!j250_blend_valid(r->SrcBlendAlpha)||!j250_blend_valid(r->DestBlendAlpha)||
+           r->BlendOp<1||r->BlendOp>5||r->BlendOpAlpha<1||r->BlendOpAlpha>5){fail(d,E_NOTIMPL);return;}
+        bs->src=r->SrcBlend;bs->dst=r->DestBlend;bs->op=r->BlendOp;
+        bs->src_alpha=r->SrcBlendAlpha;bs->dst_alpha=r->DestBlendAlpha;bs->op_alpha=r->BlendOpAlpha;
+        b->mode=3;
+        if(bs->mask==15u&&bs->op==1u&&bs->op_alpha==1u&&bs->src_alpha==2u&&bs->dst_alpha==6u&&bs->dst==6u&&(bs->src==2u||bs->src==5u))b->mode=bs->src==2u?1u:2u;
+    }else if(bs->mask!=15u)b->mode=3;
+    b->owner=d;
+}
+static void APIENTRY setBlend(D3D10DDI_HDEVICE h,D3D10DDI_HBLENDSTATE state,const FLOAT factor[4],UINT mask)
+{
+    Device *d=h.pDrvPrivate;Blend *b=state.pDrvPrivate;
+    if(b&&b->owner!=d){fail(d,E_INVALIDARG);return;}
+    d->blend=b;d->suppressDraw=!(mask&1);
+    for(UINT i=0;i<4;i++)d->blendFactor[i]=factor?factor[i]:1.f;
+}
+static void APIENTRY destroyBlend(D3D10DDI_HDEVICE h,D3D10DDI_HBLENDSTATE state)
+{
+    Device *d=h.pDrvPrivate;Blend *b=state.pDrvPrivate;
+    if(!b||b->owner!=d){fail(d,E_INVALIDARG);return;}
+    if(d->blend==b)d->blend=NULL;
+    b->owner=NULL;
+}
+static SIZE_T APIENTRY srvSize(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATESHADERRESOURCEVIEW *a)
+{ (void)h;(void)a;return sizeof(View); }
+static void APIENTRY createSrv(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATESHADERRESOURCEVIEW *a,
+    D3D10DDI_HSHADERRESOURCEVIEW out,D3D10DDI_HRTSHADERRESOURCEVIEW rt)
+{
+    Device *d=h.pDrvPrivate;View *v=out.pDrvPrivate;
+    Texture *t=a?a->hDrvResource.pDrvPrivate:NULL;
+    (void)rt;
+    if(v)v->resource=NULL;
+    if(!v||!t||t->owner!=d||!(t->bind&D3D10_DDI_BIND_SHADER_RESOURCE)||!t->allocation||
+       (!colorFormat(t->format))||a->Format!=t->format||
+       a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D||a->Tex2D.MostDetailedMip||
+       a->Tex2D.MipLevels!=1||a->Tex2D.ArraySize!=1||a->Tex2D.FirstArraySlice||t->views==~0U){
+        fail(d,E_INVALIDARG);return;
+    }
+    v->flags=0;v->resource=t;t->views++;
+}
+static void APIENTRY destroySrv(D3D10DDI_HDEVICE h,D3D10DDI_HSHADERRESOURCEVIEW handle)
+{
+    Device *d=h.pDrvPrivate;View *v=handle.pDrvPrivate;
+    if(!v||!v->resource||v->resource->owner!=d||!v->resource->views){fail(d,E_INVALIDARG);return;}
+    if(d->input==v)d->input=NULL;
+    v->resource->views--;v->resource=NULL;
+}
+static void APIENTRY setInputs(D3D10DDI_HDEVICE h,UINT slot,UINT n,const D3D10DDI_HSHADERRESOURCEVIEW *views)
+{
+    Device *d=h.pDrvPrivate;
+    if(!n)return;
+    if(!views||slot>=128||n>128-slot){fail(d,E_INVALIDARG);return;}
+    for(UINT i=0;i<n;i++){
+        View *v=views[i].pDrvPrivate;
+        if(v&&(slot+i||!v->resource||v->resource->owner!=d)){fail(d,E_INVALIDARG);return;}
+    }
+    if(!slot)d->input=views[0].pDrvPrivate;
+}
+static SIZE_T APIENTRY samplerSize(D3D10DDI_HDEVICE h,const D3D10_DDI_SAMPLER_DESC *a)
+{(void)h;(void)a;return sizeof(Sampler);}
+static void APIENTRY createSampler(D3D10DDI_HDEVICE h,const D3D10_DDI_SAMPLER_DESC *a,
+    D3D10DDI_HSAMPLER out,D3D10DDI_HRTSAMPLER rt)
+{
+    Device *d=h.pDrvPrivate;Sampler *s=out.pDrvPrivate;
+    (void)rt;
+    if(s)memset(s,0,sizeof(*s));
+    if(!a||!s||(a->Filter&~0x15U)||a->AddressU<1||a->AddressU>3||a->AddressV<1||a->AddressV>3||
+       a->MipLODBias!=0.0f||!(a->MinLOD<=0&&a->MaxLOD>=0)){fail(d,E_INVALIDARG);return;}
+    s->bits=((a->Filter>>4)&1)|((a->Filter>>1)&2)|((a->AddressU%3)<<2)|((a->AddressV%3)<<4);
+    s->owner=d;
+}
+static void APIENTRY destroySampler(D3D10DDI_HDEVICE h,D3D10DDI_HSAMPLER handle)
+{
+    Device *d=h.pDrvPrivate;Sampler *s=handle.pDrvPrivate;
+    if(!s||s->owner!=d){fail(d,E_INVALIDARG);return;}
+    if(d->sampler==s)d->sampler=NULL;
+    s->owner=NULL;
+}
+static void APIENTRY setSamplers(D3D10DDI_HDEVICE h,UINT slot,UINT n,const D3D10DDI_HSAMPLER *states)
+{
+    Device *d=h.pDrvPrivate;
+    if(!n)return;
+    if(!states||slot>=16||n>16-slot){fail(d,E_INVALIDARG);return;}
+    for(UINT i=0;i<n;i++){
+        Sampler *s=states[i].pDrvPrivate;
+        if(s&&(slot+i||s->owner!=d)){fail(d,E_INVALIDARG);return;}
+    }
+    if(!slot)d->sampler=states[0].pDrvPrivate;
+}
+#include "j250_event.inc"
+#include "j250_ddi11_1.inc"
+static void deviceFunctions11_0(D3D11DDI_DEVICEFUNCS *f)
+{
+    memset(f,0,sizeof(*f));
+#include "j250_device_common.inc"
+    f->pfnCalcPrivateRasterizerStateSize=rasterSize;
+    f->pfnCreateRasterizerState=createRaster;
+    f->pfnCalcPrivateBlendStateSize=blendSize;
+    f->pfnCreateBlendState=createBlend;
+    f->pfnCalcPrivateShaderSize=shaderSize;
+    f->pfnCreateVertexShader=createVS;
+    f->pfnCreatePixelShader=createPS;
+    f->pfnResourceCopyRegion=copyRegion;
+    f->pfnResourceUpdateSubresourceUP=updatePixels;
+    f->pfnDefaultConstantBufferUpdateSubresourceUP=updatePixels;
+    f->pfnVsSetConstantBuffers=vsConstants;
+    f->pfnPsSetConstantBuffers=psConstants;
+    f->pfnFlush=flushImmediate;
+    f->pfnRelocateDeviceFuncs=relocate11_0;
+}
+static void deviceFunctions11_1(D3D11_1DDI_DEVICEFUNCS *f)
+{
+    memset(f,0,sizeof(*f));
+#include "j250_device_common.inc"
+    f->pfnCalcPrivateRasterizerStateSize=rasterSize11_1;f->pfnCreateRasterizerState=createRaster11_1;
+    f->pfnCalcPrivateBlendStateSize=blendSize11_1;f->pfnCreateBlendState=createBlend11_1;
+    f->pfnCalcPrivateShaderSize=shaderSize11_1;
+    f->pfnCreateVertexShader=createVS11_1;f->pfnCreatePixelShader=createPS11_1;
+    f->pfnResourceCopyRegion=copyRegion11_1;f->pfnResourceUpdateSubresourceUP=updatePixels11_1;
+    f->pfnDefaultConstantBufferUpdateSubresourceUP=updatePixels11_1;
+    f->pfnVsSetConstantBuffers=vsConstants11_1;f->pfnPsSetConstantBuffers=psConstants11_1;
+    f->pfnFlush=flush11_1;f->pfnDiscard=discard11_1;f->pfnClearView=clearView11_1;
+    f->pfnCheckDirectFlipSupport=directFlip11_1;
+    f->pfnDynamicConstantBufferMapNoOverwrite=mapTexture;
+    f->pfnRelocateDeviceFuncs=relocate11_1;
+}
+static BOOL interfaceSupported(UINT interface,UINT version)
+{
+    return interface==D3D11_1_DDI_INTERFACE_VERSION||
+        (interface==D3D11_0_DDI_INTERFACE_VERSION&&(version>>16)>=D3D11_0_DDI_BUILD_VERSION);
+}
+static SIZE_T APIENTRY deviceSize(D3D10DDI_HADAPTER h,const D3D10DDIARG_CALCPRIVATEDEVICESIZE *a)
+{ return h.pDrvPrivate==&adapterTag && a && interfaceSupported(a->Interface,a->Version)?sizeof(Device):0; }
+static HRESULT APIENTRY createDevice(D3D10DDI_HADAPTER h,D3D10DDIARG_CREATEDEVICE *a)
+{
+    D3DDDICB_CREATECONTEXT ctx={0};Device *d;HRESULT hr;
+    if(h.pDrvPrivate!=&adapterTag || !a || !interfaceSupported(a->Interface,a->Version) ||
+       !a->hDrvDevice.pDrvPrivate || !a->p11DeviceFuncs || !a->pKTCallbacks ||
+       !a->p11UMCallbacks || !a->p11UMCallbacks->pfnSetErrorCb)return E_INVALIDARG;
+    d=a->hDrvDevice.pDrvPrivate;
+    memset(d,0,sizeof(*d));d->ddiInterface=a->Interface;d->cb=a->pKTCallbacks;d->rt=a->hRTDevice.handle;
+    if(!d->rt || !d->cb->pfnCreateContextCb || !d->cb->pfnDestroyContextCb ||
+       !d->cb->pfnAllocateCb || !d->cb->pfnDeallocateCb || !d->cb->pfnRenderCb)return E_INVALIDARG;
+    d->error=a->p11UMCallbacks->pfnSetErrorCb;d->layer=a->hRTCoreLayer;
+    ctx.EngineAffinity=1;
+    hr=d->cb->pfnCreateContextCb(d->rt,&ctx);
+    if(FAILED(hr))return hr;
+    d->context=ctx.hContext;
+    if(!d->context || !buffers(d,ctx.pCommandBuffer,ctx.CommandBufferSize,ctx.pAllocationList,ctx.AllocationListSize)){
+        if(d->context)destroyDevice(a->hDrvDevice);
+        return E_FAIL;
+    }
+    if(a->Interface==D3D11_1_DDI_INTERFACE_VERSION)deviceFunctions11_1(a->p11_1DeviceFuncs);
+    else deviceFunctions11_0(a->p11DeviceFuncs);
+    if(a->DXGIBaseDDI.pDXGIBaseCallbacks)d->present=a->DXGIBaseDDI.pDXGIBaseCallbacks->pfnPresentCb;
+    if(a->DXGIBaseDDI.pDXGIDDIBaseFunctions)dxgiFunctions(a);
+    if(a->Interface==D3D11_1_DDI_INTERFACE_VERSION&&a->ppfnRetrieveSubObject)
+        *a->ppfnRetrieveSubObject=retrieveSubObject;
+    return S_OK;
+}
+static HRESULT APIENTRY versions(D3D10DDI_HADAPTER h,UINT32 *count,UINT64 *out)
+{
+    if(h.pDrvPrivate!=&adapterTag || !count)return E_INVALIDARG;
+    if(out&&*count<2u){*count=2;return DXGI_ERROR_MORE_DATA;}
+    if(out){out[0]=D3D11_1_DDI_SUPPORTED;out[1]=D3D11_0_DDI_SUPPORTED;}
+    *count=2;return S_OK;
+}
+static HRESULT APIENTRY caps(D3D10DDI_HADAPTER h,const D3D10_2DDIARG_GETCAPS *a)
+{
+    UINT bytes;
+    if(h.pDrvPrivate!=&adapterTag||!a||!a->pData)return E_INVALIDARG;
+    switch(a->Type){
+    case D3D11DDICAPS_THREADING:bytes=sizeof(D3D11DDI_THREADING_CAPS);break;
+    case D3D11DDICAPS_SHADER:bytes=sizeof(D3D11DDI_SHADER_CAPS);break;
+    case D3D11DDICAPS_3DPIPELINESUPPORT:bytes=sizeof(D3D11DDI_3DPIPELINESUPPORT_CAPS);break;
+    case D3D11_1DDICAPS_D3D11_OPTIONS:bytes=sizeof(D3D11_1DDI_D3D11_OPTIONS_DATA);break;
+    case D3D11_1DDICAPS_ARCHITECTURE_INFO:bytes=sizeof(D3D11_1DDI_ARCHITECTURE_INFO_DATA);break;
+    case D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT:bytes=sizeof(D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA);break;
+    default:return E_NOTIMPL;
+    }
+    if(a->DataSize!=bytes)return E_INVALIDARG;
+    /* An ABI-correct 11.1 table is not a complete feature-level implementation.
+     * Leave the pipeline mask at zero while required formats/shaders/queries
+     * remain absent. Optional capabilities are also deliberately conservative. */
+    memset(a->pData,0,bytes);return S_OK;
+}
+static HRESULT APIENTRY closeAdapter(D3D10DDI_HADAPTER h)
+{ return h.pDrvPrivate==&adapterTag?S_OK:E_INVALIDARG; }
+HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *a)
+{
+    struct j250_render_adapter_info i={0};D3DDDICB_QUERYADAPTERINFO q={0};
+    D3D10_2DDI_ADAPTERFUNCS *f;HRESULT hr;
+    if(!a || !a->pAdapterFuncs_2 || !a->pAdapterCallbacks || !a->pAdapterCallbacks->pfnQueryAdapterInfoCb)return E_INVALIDARG;
+    q.pPrivateDriverData=&i;q.PrivateDriverDataSize=sizeof(i);
+    hr=a->pAdapterCallbacks->pfnQueryAdapterInfoCb(a->hRTAdapter.handle,&q);
+    if(FAILED(hr))return hr;
+    if(i.magic!=J250_RENDER_ADAPTER_MAGIC || i.version!=J250_RENDER_USER_ABI_VERSION ||
+       i.size!=sizeof(i) || i.command_mask!=J250_RENDER_USER_COMMAND_MASK || !i.max_commands ||
+       i.max_commands>J250_RENDER_MAX_COMMANDS || i.max_allocations<2 ||
+       i.max_allocations>J250_RENDER_MAX_ALLOCATION_LIST || i.flags || i.reserved)return E_FAIL;
+    a->hAdapter.pDrvPrivate=(void*)&adapterTag;
+    f=a->pAdapterFuncs_2;f->pfnGetSupportedVersions=versions;f->pfnGetCaps=caps;
+    f->pfnCalcPrivateDeviceSize=deviceSize;f->pfnCreateDevice=createDevice;f->pfnCloseAdapter=closeAdapter;
+    return S_OK;
+}
+/* A D3D10 runtime may probe the second INF slot. The old OpenAdapter10
+ * contract has a smaller adapter table and cannot be aliased to OpenAdapter10_2.
+ * Only the negotiated 11.0/11.1 entry point is implemented at present. */
+HRESULT APIENTRY OpenAdapter10(D3D10DDIARG_OPENADAPTER *a)
+{(void)a;return DXGI_ERROR_UNSUPPORTED;}
