@@ -1,0 +1,55 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; Samsung J250F CPU1 Battery for Windows Phone 8.1 ARM32 (SM-J250F)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Battery
+ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider    = %ManufacturerName%
+DriverVer   = 12/14/2026,1.0.0.0
+CatalogFile = J250Battery.cat
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+J250Battery.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTarm
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Standard.NTarm]
+%DeviceDesc% = J250Battery_Inst, ACPI\PNP0C0A
+
+[J250Battery_Inst.NT]
+CopyFiles = J250Battery_CopyFiles
+
+[J250Battery_CopyFiles]
+J250Battery.sys
+
+[J250Battery_Inst.NT.Services]
+AddService = J250Battery, 0x00000002, J250Battery_Service_Inst
+
+[J250Battery_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\J250Battery.sys
+
+AddReg = Platform
+
+[Platform]
+HKR,,J250fGauge,0x00010001,1
+
+[Strings]
+ManufacturerName = "HienoB"
+DiskName         = "Samsung J250F CPU1 Battery"
+DeviceDesc       = "Samsung J250F CPU1 Battery"
+ServiceDesc      = "Samsung J250F CPU1 Battery"

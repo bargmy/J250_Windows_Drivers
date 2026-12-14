@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Experimental Windows RT 8.1 DiskDrive lower filter for the Samsung J250F.
- * Private backing requests include capacity, reads, writes and cache flushes.
+ * Experimental Windows RT 8.1 DiskDrive lower filter for WinPE.
+ * The only private backing requests are READ CAPACITY and READ(10).
  * DiskDrive is filtered below disk.sys. SDHost and SCSIAdapter are guarded
  * above their function drivers to deny direct user-mode opens of those stacks.
  */
-#include <wdm.h>
+#include <ntifs.h>
 #include <srb.h>
 #include <scsi.h>
 #include <ntddscsi.h>
@@ -188,6 +188,20 @@ static NTSTATUS private_scsi(FILTER *filter, UCHAR opcode, ULONG lba, USHORT sec
     return status;
 }
 
+static int read_backing(void *context, uint64_t lba, uint32_t sectors, void *output)
+{
+    FILTER *filter = context;
+    ULONG bytes = sectors * J250F_VIEW_SECTOR_SIZE;
+    PVOID buffer = ExAllocatePoolWithTag(NonPagedPoolNx, bytes, FILTER_TAG);
+    if (!buffer)
+        return 0;
+    NTSTATUS status = private_scsi(filter, SCSIOP_READ, (ULONG)lba, (USHORT)sectors, buffer, bytes, 0);
+    if (NT_SUCCESS(status))
+        RtlCopyMemory(output, buffer, bytes);
+    ExFreePoolWithTag(buffer, FILTER_TAG);
+    return NT_SUCCESS(status);
+}
+
 static NTSTATUS init_view(FILTER *filter)
 {
     ULONG primary_sectors = 1U + J250F_VIEW_ENTRY_SECTORS;
@@ -234,22 +248,13 @@ static NTSTATUS init_view(FILTER *filter)
                        buffer + 2U * copy_bytes - J250F_VIEW_SECTOR_SIZE, buffer + copy_bytes)
             != J250F_VIEW_OK)
         status = STATUS_DISK_CORRUPT_ERROR;
+    /* Match the firmware's disk layout before publishing capacity. */
+    if (NT_SUCCESS(status) &&
+        j250f_view_select_os(&filter->View, buffer + J250F_VIEW_SECTOR_SIZE,
+                             read_backing, filter) != J250F_VIEW_OK)
+        status = STATUS_DISK_CORRUPT_ERROR;
     ExFreePoolWithTag(buffer, FILTER_TAG);
     return status;
-}
-
-static int read_backing(void *context, uint64_t lba, uint32_t sectors, void *output)
-{
-    FILTER *filter = context;
-    ULONG bytes = sectors * J250F_VIEW_SECTOR_SIZE;
-    PVOID buffer = ExAllocatePoolWithTag(NonPagedPoolNx, bytes, FILTER_TAG);
-    if (!buffer)
-        return 0;
-    NTSTATUS status = private_scsi(filter, SCSIOP_READ, (ULONG)lba, (USHORT)sectors, buffer, bytes, 0);
-    if (NT_SUCCESS(status))
-        RtlCopyMemory(output, buffer, bytes);
-    ExFreePoolWithTag(buffer, FILTER_TAG);
-    return NT_SUCCESS(status);
 }
 
 static PVOID data_buffer(PIRP irp, PSCSI_REQUEST_BLOCK srb, ULONG bytes)
@@ -467,8 +472,13 @@ static NTSTATUS pnp(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION stack)
     return forward_locked(filter, irp);
 }
 
+
+#include "J250fImages.h"
+
 static NTSTATUS NTAPI dispatch(PDEVICE_OBJECT device, PIRP irp)
 {
+    if (device == Images[0].Device || device == Images[1].Device)
+        return image_dispatch(*(WP_IMAGE **)device->DeviceExtension, irp);
     FILTER *filter = device->DeviceExtension;
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
     trace(1, irp, stack->MajorFunction | ((ULONG)stack->MinorFunction << 8) |
@@ -595,6 +605,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path)
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i)
         driver->MajorFunction[i] = dispatch;
     driver->DriverExtension->AddDevice = add_device;
-    driver->DriverUnload = unload;
+    (void)unload; /* Image threads live until shutdown. */
+    IoRegisterDriverReinitialization(driver, start_images, NULL);
     return STATUS_SUCCESS;
 }

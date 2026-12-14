@@ -59,10 +59,14 @@ static inline VOID ArmWriteReg32(volatile ULONG *Reg, ULONG Val)
 #define IST3038H_ID        0x038DU
 #define IST30XX_START      0x00010001U
 #define TOUCH_REPORT_ID    1U
+#define NAV_REPORT_ID      9U
+#define NAV_REPORT_SIZE    5U
 #define TOUCH_CAPS_ID      2U
 #define TOUCH_CERT_ID      0x44U
 #define TOUCH_CONTACTS     10U
-#define TOUCH_REPORT_SIZE  (1U + TOUCH_CONTACTS * 6U + 3U)
+// WP8.1 TchHID accepts two finger collections. Keep all ten controller IDs.
+#define HID_CONTACTS       2U
+#define TOUCH_REPORT_SIZE  (1U + HID_CONTACTS * 6U + 3U)
 #define TOUCH_QUEUE_SIZE   8U
 #define TOUCH_STATUS_MAGIC 0x75U
 #define TOUCH_STATUS_DOWN  (1U << 20)
@@ -74,6 +78,8 @@ typedef struct {
 
 #define TOUCH_MAX_X        539
 #define TOUCH_MAX_Y        959
+#define HID_MAX_X          719U
+#define HID_MAX_Y          1279U
 
 typedef struct _IST3038_EXT {
     PDEVICE_OBJECT  LowerDevice;
@@ -120,11 +126,11 @@ typedef struct _IST3038_EXT {
     0x55, 0x0E, \
     0x65, 0x11, \
     0x09, 0x30, \
-    0x26, TOUCH_MAX_X & 0xFF, TOUCH_MAX_X >> 8, \
+    0x26, HID_MAX_X & 0xFF, HID_MAX_X >> 8, \
     0x46, 0x6F, 0x02, \
     0x81, 0x02, \
     0x09, 0x31, \
-    0x26, TOUCH_MAX_Y & 0xFF, TOUCH_MAX_Y >> 8, \
+    0x26, HID_MAX_Y & 0xFF, HID_MAX_Y >> 8, \
     0x46, 0x53, 0x04, \
     0x81, 0x02, \
     0xB4, \
@@ -136,8 +142,6 @@ static const UCHAR g_ReportDescriptor[] = {
     0x09, 0x04,       /* Touch Screen */
     0xA1, 0x01,       /* Application */
     0x85, TOUCH_REPORT_ID,
-    FINGER_COLLECTION, FINGER_COLLECTION, FINGER_COLLECTION, FINGER_COLLECTION,
-    FINGER_COLLECTION, FINGER_COLLECTION, FINGER_COLLECTION, FINGER_COLLECTION,
     FINGER_COLLECTION, FINGER_COLLECTION,
     0x09, 0x56,       /* Scan Time, 100 microsecond units */
     0x75, 0x10,
@@ -151,7 +155,7 @@ static const UCHAR g_ReportDescriptor[] = {
     0x55, 0x00,
     0x65, 0x00,
     0x45, 0x00,
-    0x25, TOUCH_CONTACTS,
+    0x25, HID_CONTACTS,
     0x75, 0x08,
     0x09, 0x54,       /* Contact Count */
     0x81, 0x02,
@@ -164,7 +168,11 @@ static const UCHAR g_ReportDescriptor[] = {
     0x26, 0xFF, 0x00,
     0x96, 0x00, 0x01,
     0xB1, 0x02,
-    0xC0
+    0xC0,
+    /* KbdClassWP phone keypad. Recents -> Search, Back -> Escape. */
+    0x05,0x01,0x09,0xee,0xa1,0x01,0x85,NAV_REPORT_ID,
+    0x05,0x07,0x09,0x3c,0x09,0x29,0x15,0x00,0x25,0x01,
+    0x75,0x01,0x95,0x02,0x81,0x02,0x95,0x1e,0x81,0x03,0xc0
 };
 
 /* Microsoft publishes this sample for hardware without a production THQA blob.
@@ -383,7 +391,7 @@ static VOID NTAPI CancelRead(PIO_CSQ queue, PIRP irp)
     CompleteIrp(irp, STATUS_CANCELLED, 0);
 }
 
-static BOOLEAN ReadContacts(PIST3038_EXT ext, USHORT *active,
+static BOOLEAN ReadContacts(PIST3038_EXT ext, USHORT *active, UCHAR *nav,
                             TOUCH_POSITION positions[TOUCH_CONTACTS])
 {
     ULONG status, words[TOUCH_CONTACTS];
@@ -420,6 +428,10 @@ static BOOLEAN ReadContacts(PIST3038_EXT ext, USHORT *active,
     }
     if ((checksum & 0xFF) != (status >> 24))
         return FALSE;
+    /* Tentative J2 key order. Accept only consistent two-key packets. */
+    ULONG keys = (status >> 16) & 31U;
+    if (keys <= 3 && ((status >> 21) & 7U) == ((keys & 1) + (keys >> 1)))
+        *nav = (UCHAR)keys;
     /* Palm classification describes the frame, not a change in contact state. */
     *active = mask;
     return TRUE;
@@ -461,7 +473,7 @@ static VOID PutWord(UCHAR *out, USHORT value)
     out[1] = (UCHAR)(value >> 8);
 }
 
-static VOID QueueFrame(PIST3038_EXT ext, USHORT active,
+static VOID EmitFrame(PIST3038_EXT ext, USHORT active,
                        const TOUCH_POSITION positions[TOUCH_CONTACTS])
 {
     USHORT included = active | ext->ActiveContacts;
@@ -482,13 +494,35 @@ static VOID QueueFrame(PIST3038_EXT ext, USHORT active,
         UCHAR *contact = out + 1 + count++ * 6;
         contact[0] = down;
         contact[1] = (UCHAR)id;
-        PutWord(contact + 2, ext->Positions[id].X);
-        PutWord(contact + 4, ext->Positions[id].Y);
+        // Match the logical desktop. Keep the controller and lift history in panel pixels.
+        PutWord(contact + 2, (USHORT)((ext->Positions[id].X * HID_MAX_X + TOUCH_MAX_X/2) / TOUCH_MAX_X));
+        PutWord(contact + 4, (USHORT)((ext->Positions[id].Y * HID_MAX_Y + TOUCH_MAX_Y/2) / TOUCH_MAX_Y));
     }
     PutWord(out + TOUCH_REPORT_SIZE - 3, TouchScanTime());
     out[TOUCH_REPORT_SIZE - 1] = count;
     ext->ActiveContacts = active;
     ++ext->ReportCount;
+}
+
+static VOID QueueFrame(PIST3038_EXT ext, USHORT active,
+                       const TOUCH_POSITION positions[TOUCH_CONTACTS])
+{
+    // Keep held contacts stable and send lifts before reusing report slots.
+    USHORT held = active & ext->ActiveContacts;
+    USHORT selected = held;
+    ULONG count = 0;
+    for (ULONG id = 0; id < TOUCH_CONTACTS; ++id)
+        count += (held >> id) & 1U;
+    for (ULONG id = 0; id < TOUCH_CONTACTS && count < HID_CONTACTS; ++id) {
+        USHORT bit = (USHORT)(1U << id);
+        if ((active & bit) && !(held & bit)) {
+            selected |= bit;
+            ++count;
+        }
+    }
+    if (held != ext->ActiveContacts && selected != held)
+        EmitFrame(ext, held, positions);
+    EmitFrame(ext, selected, positions);
 }
 
 static VOID NTAPI PollThreadProc(PVOID context)
@@ -497,24 +531,37 @@ static VOID NTAPI PollThreadProc(PVOID context)
     LARGE_INTEGER interval;
     interval.QuadPart = -20000LL;
     ULONGLONG lastFrame = KeQueryInterruptTime();
+    UCHAR previousNav = 0;
     while (KeWaitForSingleObject(&ext->StopEvent, Executive, KernelMode,
                                  FALSE, &interval) == STATUS_TIMEOUT) {
         while (ext->ReportCount) {
             PIRP irp = IoCsqRemoveNextIrp(&ext->ReadQueue, NULL);
             if (!irp)
                 break;
-            RtlCopyMemory(irp->UserBuffer, ext->Reports[ext->ReportHead], TOUCH_REPORT_SIZE);
+            UCHAR *report = ext->Reports[ext->ReportHead];
+            ULONG length = report[0] == NAV_REPORT_ID ? NAV_REPORT_SIZE : TOUCH_REPORT_SIZE;
+            RtlCopyMemory(irp->UserBuffer, report, length);
             ext->ReportHead = (ext->ReportHead + 1) % TOUCH_QUEUE_SIZE;
             --ext->ReportCount;
-            CompleteIrp(irp, STATUS_SUCCESS, TOUCH_REPORT_SIZE);
+            CompleteIrp(irp, STATUS_SUCCESS, length);
         }
-        if (ext->ReportCount == TOUCH_QUEUE_SIZE)
+        if (ext->ReportCount >= TOUCH_QUEUE_SIZE - 2)
             continue;
 
         TOUCH_POSITION positions[TOUCH_CONTACTS];
         USHORT active;
+        UCHAR nav = previousNav;
         if (TouchInterruptPending(ext) &&
-            ReadContacts(ext, &active, positions)) {
+            ReadContacts(ext, &active, &nav, positions)) {
+            if (nav != previousNav) {
+                ULONG tail = (ext->ReportHead + ext->ReportCount) % TOUCH_QUEUE_SIZE;
+                UCHAR *report = ext->Reports[tail];
+                RtlZeroMemory(report, NAV_REPORT_SIZE);
+                report[0] = NAV_REPORT_ID;
+                report[1] = nav;
+                ++ext->ReportCount;
+                previousNav = nav;
+            }
             if (active || !ext->ActiveContacts || ControllerIsIdle(ext)) {
                 QueueFrame(ext, active, positions);
                 lastFrame = KeQueryInterruptTime();
@@ -541,6 +588,23 @@ static NTSTATUS NTAPI DispatchInternalIoctl(PDEVICE_OBJECT DevObj, PIRP Irp)
     ULONG_PTR info = 0;
 
     switch (sp->Parameters.DeviceIoControl.IoControlCode) {
+    case IOCTL_HID_GET_STRING: {
+        static const WCHAR product[] = L"Imagis IST3038H Touchscreen";
+        static const WCHAR maker[] = L"Imagis";
+        // HIDCLASS packs the language in the high word of Type3InputBuffer.
+        USHORT id = (USHORT)(ULONG_PTR)sp->Parameters.DeviceIoControl.Type3InputBuffer;
+        if (id != 14 && id != 15)
+            break;
+        ULONG bytes = id == 15 ? sizeof(product) : sizeof(maker);
+        if (!Irp->UserBuffer || sp->Parameters.DeviceIoControl.OutputBufferLength < bytes) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        RtlCopyMemory(Irp->UserBuffer, id == 15 ? product : maker, bytes);
+        info = bytes;
+        status = STATUS_SUCCESS;
+        break;
+    }
     case IOCTL_HID_GET_DEVICE_DESCRIPTOR:
         if (sp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(g_HidDescriptor)) {
             RtlCopyMemory(Irp->UserBuffer, &g_HidDescriptor, sizeof(g_HidDescriptor));
@@ -580,7 +644,7 @@ static NTSTATUS NTAPI DispatchInternalIoctl(PDEVICE_OBJECT DevObj, PIRP Irp)
         }
         if (packet->reportId == TOUCH_CAPS_ID && packet->reportBufferLen >= 2) {
             packet->reportBuffer[0] = TOUCH_CAPS_ID;
-            packet->reportBuffer[1] = TOUCH_CONTACTS;
+            packet->reportBuffer[1] = HID_CONTACTS;
             info = 2;
         } else if (packet->reportId == TOUCH_CERT_ID &&
                    packet->reportBufferLen >= sizeof(TouchCertificationSample) + 1) {

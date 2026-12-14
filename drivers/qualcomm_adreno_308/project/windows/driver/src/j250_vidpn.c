@@ -5,6 +5,7 @@
 /* Microsoft KMDOD interface model: Copyright (c) Microsoft Corporation.
  * J250F implementation and ownership integration: Copyright (c) 2026. */
 #include "j250_display.h"
+#include "wp_panel.h"
 #if J250_ENABLE_RENDER_BACKEND
 #include "j250_wddm_backend.h"
 #endif
@@ -25,7 +26,7 @@ static BOOLEAN J250RotationMatches(ULONG width, ULONG height,
 #if J250_ENABLE_RENDER_BACKEND
     /* The render primary can also be landscape. CopyPrimary rotates it
      * into the fixed panel only when the path requests a quarter turn. */
-    if(width==J250_HEIGHT && height==J250_WIDTH)
+    if(width==WP_HEIGHT && height==WP_WIDTH)
         return rotation==D3DKMDT_VPPR_ROTATE90 || rotation==D3DKMDT_VPPR_ROTATE270 ||
                (allowUnpinned && rotation==D3DKMDT_VPPR_UNPINNED);
 #endif
@@ -33,7 +34,7 @@ static BOOLEAN J250RotationMatches(ULONG width, ULONG height,
      * actual PresentDisplayOnly source-image layout swaps when Rotate is
      * set. Requiring a landscape source mode here would incorrectly reject
      * the native pinned mode for ROTATE90/270. */
-    if (width != J250_WIDTH || height != J250_HEIGHT) return FALSE;
+    if (width != WP_WIDTH || height != WP_HEIGHT) return FALSE;
     return rotation == D3DKMDT_VPPR_IDENTITY || rotation == D3DKMDT_VPPR_ROTATE90 ||
            rotation == D3DKMDT_VPPR_ROTATE180 || rotation == D3DKMDT_VPPR_ROTATE270 ||
            (allowUnpinned && rotation == D3DKMDT_VPPR_UNPINNED);
@@ -84,12 +85,12 @@ VOID J250FillSignal(D3DKMDT_VIDEO_SIGNAL_INFO *s)
 {
     RtlZeroMemory(s, sizeof(*s));
     s->VideoStandard = D3DKMDT_VSS_OTHER;
-    /* Captured on J250F INTF1. StartDevice verifies the inherited mode. */
-    s->ActiveSize.cx=J250_WIDTH;s->ActiveSize.cy=J250_HEIGHT;
-    s->TotalSize.cx=710;s->TotalSize.cy=976;
+    /* Logical timing only. Physical scanout remains firmware controlled. */
+    s->ActiveSize.cx=WP_WIDTH;s->ActiveSize.cy=WP_HEIGHT;
+    s->TotalSize.cx=890;s->TotalSize.cy=1296;
     s->VSyncFreq.Numerator=60;s->VSyncFreq.Denominator=1;
-    s->HSyncFreq.Numerator=976*60;s->HSyncFreq.Denominator=1;
-    s->PixelRate=710*976*60;
+    s->HSyncFreq.Numerator=1296*60;s->HSyncFreq.Denominator=1;
+    s->PixelRate=890*1296*60;
     s->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
@@ -98,12 +99,12 @@ BOOLEAN J250TargetModeValid(const D3DKMDT_VIDPN_TARGET_MODE *m)
     const D3DKMDT_VIDEO_SIGNAL_INFO *s;
     if (!m) return FALSE;
     s = &m->VideoSignalInfo;
-    return s->ActiveSize.cx == J250_WIDTH && s->ActiveSize.cy == J250_HEIGHT &&
-           s->TotalSize.cx==710&&s->TotalSize.cy==976&&
+    return s->ActiveSize.cx == WP_WIDTH && s->ActiveSize.cy == WP_HEIGHT &&
+           s->TotalSize.cx==890&&s->TotalSize.cy==1296&&
            s->ScanLineOrdering==D3DDDI_VSSLO_PROGRESSIVE&&
            s->VSyncFreq.Denominator&&s->VSyncFreq.Numerator==60ULL*s->VSyncFreq.Denominator&&
-           s->HSyncFreq.Denominator&&s->HSyncFreq.Numerator==58560ULL*s->HSyncFreq.Denominator&&
-           s->PixelRate==41577600U;
+           s->HSyncFreq.Denominator&&s->HSyncFreq.Numerator==77760ULL*s->HSyncFreq.Denominator&&
+           s->PixelRate==69206400U;
 }
 
 static NTSTATUS J250OpenVidPn(J250_DEVICE *d, D3DKMDT_HVIDPN vidpn,
@@ -259,16 +260,16 @@ static NTSTATUS J250EnsureSourceSet(const DXGK_VIDPN_INTERFACE *v,
     if (!NT_SUCCESS(status)) return status;
     status = v->pfnCreateNewSourceModeSet(args->hConstrainingVidPn, 0, &set, &i);
     if (!NT_SUCCESS(status)) return status;
-    status = J250AddSourceMode(i, set, J250_WIDTH, J250_HEIGHT, D3DDDIFMT_A8R8G8B8);
+    status = J250AddSourceMode(i, set, WP_WIDTH, WP_HEIGHT, D3DDDIFMT_A8R8G8B8);
     if (!NT_SUCCESS(status)) goto out;
 #if J250_ENABLE_RENDER_BACKEND
-    status=J250AddSourceMode(i,set,J250_WIDTH,J250_HEIGHT,D3DDDIFMT_X8R8G8B8);
+    status=J250AddSourceMode(i,set,WP_WIDTH,WP_HEIGHT,D3DDDIFMT_X8R8G8B8);
     if(!NT_SUCCESS(status))goto out;
     if(rotation==D3DKMDT_VPPR_ROTATE90 || rotation==D3DKMDT_VPPR_ROTATE270 ||
        rotation==D3DKMDT_VPPR_UNPINNED){
-        status=J250AddSourceMode(i,set,J250_HEIGHT,J250_WIDTH,D3DDDIFMT_A8R8G8B8);
+        status=J250AddSourceMode(i,set,WP_HEIGHT,WP_WIDTH,D3DDDIFMT_A8R8G8B8);
         if(!NT_SUCCESS(status))goto out;
-        status=J250AddSourceMode(i,set,J250_HEIGHT,J250_WIDTH,D3DDDIFMT_X8R8G8B8);
+        status=J250AddSourceMode(i,set,WP_HEIGHT,WP_WIDTH,D3DDDIFMT_X8R8G8B8);
         if(!NT_SUCCESS(status))goto out;
     }
 #endif
@@ -448,7 +449,7 @@ NTSTATUS J250UpdateActiveVidPnPresentPath(CONST HANDLE context,
     if (!d->Started || !d->Owned) status = STATUS_DEVICE_NOT_READY;
     else {
         d->Rotation = J250NormalizeRotation(update->VidPnPresentPathInfo.ContentTransformation.Rotation);
-        d->SourceWidth = J250_WIDTH; d->SourceHeight = J250_HEIGHT;
+        d->SourceWidth = WP_WIDTH; d->SourceHeight = WP_HEIGHT;
         d->NeedsFullPresent = TRUE;
     }
     ExReleaseFastMutex(&d->PresentMutex);

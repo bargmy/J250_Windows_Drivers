@@ -5,6 +5,7 @@
 /* Microsoft KMDOD interface model: Copyright (c) Microsoft Corporation.
  * J250F implementation and ownership integration: Copyright (c) 2026. */
 #include "j250_display.h"
+#include "wp_panel.h"
 #include "j250_scan.h"
 #if J250_ENABLE_RENDER_BACKEND
 #include "j250_wddm_backend.h"
@@ -91,8 +92,8 @@ NTSTATUS J250AddDevice(PDEVICE_OBJECT pdo, PVOID *context)
     d->Pdo = pdo;
     d->AdapterPower = d->MonitorPower = PowerDeviceD0;
     d->Rotation = D3DKMDT_VPPR_IDENTITY;
-    d->SourceWidth = J250_WIDTH;
-    d->SourceHeight = J250_HEIGHT;
+    d->SourceWidth = WP_WIDTH;
+    d->SourceHeight = WP_HEIGHT;
     ExInitializeFastMutex(&d->PresentMutex);
     *context = d;
     return STATUS_SUCCESS;
@@ -310,9 +311,10 @@ PVOID context, PDXGK_START_INFO start,
     d->GopBytes = (SIZE_T)d->Snapshot.GopPitch * J250_HEIGHT;
     d->BytesPerPixel = d->Snapshot.PixelFormat == J250_DISPLAY_FORMAT_BGR888 ? 3U : 4U;
     d->SourceStaging = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx,
-        (SIZE_T)J250_WIDTH * J250_HEIGHT * 4U, J250_POOL_TAG);
+        (SIZE_T)WP_BYTES * 2U, J250_POOL_TAG);
     d->RowBatch=ExAllocatePoolWithTag(NonPagedPoolNx,65536U,J250_POOL_TAG);
     if (!d->SourceStaging) { status = STATUS_INSUFFICIENT_RESOURCES; goto fail; }
+    RtlZeroMemory(d->SourceStaging, WP_BYTES * 2U);
     if (!J250HasResource(information.TranslatedResourceList, d->Snapshot.FramebufferAddress,
                          (ULONG)d->FramebufferBytes) ||
         !J250HasResource(information.TranslatedResourceList, d->Snapshot.GopAddress,

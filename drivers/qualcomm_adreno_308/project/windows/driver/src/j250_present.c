@@ -2,6 +2,7 @@
 /* Microsoft KMDOD interface model: Copyright (c) Microsoft Corporation.
  * J250F implementation and ownership integration: Copyright (c) 2026. */
 #include "j250_display.h"
+#include "wp_panel.h"
 
 static ULONG J250RotationValue(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rotation)
 {
@@ -76,8 +77,7 @@ NTSTATUS J250PresentDisplayOnly(CONST HANDLE context, CONST DXGKARG_PRESENT_DISP
     UCHAR localRects[256];
     ULONG i, width, height, rotation, stagingPitch, firstRow, endRow;
     SIZE_T bytes, moveBytes, dirtyBytes;
-    J250_GPU_PRESENT_RESULT gpuResult;
-    NTSTATUS gpuFailure;
+
     UCHAR *rectangles = NULL;
     D3DKMT_MOVE_RECT *moves = NULL;
     RECT *dirty = NULL;
@@ -99,8 +99,8 @@ NTSTATUS J250PresentDisplayOnly(CONST HANDLE context, CONST DXGKARG_PRESENT_DISP
         d->MonitorPower != PowerDeviceD0) goto done;
     if (!d->NeedsFullPresent && !present->NumMoves && !present->NumDirtyRects) goto done;
     rotation = present->Flags.Rotate ? J250RotationValue(d->Rotation) : J250_ROTATE_0;
-    width = (rotation & 1U) ? J250_HEIGHT : J250_WIDTH;
-    height = (rotation & 1U) ? J250_WIDTH : J250_HEIGHT;
+    width = (rotation & 1U) ? WP_HEIGHT : WP_WIDTH;
+    height = (rotation & 1U) ? WP_WIDTH : WP_HEIGHT;
     if ((ULONG)present->Pitch > 0x7fffffffU / height ||
         (ULONG)present->Pitch < width * 4U) { status = STATUS_INVALID_PARAMETER; goto done; }
     if ((ULONG_PTR)present->pSource > MAXULONG_PTR - ((SIZE_T)present->Pitch * (height - 1U) + width * 4U - 1U)) {
@@ -182,19 +182,11 @@ NTSTATUS J250PresentDisplayOnly(CONST HANDLE context, CONST DXGKARG_PRESENT_DISP
             }
         }
         d->CaptureTicks+=KeQueryPerformanceCounter(NULL).LowPart-start.LowPart;
-        gpuResult = J250GpuPresent(d, width, height, stagingPitch, rotation,
-            moves, present->NumMoves, dirty, present->NumDirtyRects, &gpuFailure);
-        if (gpuResult == J250_GPU_PRESENT_FAILED_BUSY ||
-            gpuResult == J250_GPU_PRESENT_FAILED_QUIESCED) {
-            status = gpuFailure; goto done;
-        }
-        if (gpuResult == J250_GPU_PRESENT_COMPLETE ||
-            gpuResult == J250_GPU_PRESENT_SOFTWARE_RECOVERED) goto presented;
         if (!J250GpuCpuAccessSafe(d)) {status = STATUS_DEVICE_HARDWARE_ERROR; goto done;}
         if (d->NeedsFullPresent) {
             J250_RECT rect = {0, 0, (int32_t)width, (int32_t)height};
-            if (!j250_blit_rect(d->Framebuffer, d->FramebufferBytes, d->Snapshot.Pitch,
-                                J250_WIDTH, J250_HEIGHT, d->BytesPerPixel,
+            if (!j250_blit_rect(d->SourceStaging + WP_BYTES, WP_BYTES, WP_WIDTH * 4U,
+                                WP_WIDTH, WP_HEIGHT, 4U,
                                 d->SourceStaging, bytes, stagingPitch,
                                 width, height, &rect, rotation)) {
                 status = STATUS_INVALID_PARAMETER; goto done;
@@ -202,16 +194,16 @@ NTSTATUS J250PresentDisplayOnly(CONST HANDLE context, CONST DXGKARG_PRESENT_DISP
         } else {
             for (i = 0; i < present->NumMoves; ++i) {
                 J250_RECT rect = J250Rect(&moves[i].DestRect);
-                if (!j250_move_rect(d->Framebuffer, d->FramebufferBytes, d->Snapshot.Pitch,
-                                    J250_WIDTH, J250_HEIGHT, d->BytesPerPixel, &rect,
+                if (!j250_move_rect(d->SourceStaging + WP_BYTES, WP_BYTES, WP_WIDTH * 4U,
+                                    WP_WIDTH, WP_HEIGHT, 4U, &rect,
                                     moves[i].SourcePoint.x, moves[i].SourcePoint.y, rotation)) {
                     status = STATUS_INVALID_PARAMETER; goto done;
                 }
             }
             for (i = 0; i < present->NumDirtyRects; ++i) {
                 J250_RECT rect = J250Rect(&dirty[i]);
-                if (!j250_blit_rect(d->Framebuffer, d->FramebufferBytes, d->Snapshot.Pitch,
-                                    J250_WIDTH, J250_HEIGHT, d->BytesPerPixel,
+                if (!j250_blit_rect(d->SourceStaging + WP_BYTES, WP_BYTES, WP_WIDTH * 4U,
+                                    WP_WIDTH, WP_HEIGHT, 4U,
                                     d->SourceStaging, bytes, stagingPitch,
                                     width, height, &rect, rotation)) {
                     status = STATUS_INVALID_PARAMETER; goto done;
@@ -219,7 +211,12 @@ NTSTATUS J250PresentDisplayOnly(CONST HANDLE context, CONST DXGKARG_PRESENT_DISP
             }
         }
         J250GpuCpuChanged(d);
-presented:
+        if (d->NeedsFullPresent || present->NumMoves || rotation != J250_ROTATE_0) {
+            firstRow = 0; endRow = WP_HEIGHT;
+        }
+        if (firstRow < endRow)
+            wp_panel(d->Framebuffer, d->Snapshot.Pitch, d->BytesPerPixel,
+                     (const unsigned *)(d->SourceStaging + WP_BYTES), firstRow, endRow);
         J250MemoryBarrier();
         d->NeedsFullPresent = FALSE;
         ++d->Presents;
