@@ -34,7 +34,11 @@ static inline VOID ArmWriteReg32(volatile ULONG *Reg, ULONG Val)
 #define WRITE_REGISTER_ULONG(r, v) ArmWriteReg32((volatile ULONG *)(r), (v))
 
 #define TLMM_PHYS_BASE     0x01000000ULL
-#define TLMM_SPAN          0x0005C000U
+#define TLMM_SPAN          0x0007D000U
+#define NAV_SDA 20U
+#define NAV_SCL 21U
+#define NAV_PWR 95U
+#define NAV_IRQ 124U
 #define GPIO_CFG(b, p)     ((PULONG)((PUCHAR)(b) + ((ULONG)(p) * 0x1000U)))
 #define GPIO_IN_OUT(b, p)  ((PULONG)((PUCHAR)(b) + ((ULONG)(p) * 0x1000U) + 4U))
 #define GPIO_INTR_CFG(b, p) ((PULONG)((PUCHAR)(b) + ((ULONG)(p) * 0x1000U) + 8U))
@@ -78,8 +82,8 @@ typedef struct {
 
 #define TOUCH_MAX_X        539
 #define TOUCH_MAX_Y        959
-#define HID_MAX_X          719U
-#define HID_MAX_Y          1279U
+#define HID_MAX_X          TOUCH_MAX_X
+#define HID_MAX_Y          TOUCH_MAX_Y
 
 typedef struct _IST3038_EXT {
     PDEVICE_OBJECT  LowerDevice;
@@ -92,7 +96,8 @@ typedef struct _IST3038_EXT {
     KEVENT          StopEvent;
     BOOLEAN         Started;
     BOOLEAN         PnpStarted;
-    ULONG           SavedConfig[4];
+    ULONG           SavedConfig[8];
+    ULONG           SavedNavPower;
     ULONG           SavedPower;
     ULONG           SavedInterruptConfig;
     USHORT          ActiveContacts;
@@ -391,7 +396,7 @@ static VOID NTAPI CancelRead(PIO_CSQ queue, PIRP irp)
     CompleteIrp(irp, STATUS_CANCELLED, 0);
 }
 
-static BOOLEAN ReadContacts(PIST3038_EXT ext, USHORT *active, UCHAR *nav,
+static BOOLEAN ReadContacts(PIST3038_EXT ext, USHORT *active,
                             TOUCH_POSITION positions[TOUCH_CONTACTS])
 {
     ULONG status, words[TOUCH_CONTACTS];
@@ -428,10 +433,6 @@ static BOOLEAN ReadContacts(PIST3038_EXT ext, USHORT *active, UCHAR *nav,
     }
     if ((checksum & 0xFF) != (status >> 24))
         return FALSE;
-    /* Tentative J2 key order. Accept only consistent two-key packets. */
-    ULONG keys = (status >> 16) & 31U;
-    if (keys <= 3 && ((status >> 21) & 7U) == ((keys & 1) + (keys >> 1)))
-        *nav = (UCHAR)keys;
     /* Palm classification describes the frame, not a change in contact state. */
     *active = mask;
     return TRUE;
@@ -494,9 +495,8 @@ static VOID EmitFrame(PIST3038_EXT ext, USHORT active,
         UCHAR *contact = out + 1 + count++ * 6;
         contact[0] = down;
         contact[1] = (UCHAR)id;
-        // Match the logical desktop. Keep the controller and lift history in panel pixels.
-        PutWord(contact + 2, (USHORT)((ext->Positions[id].X * HID_MAX_X + TOUCH_MAX_X/2) / TOUCH_MAX_X));
-        PutWord(contact + 4, (USHORT)((ext->Positions[id].Y * HID_MAX_Y + TOUCH_MAX_Y/2) / TOUCH_MAX_Y));
+        PutWord(contact + 2, ext->Positions[id].X);
+        PutWord(contact + 4, ext->Positions[id].Y);
     }
     PutWord(out + TOUCH_REPORT_SIZE - 3, TouchScanTime());
     out[TOUCH_REPORT_SIZE - 1] = count;
@@ -525,6 +525,30 @@ static VOID QueueFrame(PIST3038_EXT ext, USHORT active,
     EmitFrame(ext, selected, positions);
 }
 
+/* The A96T316 has its own GPIO I2C bus, with the same pin spacing as IST.
+ * Register 7 reports transitions, not a snapshot. Preserve the other key. */
+static UCHAR ReadNav(PUCHAR tlmm, UCHAR prior, volatile ULONG *diag)
+{
+    if (I2cReadPin(tlmm, NAV_IRQ)) return prior;
+    ++diag[1];
+    PUCHAR bus = tlmm + (NAV_SDA - GPIO_I2C_SDA) * 0x1000U;
+    UCHAR event = 0;
+    BOOLEAN ok = I2cStart(bus) && I2cWriteByte(bus, 0x40) && I2cWriteByte(bus, 7);
+    I2cStop(bus);
+    if (!ok) return prior;
+    ++diag[2];
+    ok = I2cStart(bus) && I2cWriteByte(bus, 0x41) && I2cReadByte(bus, FALSE, &event);
+    I2cStop(bus);
+    if (!ok) return prior;
+    ++diag[3];
+    diag[4] = (diag[4] << 8) | event;
+    for (ULONG i = 0; i < 2; ++i, event >>= 2) {
+        if ((event & 3) == 2) prior |= 1U << i;
+        else if (event & 1) prior &= ~(1U << i);
+    }
+    return prior;
+}
+
 static VOID NTAPI PollThreadProc(PVOID context)
 {
     PIST3038_EXT ext = context;
@@ -532,6 +556,13 @@ static VOID NTAPI PollThreadProc(PVOID context)
     interval.QuadPart = -20000LL;
     ULONGLONG lastFrame = KeQueryInterruptTime();
     UCHAR previousNav = 0;
+    PHYSICAL_ADDRESS address;
+    address.QuadPart = 0xD8053000;
+    volatile ULONG *navPage = MmMapIoSpace(address, 4096, MmNonCached);
+    if (navPage) {
+        for (ULONG i = 1; i <= 5; ++i) navPage[i] = 0;
+        navPage[0] = 0x4e560000;
+    }
     while (KeWaitForSingleObject(&ext->StopEvent, Executive, KernelMode,
                                  FALSE, &interval) == STATUS_TIMEOUT) {
         while (ext->ReportCount) {
@@ -550,18 +581,16 @@ static VOID NTAPI PollThreadProc(PVOID context)
 
         TOUCH_POSITION positions[TOUCH_CONTACTS];
         USHORT active;
-        UCHAR nav = previousNav;
-        if (TouchInterruptPending(ext) &&
-            ReadContacts(ext, &active, &nav, positions)) {
+        if (navPage) {
+            UCHAR nav = ReadNav(ext->TlmmBase, previousNav, navPage);
             if (nav != previousNav) {
-                ULONG tail = (ext->ReportHead + ext->ReportCount) % TOUCH_QUEUE_SIZE;
-                UCHAR *report = ext->Reports[tail];
-                RtlZeroMemory(report, NAV_REPORT_SIZE);
-                report[0] = NAV_REPORT_ID;
-                report[1] = nav;
-                ++ext->ReportCount;
+                navPage[0] = 0x4e560000 | nav;
+                ++navPage[5];
                 previousNav = nav;
             }
+        }
+        if (TouchInterruptPending(ext) &&
+            ReadContacts(ext, &active, positions)) {
             if (active || !ext->ActiveContacts || ControllerIsIdle(ext)) {
                 QueueFrame(ext, active, positions);
                 lastFrame = KeQueryInterruptTime();
@@ -576,6 +605,10 @@ static VOID NTAPI PollThreadProc(PVOID context)
             if (ControllerIsIdle(ext))
                 QueueFrame(ext, 0, ext->Positions);
         }
+    }
+    if (navPage) {
+        navPage[0] = 0;
+        MmUnmapIoSpace((PVOID)navPage, 4096);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -680,7 +713,8 @@ static NTSTATUS NTAPI DispatchInternalIoctl(PDEVICE_OBJECT DevObj, PIRP Irp)
 }
 
 static const ULONG TouchPins[] = {
-    GPIO_I2C_SDA, GPIO_I2C_SCL, GPIO_TOUCH_INT, GPIO_TOUCH_PWR
+    GPIO_I2C_SDA, GPIO_I2C_SCL, GPIO_TOUCH_INT, GPIO_TOUCH_PWR,
+    NAV_SDA, NAV_SCL, NAV_IRQ, NAV_PWR
 };
 
 static VOID StopTouch(PIST3038_EXT ext)
@@ -702,6 +736,7 @@ static VOID StopTouch(PIST3038_EXT ext)
         WRITE_REGISTER_ULONG(GPIO_INTR_CFG(ext->TlmmBase, GPIO_TOUCH_INT),
                              ext->SavedInterruptConfig);
         WRITE_REGISTER_ULONG(GPIO_IN_OUT(ext->TlmmBase, GPIO_TOUCH_PWR), ext->SavedPower);
+        WRITE_REGISTER_ULONG(GPIO_IN_OUT(ext->TlmmBase, NAV_PWR), ext->SavedNavPower);
         for (ULONG i = 0; i < RTL_NUMBER_OF(TouchPins); ++i)
             WRITE_REGISTER_ULONG(GPIO_CFG(ext->TlmmBase, TouchPins[i]), ext->SavedConfig[i]);
         MmUnmapIoSpace(ext->TlmmBase, TLMM_SPAN);
@@ -738,6 +773,12 @@ static NTSTATUS StartTouch(PDEVICE_OBJECT device, PIST3038_EXT ext)
     for (ULONG i = 0; i < RTL_NUMBER_OF(TouchPins); ++i)
         ext->SavedConfig[i] = READ_REGISTER_ULONG(GPIO_CFG(tlmm, TouchPins[i]));
     ext->SavedPower = READ_REGISTER_ULONG(GPIO_IN_OUT(tlmm, GPIO_TOUCH_PWR));
+    ext->SavedNavPower = READ_REGISTER_ULONG(GPIO_IN_OUT(tlmm, NAV_PWR));
+    WRITE_REGISTER_ULONG(GPIO_CFG(tlmm, NAV_SDA), 0xc0);
+    WRITE_REGISTER_ULONG(GPIO_CFG(tlmm, NAV_SCL), 0xc0);
+    WRITE_REGISTER_ULONG(GPIO_CFG(tlmm, NAV_IRQ), 0xc0);
+    WRITE_REGISTER_ULONG(GPIO_IN_OUT(tlmm, NAV_PWR), ext->SavedNavPower | 2);
+    WRITE_REGISTER_ULONG(GPIO_CFG(tlmm, NAV_PWR), 0x200);
     PULONG interruptConfig = GPIO_INTR_CFG(tlmm, GPIO_TOUCH_INT);
     ext->SavedInterruptConfig = READ_REGISTER_ULONG(interruptConfig);
     WRITE_REGISTER_ULONG(GPIO_IN_OUT(tlmm, GPIO_TOUCH_PWR), ext->SavedPower | 2);

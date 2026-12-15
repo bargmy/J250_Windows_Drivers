@@ -108,6 +108,15 @@ static VOID NTAPI PollKeys(PVOID context)
     LARGE_INTEGER delay;
     delay.QuadPart = -100000LL;
     UCHAR previous = 0, stable = 0, reported = 0;
+    UCHAR lastNav = 0;
+    ULONGLONG backUntil = 0;
+    PHYSICAL_ADDRESS address;
+    address.QuadPart = 0xD8053000;
+    volatile ULONG *page = MmMapIoSpace(address, 4096, MmNonCached);
+    if (page) {
+        page[6] = 0x4b455953;
+        page[7] = page[8] = page[9] = 0;
+    }
     BOOLEAN armed = FALSE;
     while (KeWaitForSingleObject(&ext->StopEvent, Executive, KernelMode,
                                  FALSE, &delay) == STATUS_TIMEOUT) {
@@ -124,9 +133,23 @@ static VOID NTAPI PollKeys(PVOID context)
             stable = state;
         previous = state;
 
-        if (stable != reported && ReportKeys(ext, KEY_REPORT, stable))
-            reported = stable;
+        ULONG nav = page ? page[0] : 0;
+        UCHAR touch = (nav & ~3u) == 0x4e560000 ? nav & 3u : 0;
+        if (page && touch != lastNav) ++page[7];
+        ULONGLONG now = KeQueryInterruptTime();
+        /* WP8.1 opens the task switcher on a long Back. A tap of Recents
+         * generates one hold; physical Back follows the actual contact. */
+        if ((touch & 1) && !(lastNav & 1))
+            backUntil = now + 9000000ULL;
+        lastNav = touch;
+        UCHAR combined = stable | (((touch & 2) || now < backUntil) ? 0x10 : 0);
+        if (combined != reported && ReportKeys(ext, KEY_REPORT, combined)) {
+            if (page && ((combined ^ reported) & 0x10)) ++page[8];
+            reported = combined;
+        }
+        if (page) page[9] = reported;
     }
+    if (page) MmUnmapIoSpace((PVOID)page, 4096);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
