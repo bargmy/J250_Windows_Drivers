@@ -340,6 +340,20 @@ UINT J250IntegrationResources(UINT bgra){
 #endif
 #ifdef PHONE_TEST
     {
+        Layout layout={0};D3D10DDI_HELEMENTLAYOUT lh={&layout};
+        D3D10DDIARG_INPUT_ELEMENT_DESC elements[16]={0};
+        D3D10DDIARG_CREATEELEMENTLAYOUT il={0};
+        f.pfnCreateElementLayout(d,&il,lh,(D3D10DDI_HRTELEMENTLAYOUT){0});
+        T(!error&&layout.owner==&storage&&!layout.mask);
+        f.pfnDestroyElementLayout(d,lh);
+        for(UINT i=0;i<16;i++){
+            elements[i].InputRegister=i;elements[i].AlignedByteOffset=i*8;
+            elements[i].Format=DXGI_FORMAT_R16G16B16A16_SINT;
+        }
+        il.pVertexElements=elements;il.NumElements=16;
+        f.pfnCreateElementLayout(d,&il,lh,(D3D10DDI_HRTELEMENTLAYOUT){0});
+        T(!error&&layout.mask==65535&&layout.element[15].offset==120);
+        f.pfnDestroyElementLayout(d,lh);
         static Shader shader[2];static Texture vertex;
         D3D10DDI_HSHADER vs={shader},ps={shader+1};
         D3D10DDI_HRESOURCE vb={&vertex};

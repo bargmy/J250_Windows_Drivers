@@ -1368,13 +1368,14 @@ static BOOL constantsForDraw(Device *d,J250Constants cb[2][J250_VM_CB])
 }
 static UINT vertexInputs(const Shader *s)
 {
-    if(s->programmable){UINT m=0;for(UINT r=0;r<3;r++)if(s->program.inputs[r])m|=1u<<r;return m;}
+    if(s->programmable){UINT m=0;for(UINT r=0;r<J250_VM_IO;r++)if(s->program.inputs[r])m|=1u<<r;return m;}
     return s->textured?7u:3u;
 }
 static UINT inputCapacity(Device *d,UINT instances,UINT first)
 {
     UINT available=UINT32_MAX,needed=vertexInputs(d->vs);
-    for(UINT r=0;r<3;r++)if(needed&(1u<<r)){
+    if(!d->layout&&(needed&~7u))return 0;
+    for(UINT r=0;r<J250_IA_REGS;r++)if(needed&(1u<<r)){
         J250InputElement implicit={0,r==2?32u:r*16u,r==2?J250_IA_FLOAT2:J250_IA_FLOAT4,0,0};
         const J250InputElement *e=d->layout?&d->layout->element[r]:&implicit;
         if(d->layout&&!(d->layout->mask&(1u<<r)))return 0;
@@ -2047,7 +2048,9 @@ static void APIENTRY createLayout(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATEELE
 {
     Device *d=h.pDrvPrivate;Layout *l=out.pDrvPrivate;
     (void)rt;
-    if(!l||!a||!a->NumElements||a->NumElements>J250_IA_REGS||!a->pVertexElements){fail(d,E_INVALIDARG);return;}
+    if(!l||!a){fail(d,E_INVALIDARG);return;}
+    if(a->NumElements>J250_IA_REGS){fail(d,E_INVALIDARG);return;}
+    if(a->NumElements&&!a->pVertexElements){fail(d,E_INVALIDARG);return;}
     memset(l,0,sizeof(*l));
     for(UINT i=0;i<a->NumElements;i++){
         const D3D10DDIARG_INPUT_ELEMENT_DESC *e=a->pVertexElements+i;

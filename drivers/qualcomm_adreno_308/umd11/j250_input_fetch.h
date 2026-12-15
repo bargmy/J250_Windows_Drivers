@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #define J250_IA_SLOTS 32u
-#define J250_IA_REGS 8u
+#define J250_IA_REGS 16u
 /* Use DXGI values directly so validation, clipping and VFD cannot disagree.
  * The portable tests do not depend on Windows headers. */
 #define J250_IA_FLOAT2 16u
