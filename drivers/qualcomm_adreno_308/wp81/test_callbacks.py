@@ -18,6 +18,13 @@ class Fixture(ArmCompilerMachine):
         elif symbol == ('kernelbase.dll', 'GetEnvironmentVariableW'):
             # Run the default mode, without the optional strict-mode variable.
             self._finish(0)
+        elif symbol in (('kernelbase.dll','GetModuleHandleW'),('kernelbase.dll','LoadLibraryExW')):
+            name=bytes(u.mem_read(self.reg(0),100)).decode('utf-16le','ignore').split('\0')[0]
+            assert name.lower().split('\\')[-1]=='j250compiler.dll',name
+            self._finish(self.images.get('j250compiler.dll',(None,0))[1])
+        elif symbol==('kernelbase.dll','GetProcAddress'):
+            assert self.reg(0)==self.images['j250compiler.dll'][1]
+            self._finish(self.exports['j250compiler.dll',self.cstring(self.reg(1)).decode()])
         else:
             super()._service(u, address, size, data)
 

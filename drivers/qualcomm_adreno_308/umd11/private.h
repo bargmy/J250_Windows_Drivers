@@ -37,7 +37,10 @@ typedef struct Sampler {
     UINT address_u, address_v, address_w;
     UINT min_lod, max_lod, lod_bias;
 } Sampler;
-typedef struct Layout {struct Device *owner;J250InputElement element[J250_IA_REGS];UINT mask;} Layout;
+typedef struct Layout {
+    struct Device *owner;J250InputElement element[J250_IA_REGS];UINT mask;
+    D3DKMT_HANDLE packed[J250_IA_REGS];UINT capacity[J250_IA_REGS];
+} Layout;
 typedef struct Raster {
     struct Device *owner;
     UINT cull, scissor;
@@ -59,7 +62,7 @@ typedef struct Device {
     HRESULT failure;
 #ifdef J250_WP81_TRACE
     D3D10DDI_HADAPTER traceHandle;
-    UINT firstErrorLine;
+    UINT firstErrorLine,ir3Reject;
 #endif
     struct Texture *vb[J250_IA_SLOTS],*ib,*constant[2][J250_VM_CB];
     /* D3D11.1 offsets/counts are in 16-byte constants, not bytes. */

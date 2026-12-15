@@ -144,7 +144,8 @@ def build(args):
                      [kernel32, kit_file(args.sdk, 'Lib/winv6.3/um/arm/d3d11.lib')],
                      ['/entry:mainCRTStartup'])
             phone = compile_source(ROOT / 'phone.c', fixture=True,
-                                   defines=['-DJ250_PHONE13=1'] if args.wp81_lib and not args.wp81_probe else [])
+                                   defines=(['-DJ250_PHONE13=1'] if args.wp81_lib and not args.wp81_probe else [])+
+                                           (['-DJ250_WP81_TRACE=1'] if args.wp81_trace else []))
             link('test11.exe', [memory, phone], [out / 'j250umd11.lib', kernel32],
                  ['/entry:mainCRTStartup', '/subsystem:console,6.3'])
 

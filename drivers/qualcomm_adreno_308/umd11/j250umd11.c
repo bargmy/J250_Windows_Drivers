@@ -738,11 +738,10 @@ static void createShader(Device *d,Shader *s,const UINT *code,UINT stage)
         if(j==program[1]){s->textured=1;s->position=s->color=0xe4;}
     }
     BOOL simple=s->textured||lowerMoves(s,code,stage);
-    /* A simple colour PS can be paired with an arbitrary native VS.
-     * Keep its fast path, but compile it too so a mixed pair can use IR3. */
+    /* Simple color and sampled PS programs can be paired with a native VS. */
     if(!simple
 #ifdef J250_WP81
-       ||(stage==2&&!s->textured)
+       ||stage==2
 #endif
     ){
         if(!j250_program(&s->program,code,code[1],stage)){
@@ -850,7 +849,8 @@ static Sampler *drawSampler(Device *d)
 {
     return d->samplers[d->ps->programmable?d->ps->program.sampler_slot:0];
 }
-static BOOL ensureBufferGpu(Device *d,const void *data,UINT len,UINT bindFlags,D3DKMT_HANDLE *allocOut,BOOL refresh)
+static BOOL uploadBuffer(Device *d,const void *data,UINT len,UINT bindFlags,D3DKMT_HANDLE *allocOut,BOOL refresh,
+                         const J250InputElement *attr,UINT step)
 {
     if(*allocOut && !refresh)return TRUE;
     for(UINT i=0;i<d->stagedEntries;i++)
@@ -875,14 +875,24 @@ static BOOL ensureBufferGpu(Device *d,const void *data,UINT len,UINT bindFlags,D
         if(newlyAllocated){D3DDDICB_DEALLOCATE de={0};de.NumAllocations=1;de.HandleList=&h;d->cb->pfnDeallocateCb(d->rt,&de);}
         return FALSE;
     }
-    memcpy(lk.pData,data,len);
+    if(attr)j250_repack(lk.pData,data,attr,step,len);
+    else memcpy(lk.pData,data,len);
     D3DDDICB_UNLOCK ul={0};ul.NumAllocations=1;ul.phAllocations=&lk.hAllocation;
     if(FAILED(d->cb->pfnUnlockCb(d->rt,&ul))){
         if(newlyAllocated){D3DDDICB_DEALLOCATE de={0};de.NumAllocations=1;de.HandleList=&h;d->cb->pfnDeallocateCb(d->rt,&de);}
         return FALSE;
     }
-    *allocOut=h;
+    *allocOut=lk.hAllocation;
     return TRUE;
+}
+static BOOL ensureBufferGpu(Device *d,const void *data,UINT len,UINT bindFlags,D3DKMT_HANDLE *allocOut,BOOL refresh)
+{return uploadBuffer(d,data,len,bindFlags,allocOut,refresh,NULL,0);}
+static BOOL freePacked(Device *d,D3DKMT_HANDLE *handle)
+{
+    if(!*handle)return TRUE;
+    D3DDDICB_DEALLOCATE de={0};de.NumAllocations=1;de.HandleList=handle;
+    if(FAILED(d->cb->pfnDeallocateCb(d->rt,&de)))return FALSE;
+    *handle=0;return TRUE;
 }
 static BOOL syncStream(Device *d,Texture *t,UINT bind)
 {
@@ -911,26 +921,10 @@ static BOOL syncConstants(Device *d,Shader *s,const uint32_t *data,UINT vectors)
 }
 static void mapIaToA3xxVfd(UINT fmt,UINT *vfmt,UINT *shift,UINT *swap,UINT *isInt)
 {
-    *swap=0u; /* WZYX, adreno_common.xml.h */
-    *isInt=0u;
-    switch(fmt){
-    case J250_IA_FLOAT1:*vfmt=0u;*shift=4u;break;   /* VFMT_32_FLOAT */
-    case J250_IA_FLOAT2:*vfmt=1u;*shift=8u;break;   /* VFMT_32_32_FLOAT */
-    case J250_IA_FLOAT3:*vfmt=2u;*shift=12u;break;  /* VFMT_32_32_32_FLOAT */
-    case J250_IA_FLOAT4:*vfmt=3u;*shift=16u;break;  /* VFMT_32_32_32_32_FLOAT */
-    case J250_IA_UNORM8:*vfmt=47u;*shift=4u;break;   /* VFMT_8_8_8_8_UNORM */
-    case J250_IA_UINT8:*vfmt=43u;*shift=4u;*isInt=1u;break; /* VFMT_8_8_8_8_UINT */
-    case J250_IA_SINT8:*vfmt=51u;*shift=4u;*isInt=1u;break; /* VFMT_8_8_8_8_SINT */
-    case J250_IA_SNORM8:*vfmt=55u;*shift=4u;break;  /* VFMT_8_8_8_8_SNORM */
-    case J250_IA_HALF2:*vfmt=5u;*shift=4u;break;    /* VFMT_16_16_FLOAT */
-    case J250_IA_HALF4:*vfmt=7u;*shift=8u;break;    /* VFMT_16_16_16_16_FLOAT */
-    case J250_IA_UNORM16_2:*vfmt=29u;*shift=4u;break;/* VFMT_16_16_UNORM */
-    case J250_IA_SNORM16_2:*vfmt=25u;*shift=4u;break;/* VFMT_16_16_SNORM */
-    case J250_IA_SINT16_2:*vfmt=17u;*shift=4u;*isInt=1u;break;
-    case J250_IA_UINT16_2:*vfmt=21u;*shift=4u;*isInt=1u;break;
-    case J250_IA_BGRA8_UNORM:*vfmt=47u;*shift=4u;*swap=1u;break; /* WXYZ */
-    default:*vfmt=3u;*shift=16u;break;
-    }
+    const J250IaFormat *f=&j250_ia[fmt];
+    *vfmt=f->vfd;*shift=f->bytes;
+    *swap=fmt==DXGI_FORMAT_B8G8R8A8_UNORM;
+    *isInt=f->kind==IA_UINT||f->kind==IA_SINT;
 }
 static UINT packBlendFactorA3xx(UINT f)
 {
@@ -976,16 +970,21 @@ static UINT packStencilOpA3xx(UINT op)
     default:return 0u;
     }
 }
+#ifdef J250_WP81_TRACE
+#define IR3_REJECT() do{d->ir3Reject=__LINE__;return FALSE;}while(0)
+#else
+#define IR3_REJECT() return FALSE
+#endif
 static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,UINT start,INT base,
                                 BOOL indexed,BOOL strip,UINT instances,UINT first,
                                 LONG left,LONG top,LONG right,LONG bottom,UINT *pending,BOOL last)
 {
     BOOL continuation=pending&&*pending;
-    if(!d->layout || !d->layout->mask || !count)return FALSE;
-    if(!d->vs || !d->ps || !d->vs->ir3Bin.pipeline_ready || !d->ps->ir3Bin.pipeline_ready)return FALSE;
+    if(!d->layout || !d->layout->mask || !count)IR3_REJECT();
+    if(!d->vs || !d->ps || !d->vs->ir3Bin.pipeline_ready || !d->ps->ir3Bin.pipeline_ready)IR3_REJECT();
     if(indexed && (!d->ib || !d->ib->isBuffer || !d->ib->buffer || (d->indexSize!=2u && d->indexSize!=4u)))return FALSE;
-    if(!ensureBufferGpu(d,d->vs->ir3Words,d->vs->ir3Bytes,J250_RENDER_BIND_SHADER_BINARY,&d->vs->gpuAlloc,FALSE))return FALSE;
-    if(!ensureBufferGpu(d,d->ps->ir3Words,d->ps->ir3Bytes,J250_RENDER_BIND_SHADER_BINARY,&d->ps->gpuAlloc,FALSE))return FALSE;
+    if(!ensureBufferGpu(d,d->vs->ir3Words,d->vs->ir3Bytes,J250_RENDER_BIND_SHADER_BINARY,&d->vs->gpuAlloc,FALSE))IR3_REJECT();
+    if(!ensureBufferGpu(d,d->ps->ir3Words,d->ps->ir3Bytes,J250_RENDER_BIND_SHADER_BINARY,&d->ps->gpuAlloc,FALSE))IR3_REJECT();
     const uint32_t *vsCbs[J250_VM_CB]={0}, *fsCbs[J250_VM_CB]={0};
     uint32_t vsCbCnt[J250_VM_CB]={0}, fsCbCnt[J250_VM_CB]={0};
     for(UINT c=0;c<J250_VM_CB;c++){
@@ -1006,8 +1005,8 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
      * driver constants use base, not start. Re-locking these buffers would
      * serialize every quad against the preceding GPU read. */
     if(!syncConstants(d,d->vs,d->vsConstDwords,vsConstVec4s)||
-       !syncConstants(d,d->ps,d->fsConstDwords,fsConstVec4s))return FALSE;
-    if(indexed&&!syncStream(d,d->ib,J250_RENDER_BIND_INDEX_BUFFER))return FALSE;
+       !syncConstants(d,d->ps,d->fsConstDwords,fsConstVec4s))IR3_REJECT();
+    if(indexed&&!syncStream(d,d->ib,J250_RENDER_BIND_INDEX_BUFFER))IR3_REJECT();
 
     D3DKMT_HANDLE allocs[J250_RENDER_MAX_ALLOCATION_LIST];
     UINT nalloc=0u;
@@ -1037,35 +1036,56 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
             }
         }
         if(!wmask)continue;
-        if(!(d->layout->mask&(1u<<r)))return FALSE;
+        if(!(d->layout->mask&(1u<<r)))IR3_REJECT();
         const J250InputElement *el=&d->layout->element[r];
+        if(!j250_input_size(el->format))IR3_REJECT();
         Texture *vb=d->vb[el->slot];
-        if(!vb||!vb->isBuffer||!vb->buffer)return FALSE;
+        if(!vb||!vb->isBuffer||!vb->buffer||vb->mapped||vb->offered)IR3_REJECT();
+        J250InputBuffer source={vb->buffer,vb->byteCount,d->stride[el->slot],d->vertexOffset[el->slot]};
+        UINT capacity=j250_input_capacity(&source,el);
+        if(!capacity)IR3_REJECT();
+        UINT stride=source.stride,voff=source.offset+el->offset;
+        UINT vfmt,shift,swap,isInt;
+        mapIaToA3xxVfd(el->format,&vfmt,&shift,&swap,&isInt);
         UINT idx=nalloc;
-        if(vb->allocation)for(UINT m=0;m<nalloc;m++)if(allocs[m]==vb->allocation){idx=m;break;}
-        if(idx==nalloc){
-            if(nalloc>=J250_RENDER_MAX_ALLOCATION_LIST)return FALSE;
-            if(!syncStream(d,vb,J250_RENDER_BIND_VERTEX_BUFFER))return FALSE;
-            allocs[nalloc++]=vb->allocation;
+        if(el->format==DXGI_FORMAT_R11G11B10_FLOAT||((stride|voff)&3u)||stride>256u){
+            Layout *layout=d->layout;
+            if(nalloc>=J250_RENDER_MAX_ALLOCATION_LIST||!d->cb->pfnDeallocateCb)IR3_REJECT();
+            if(el->format==DXGI_FORMAT_R11G11B10_FLOAT)shift=12;
+            UINT step=(shift+3u)&~3u;
+            UINT64 bytes=(UINT64)(stride?capacity:1u)*step;
+            if(bytes>J250_MAX_BUFFER_BYTES)IR3_REJECT();
+            if(bytes>layout->capacity[r]){
+                if(!drainDraws(d)||!freePacked(d,&layout->packed[r]))IR3_REJECT();
+                layout->capacity[r]=0;
+            }
+            if(!uploadBuffer(d,&source,(UINT)bytes,J250_RENDER_BIND_VERTEX_BUFFER,&layout->packed[r],TRUE,el,step))IR3_REJECT();
+            if(!layout->capacity[r])layout->capacity[r]=(UINT)bytes;
+            allocs[nalloc++]=layout->packed[r];
+            voff=0;stride=stride?step:0;
+        }else{
+            if(vb->allocation)for(UINT m=0;m<nalloc;m++)if(allocs[m]==vb->allocation){idx=m;break;}
+            if(idx==nalloc){
+                if(nalloc>=J250_RENDER_MAX_ALLOCATION_LIST)IR3_REJECT();
+                if(!syncStream(d,vb,J250_RENDER_BIND_VERTEX_BUFFER))IR3_REJECT();
+                allocs[nalloc++]=vb->allocation;
+            }
         }
         if(!attrCount)vbIdx0=idx;
-        UINT vfmt=0,shift=16,swap=1,isInt=0;
-        mapIaToA3xxVfd(el->format,&vfmt,&shift,&swap,&isInt);
         /* VFD_INDEX_OFFSET / VFD_INSTANCEID_OFFSET supply the draw start and
          * start instance, exactly as fd3_draw.c does. Offsetting the fetch
          * address here would apply those bases twice. */
-        UINT voff=d->vertexOffset[el->slot]+el->offset;
         attrCmds[attrCount].word[0]=J250_RENDER_CUSTOM_ATTR;
         attrCmds[attrCount].word[1]=J250_RENDER_COMMAND_BYTES;
         attrCmds[attrCount].word[2]=idx;
         attrCmds[attrCount].word[3]=voff;
-        attrCmds[attrCount].word[4]=d->stride[el->slot];
+        attrCmds[attrCount].word[4]=stride;
         attrCmds[attrCount].word[5]=(vfmt&255u)|((regid&255u)<<8)|((wmask&15u)<<16)|((shift&31u)<<20)|
                                    ((swap&7u)<<25)|((isInt&1u)<<28)|((el->per_instance&1u)<<29);
         attrCmds[attrCount].word[6]=el->step;
         attrCount++;
     }
-    if(!attrCount)return FALSE;
+    if(!attrCount)IR3_REJECT();
 
     d->tmpLinkMeta=d->vs->ir3Meta;
     struct j250_a3xx_shader_meta *vmp=&d->tmpLinkMeta;
@@ -1090,11 +1110,11 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
             }
         }
     }
-    if(d->ps->programmable&&d->ps->program.resource_mask){
+    if(d->ps->program.resource_mask){
         for(UINT s=0;s<16u;s++){
             if(!(d->ps->program.resource_mask&(1u<<s)))continue;
             View *v=d->inputs[s];Texture *tx=v?v->resource:NULL;
-            if(!tx||!tx->allocation||tx->mapped||tx->offered||tx->allocation==t->allocation)return FALSE;
+            if(!tx||!tx->allocation||tx->mapped||tx->offered||tx->allocation==t->allocation)IR3_REJECT();
             UINT tidx=nalloc;
             for(UINT m=0;m<nalloc;m++)if(allocs[m]==tx->allocation){tidx=m;break;}
             if(tidx==nalloc){if(nalloc>=J250_RENDER_MAX_ALLOCATION_LIST)return FALSE;allocs[nalloc++]=tx->allocation;}
@@ -1159,9 +1179,9 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
     }
 
     UINT ncmds=continuation?*pending+2u:3u+attrCount+extraCount;
-    if(ncmds>J250_RENDER_MAX_COMMANDS)return FALSE;
+    if(ncmds>J250_RENDER_MAX_COMMANDS)IR3_REJECT();
     UINT cmdsBytes=sizeof(struct j250_render_batch_header)+ncmds*sizeof(struct j250_render_command);
-    if(cmdsBytes>d->commandBytes||nalloc>d->listEntries)return FALSE;
+    if(cmdsBytes>d->commandBytes||nalloc>d->listEntries)IR3_REJECT();
     struct j250_render_batch_header hdr={0};
     hdr.magic=J250_RENDER_USER_BATCH_MAGIC;hdr.version=J250_RENDER_USER_ABI_VERSION;
     hdr.total_bytes=cmdsBytes;hdr.command_count=ncmds;
@@ -1223,7 +1243,7 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
     cmd[1].word[15]=1u;
 
     cmd[2].word[0]=J250_RENDER_CUSTOM_DRAW;cmd[2].word[1]=J250_RENDER_COMMAND_BYTES;
-    cmd[2].word[2]=count;cmd[2].word[3]=d->stride[d->layout->element[0].slot];
+    cmd[2].word[2]=count;cmd[2].word[3]=attrCmds[0].word[4];
     if(clipped){
         cmd[2].word[4]=((UINT)left&0xffffu)|(((UINT)top&0xffffu)<<16);
         cmd[2].word[5]=((UINT)right&0xffffu)|(((UINT)bottom&0xffffu)<<16);
@@ -1516,7 +1536,10 @@ static void softwareDraw(Device *d,Texture *t,Texture *input,J250TriangleStream 
         if(input)releaseMap(d,input);
 #ifdef J250_WP81_TRACE
         if(!d->vs->ir3Ready){fail(d,hr);return;}
-        if(!d->ps->programmable){fail(d,hr);return;}
+        if(d->ir3Reject){failAt(d,hr,d->ir3Reject);return;}
+        if(d->ps->textured&&!d->ps->tgsiReady){fail(d,hr);return;}
+        if(!d->ps->programmable&&!d->ps->tgsiReady){fail(d,hr);return;}
+        if(!d->ps->programmable&&!d->ps->ir3Ready){fail(d,hr);return;}
         if(!d->ps->tgsiReady){
             for(UINT i=0;i<d->ps->program.count;i++){
                 UINT op=d->ps->program.ins[i].op;
@@ -1664,6 +1687,9 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
     /* Cache a complete native batch during preflight. Small draws (including
      * desktop quads) then need only one pass through VS, clipping and fetch.
      * No commands are published until the entire draw has passed. */
+#ifdef J250_WP81_TRACE
+    d->ir3Reject=0;
+#endif
     if(scheduled&&d->vs->ir3Ready&&d->ps->ir3Ready&&(!d->blend||d->blend->mode<=3u)){
 #ifdef J250_WP81
         /* Rejoin adjacent ranges from the same DrawIndexed when they
@@ -2025,25 +2051,7 @@ static void APIENTRY createLayout(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATEELE
     memset(l,0,sizeof(*l));
     for(UINT i=0;i<a->NumElements;i++){
         const D3D10DDIARG_INPUT_ELEMENT_DESC *e=a->pVertexElements+i;
-        UINT r=e->InputRegister,fmt=0;
-        switch(e->Format){
-        case DXGI_FORMAT_R32_FLOAT:fmt=J250_IA_FLOAT1;break;
-        case DXGI_FORMAT_R32G32_FLOAT:fmt=J250_IA_FLOAT2;break;
-        case DXGI_FORMAT_R32G32B32_FLOAT:fmt=J250_IA_FLOAT3;break;
-        case DXGI_FORMAT_R32G32B32A32_FLOAT:fmt=J250_IA_FLOAT4;break;
-        case DXGI_FORMAT_R8G8B8A8_UNORM:fmt=J250_IA_UNORM8;break;
-        case DXGI_FORMAT_R8G8B8A8_UINT:fmt=J250_IA_UINT8;break;
-        case DXGI_FORMAT_R8G8B8A8_SINT:fmt=J250_IA_SINT8;break;
-        case DXGI_FORMAT_R8G8B8A8_SNORM:fmt=J250_IA_SNORM8;break;
-        case DXGI_FORMAT_R16G16_FLOAT:fmt=J250_IA_HALF2;break;
-        case DXGI_FORMAT_R16G16B16A16_FLOAT:fmt=J250_IA_HALF4;break;
-        case DXGI_FORMAT_R16G16_UNORM:fmt=J250_IA_UNORM16_2;break;
-        case DXGI_FORMAT_R16G16_SNORM:fmt=J250_IA_SNORM16_2;break;
-        case DXGI_FORMAT_R16G16_SINT:fmt=J250_IA_SINT16_2;break;
-        case DXGI_FORMAT_R16G16_UINT:fmt=J250_IA_UINT16_2;break;
-        case DXGI_FORMAT_B8G8R8A8_UNORM:fmt=J250_IA_BGRA8_UNORM;break;
-        default:break;
-        }
+        UINT r=e->InputRegister,fmt=j250_input_size(e->Format)?e->Format:0;
         UINT per=e->InputSlotClass==D3D10_DDI_INPUT_PER_INSTANCE_DATA;
 #if defined(J250_TRACE_FRAME) && defined(J250_WP81_TRACE)
         if(!fmt){failAt(d,E_INVALIDARG,3072u|((UINT)e->Format&1023u));return;}
@@ -2166,6 +2174,8 @@ static void APIENTRY destroyLayout(D3D10DDI_HDEVICE h,D3D10DDI_HELEMENTLAYOUT st
     Device *d=h.pDrvPrivate;Layout *s=state.pDrvPrivate;
     if(!s||s->owner!=d){fail(d,E_INVALIDARG);return;}
     if(d->layout==s)d->layout=NULL;
+    drainDraws(d);
+    for(UINT i=0;i<J250_IA_REGS;i++)if(!freePacked(d,&s->packed[i]))fail(d,E_FAIL);
     s->owner=NULL;
 }
 static void APIENTRY setRaster(D3D10DDI_HDEVICE h,D3D10DDI_HRASTERIZERSTATE state)
