@@ -7,6 +7,13 @@
 #ifndef J250_COMPOSITOR_H
 #define J250_COMPOSITOR_H
 #include "j250_shader_vm.h"
+/* Half-open rectangles; preserve the exact scissor union while requiring
+ * the same GMEM block footprint for both pieces of one indexed list. */
+static inline int j250_same_blocks(uint32_t l,uint32_t t,uint32_t r,uint32_t b,
+                                   uint32_t x,uint32_t y,uint32_t endx,uint32_t endy)
+{
+    return (((l^x)|(t^y)|((r-1u)^(endx-1u))|((b-1u)^(endy-1u)))>>5)==0;
+}
 enum { J250_COMP_INVALID=0, J250_COMP_LITERAL=1, J250_COMP_VARYING=2, J250_COMP_CONSTANT=3, J250_COMP_NODE=4 };
 typedef struct { uint32_t kind,index,row,lane,bits; } J250CompAtom;
 /* sample: 0=none, 1..4=RGBA lane. Atom is the multiplier if sampled. */
@@ -100,6 +107,12 @@ static inline int j250_comp_plan(const J250Program *p,J250CompPlan *plan)
         result->color[j]=out[j].atom;
     }
     return 1;
+}
+/* The plan proves that any sample in output W is exactly sample.W.
+ * A varying or computed opacity must still go through GMEM blending. */
+static inline int j250_comp_opaque(const J250CompPlan *plan,int sample_has_one_alpha)
+{
+    return (!plan->textured||sample_has_one_alpha)&&j250_comp_one(&plan->color[3]);
 }
 static inline int j250_comp_eval(const J250CompAtom *a,const float in[3][4],const J250Constants *cb,const float *values,uint32_t count,float *out)
 {

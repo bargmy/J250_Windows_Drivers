@@ -35,7 +35,7 @@ static void APIENTRY updatePixels11_1(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UI
            !bufferRange(t,box,&off,&bytes)||(off&15u)||(bytes&15u)){
             fail(d,E_INVALIDARG);return;
         }
-        memcpy(t->buffer+off,pixels,bytes);return;
+        memcpy(t->buffer+off,pixels,bytes);t->gpuCurrent=0;return;
     }
     updatePixels(h,r,sub,box,pixels,stride,depth);
 }
@@ -85,7 +85,7 @@ static void APIENTRY copyRegion11_1(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE dest,U
            (((dst->bind|src->bind)&D3D10_DDI_BIND_CONSTANT_BUFFER)&&((dx|off|bytes)&15u))){
             fail(d,E_INVALIDARG);return;
         }
-        memmove(dst->buffer+dx,src->buffer+off,bytes);return;
+        memmove(dst->buffer+dx,src->buffer+off,bytes);dst->gpuCurrent=0;return;
     }
     /* Overlap is supported by 11.1. Lock one physical allocation once, then
      * memmove rows in the direction that preserves all source pixels. */
@@ -150,9 +150,20 @@ static BOOL APIENTRY flush11_1(D3D10DDI_HDEVICE h,UINT flags)
 static void APIENTRY directFlip11_1(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE a,
     D3D10DDI_HRESOURCE b,UINT flags,BOOL *supported)
 {
+    if(!supported)return;
+    frameStep(((Device*)h.pDrvPrivate),27);
+    *supported=FALSE;
+#ifdef J250_WP81
+    Texture *src=a.pDrvPrivate,*dst=b.pDrvPrivate;
+    if(!flags && src && dst && src->owner==h.pDrvPrivate && dst->owner==h.pDrvPrivate &&
+       src->allocation && dst->allocation && (src->bind&D3D10_DDI_BIND_PRESENT) &&
+       (dst->bind&D3D10_DDI_BIND_PRESENT) && src->format==dst->format &&
+       src->width==540 && src->height==960 && dst->width==540 && dst->height==960 &&
+       (src->format==DXGI_FORMAT_B8G8R8A8_UNORM || src->format==DXGI_FORMAT_B8G8R8X8_UNORM))
+        *supported=TRUE;
+#else
     (void)h;(void)a;(void)b;(void)flags;
-    /* Current present path copies to the inherited framebuffer. */
-    if(supported)*supported=FALSE;
+#endif
 }
 static void APIENTRY resourceHazard(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r)
 {
@@ -233,6 +244,7 @@ static void APIENTRY createBlend11_1(D3D10DDI_HDEVICE h,const D3D11_1_DDI_BLEND_
 
 static HRESULT APIENTRY resolveShared(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *a)
 {
+    if(a&&a->hDevice)frameStep(((Device*)a->hDevice),28);
     Device *d=a?(Device*)a->hDevice:NULL;
     Texture *t=a?surface(d,a->hResource):NULL;
     if(!t)return E_INVALIDARG;
@@ -305,7 +317,7 @@ static HRESULT APIENTRY reclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *a)
         HRESULT hr=d->cb->pfnReclaimAllocationsCb(d->rt,&request);
         if(FAILED(hr))return hr;
         for(UINT i=0;i<n;i++){
-            Texture *t=(Texture*)a->pResources[start+i];t->offered=0;
+            Texture *t=(Texture*)a->pResources[start+i];t->offered=0;t->gpuCurrent=0;
             if(discarded[i])t->history=t->cleared=0;
             if(a->pDiscarded)a->pDiscarded[start+i]=discarded[i];
         }
@@ -317,17 +329,67 @@ static HRESULT APIENTRY retrieveSubObject(D3D10DDI_HDEVICE h,UINT32 id,SIZE_T si
     void *params,SIZE_T outSize,void *out)
 {
     (void)h;(void)id;(void)size;(void)params;(void)outSize;(void)out;
+    frameStep(((Device*)h.pDrvPrivate),29);
     /* No video decode/processor sub-device is implemented. */
     return E_NOINTERFACE;
 }
 static HRESULT APIENTRY mpoCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *a)
-{(void)a;return DXGI_ERROR_UNSUPPORTED;}
+{
+#ifdef J250_WP81
+    if(!a||!a->hDevice)return E_INVALIDARG;
+    frameStep(((Device*)a->hDevice),15);
+    if(a->VidPnSourceId)return E_INVALIDARG;
+    /* MaxPlanes counts the primary. No additional overlay groups. */
+    a->MultiplaneOverlayCaps.MaxPlanes=1;
+    a->MultiplaneOverlayCaps.NumCapabilityGroups=0;
+    return S_OK;
+#else
+    (void)a;return DXGI_ERROR_UNSUPPORTED;
+#endif
+}
 static HRESULT APIENTRY mpoCheck(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYSUPPORT *a)
-{(void)a;return DXGI_ERROR_UNSUPPORTED;}
+{
+    if(!a||!a->hDevice||a->VidPnSourceId)return E_INVALIDARG;
+    frameStep(((Device*)a->hDevice),16);
+    a->Supported=FALSE;
+    return S_OK;
+}
 static HRESULT APIENTRY mpoPresent(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *a)
+{
+    if(a&&a->hDevice)frameStep(((Device*)a->hDevice),17);
+    return DXGI_ERROR_UNSUPPORTED;
+}
+#ifdef J250_WP81
+static HRESULT APIENTRY present13(DXGI_DDI_ARG_PRESENT1 *a)
+{
+    if(a&&a->hDevice)presentStep(((Device*)a->hDevice),28);
+    if(!a||!a->phSurfacesToPresent||!a->SurfacesToPresent)return E_INVALIDARG;
+    if(a->SurfacesToPresent!=1){if(a->hDevice)presentStep(((Device*)a->hDevice),29);return DXGI_ERROR_UNSUPPORTED;}
+    DXGI_DDI_ARG_PRESENT p={a->hDevice,a->phSurfacesToPresent[0].hSurface,
+        a->phSurfacesToPresent[0].SubResourceIndex,a->hDstResource,a->DstSubResourceIndex,
+        a->pDXGIContext,a->Flags,a->FlipInterval};
+    return presentFrame(&p);
+}
+static HRESULT APIENTRY duration13(DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT *a)
 {(void)a;return DXGI_ERROR_UNSUPPORTED;}
+static HRESULT APIENTRY group13(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *a)
+{(void)a;return DXGI_ERROR_UNSUPPORTED;}
+#endif
 static void dxgiFunctions(D3D10DDIARG_CREATEDEVICE *a)
 {
+#ifdef J250_WP81
+    if(IS_DXGI1_3_BASE_FUNCTIONS(a->Interface,a->Version)){
+        DXGI1_3_DDI_BASE_FUNCTIONS *g=a->DXGIBaseDDI.pDXGIDDIBaseFunctions4;
+        memset(g,0,sizeof(*g));
+#include "j250_dxgi_common.inc"
+        g->pfnResolveSharedResource=resolveShared;
+        g->pfnBlt1=bltFrame11_1;g->pfnOfferResources=offerResources;g->pfnReclaimResources=reclaimResources;
+        g->pfnGetMultiplaneOverlayCaps=mpoCaps;g->pfnGetMultiplaneOverlayGroupCaps=group13;
+        g->pfnPresentMultiplaneOverlay=mpoPresent;g->pfnPresent1=present13;
+        g->pfnCheckPresentDurationSupport=duration13;
+        return;
+    }
+#endif
     if(IS_DXGI1_2_BASE_FUNCTIONS(a->Interface,a->Version)){
         DXGI1_2_DDI_BASE_FUNCTIONS *g=a->DXGIBaseDDI.pDXGIDDIBaseFunctions3;
         /* Do not touch the optional overlay tail when it was not negotiated. */

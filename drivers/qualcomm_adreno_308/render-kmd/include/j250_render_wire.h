@@ -14,7 +14,7 @@
 #define J250_RENDER_ADAPTER_MAGIC 0x3241524au /* JRA2 */
 #define J250_RENDER_ADAPTER_INFO_BYTES 32u
 #define J250_RENDER_MAX_ALLOCATION_LIST 128u
-#define J250_RENDER_USER_COMMAND_MASK 0x0000007eu /* bit number equals opcode */
+#define J250_RENDER_USER_COMMAND_MASK 0x00007ffeu /* bit number equals opcode */
 #define J250_RENDER_COMMAND_BYTES 64u
 #define J250_RENDER_BATCH_HEADER_BYTES 32u
 #define J250_RENDER_RESOURCE_DESC_BYTES 64u
@@ -34,10 +34,34 @@ enum j250_render_format {
     J250_RENDER_FORMAT_RGBX8 = 4,
     J250_RENDER_FORMAT_D24S8 = 5,
     J250_RENDER_FORMAT_R16 = 6,
-    J250_RENDER_FORMAT_R32 = 7
+    J250_RENDER_FORMAT_R32 = 7,
+    J250_RENDER_FORMAT_A8 = 8,
+    J250_RENDER_FORMAT_B5G6R5 = 9,
+    J250_RENDER_FORMAT_B5G5R5A1 = 10,
+    J250_RENDER_FORMAT_BGRA8_SRGB = 11,
+    J250_RENDER_FORMAT_RGBA8_SRGB = 12,
+    J250_RENDER_FORMAT_R16G16F = 13,
+    J250_RENDER_FORMAT_R16G16B16A16F = 14,
+    J250_RENDER_FORMAT_D16 = 15,
+    J250_RENDER_FORMAT_BC1 = 16,
+    J250_RENDER_FORMAT_BC2 = 17,
+    J250_RENDER_FORMAT_BC3 = 18,
+    J250_RENDER_FORMAT_R32F = 19,
+    J250_RENDER_FORMAT_R32G32B32A32F = 20,
+    J250_RENDER_FORMAT_R10G10B10A2 = 21,
+    J250_RENDER_FORMAT_D32F = 22
 };
 static inline int j250_render_color32(uint32_t format)
-{ return format==J250_RENDER_FORMAT_BGRA8 || format==J250_RENDER_FORMAT_BGRX8 || format==J250_RENDER_FORMAT_RGBA8; }
+{
+    return format==J250_RENDER_FORMAT_BGRA8 || format==J250_RENDER_FORMAT_BGRX8 ||
+           format==J250_RENDER_FORMAT_RGBA8 || format==J250_RENDER_FORMAT_RGBX8 ||
+           format==J250_RENDER_FORMAT_BGRA8_SRGB || format==J250_RENDER_FORMAT_RGBA8_SRGB ||
+           format==J250_RENDER_FORMAT_R10G10B10A2;
+}
+static inline int j250_render_is_depth_format(uint32_t format)
+{ return format==J250_RENDER_FORMAT_D24S8 || format==J250_RENDER_FORMAT_D16 || format==J250_RENDER_FORMAT_D32F; }
+static inline int j250_render_is_bc_format(uint32_t format)
+{ return format==J250_RENDER_FORMAT_BC1 || format==J250_RENDER_FORMAT_BC2 || format==J250_RENDER_FORMAT_BC3; }
 enum j250_render_bind {
     J250_RENDER_BIND_COPY_SOURCE = 0x01u,
     J250_RENDER_BIND_COPY_DESTINATION = 0x02u,
@@ -46,7 +70,8 @@ enum j250_render_bind {
     J250_RENDER_BIND_DEPTH_STENCIL = 0x10u,
     J250_RENDER_BIND_VERTEX_BUFFER = 0x20u,
     J250_RENDER_BIND_INDEX_BUFFER = 0x40u,
-    J250_RENDER_BIND_CONSTANT_BUFFER = 0x80u
+    J250_RENDER_BIND_CONSTANT_BUFFER = 0x80u,
+    J250_RENDER_BIND_SHADER_BINARY = 0x100u
 };
 
 /* Buffers: byte_length > 0; format RAW; width/height/levels/array_size=0.
@@ -99,7 +124,52 @@ enum j250_render_opcode {
     J250_RENDER_COLOR_VERTEX = 5,
     /* As color, followed by texture index, UV and sampler bits.
      * bits 0/1 linear min/mag, 2..3 U and 4..5 V (clamp, wrap, mirror). */
-    J250_RENDER_TEXTURE_VERTEX = 6
+    J250_RENDER_TEXTURE_VERTEX = 6,
+    /* Custom IR3 pipeline state for subsequent CUSTOM_DRAW in the same batch.
+     * w[2]=target, w[3]=depth(0=none), w[4]=vs_buf, w[5]=fs_buf, w[6]=vb_buf,
+     * w[7]=texture(0=none), w[8]=vs_bytes, w[9]=fs_bytes,
+     * w[10]=vs_meta (groups:10 | full_regs:6 | const_vec4s:10 | varying_count:3),
+     * w[11]=fs_meta (groups:10 | full_regs:6 | const_vec4s:10 | sysval:6),
+     * w[12]=vs_pos:8 | fs_color0:8 | fs_depth:8 | sampler_bits:8,
+     * w[13]=varying_regids (4x8), w[14]=varying_locs (4x8),
+     * w[15]=blend:2 | cull:3 | clip:1 | depth_test:1 | depth_write:1 | depth_func:3 |
+     *       vs_half_regs:6 | fs_half_regs:6 | fs_needs_pixel_lod:1 */
+    J250_RENDER_CUSTOM_STATE = 7,
+    /* Execute custom IR3 draw bound by prior CUSTOM_STATE in this batch.
+     * w[2]=vertex_count, w[3]=vertex_stride, w[4]=left|top<<16, w[5]=right|bottom<<16 */
+    J250_RENDER_CUSTOM_DRAW = 8,
+    /* Optional constant buffers, index buffer, and extra IR3 metadata after CUSTOM_STATE.
+     * w[2]=vs_cb(0=none), w[3]=vs_const_vec4s, w[4]=fs_cb(0=none), w[5]=fs_const_vec4s,
+     * w[6]=ib(0=none), w[7]=index_size(0,2,4), w[8]=index_offset,
+     * w[9]=vs_total_in:8 | fs_total_in:8 | fs_bary_regid:8 | vs_psize_regid:8,
+     * w[10]=prim_type:8 | instance_count:16,
+     * w[11]=draw_start, w[12]=base_instance,
+     * w[13]=index_min, w[14]=index_max, w[15]=index_bounds_valid(0/1) */
+    J250_RENDER_CUSTOM_CONSTANTS = 9,
+    /* Vertex attribute binding for CUSTOM_DRAW (up to 16 per draw).
+     * w[2]=vb_buf, w[3]=offset, w[4]=stride,
+     * w[5]=vfmt:8 | regid:8 | write_mask:4 | shift_cnt:5 | swap:3 | is_int:1 | per_inst:1,
+     * w[6]=step_rate */
+    J250_RENDER_CUSTOM_ATTR = 10,
+    /* Extended varyings (4 per command, up to 16 varyings):
+     * w[2]=start_idx, w[3]=count(1..4), w[4..7]=regids[0..3], w[8..11]=locs[0..3],
+     * w[12]=masks (4x4b), w[13]=interp_modes (4x4b: 0=persp, 1=flat, 2=nopersp) */
+    J250_RENDER_CUSTOM_VARYINGS = 11,
+    /* Extended texture + sampler binding (slots 0..15):
+     * w[2]=slot(0..15), w[3]=tex_alloc, w[4]=sampler_bits(min:1|mag:1|u:2|v:2|w:2|mip:1),
+     * w[5]=first_mip, w[6]=mip_count, w[7]=min_lod, w[8]=max_lod, w[9]=lod_bias */
+    J250_RENDER_CUSTOM_TEXTURE = 12,
+    /* General blend + stencil state:
+     * w[2]=enable:1|write_mask:4|rgb_src:5|rgb_dst:5|rgb_op:3|alpha_src:5|alpha_dst:5|alpha_op:3,
+     * w[3..6]=constant_rgba[0..3],
+     * w[7]=stencil_enable:1|func:3|fail:4|zfail:4|pass:4|ref:8|read_mask:8,
+     * w[8]=write_mask:8|bf_enable:1|bf_func:3|bf_fail:4|bf_zfail:4|bf_pass:4 */
+    J250_RENDER_CUSTOM_BLEND = 13,
+    /* Viewport, depth bias, base vertex offset:
+     * w[2]=vp_x, w[3]=vp_y, w[4]=vp_w, w[5]=vp_h, w[6]=vp_zmin_f32, w[7]=vp_zmax_f32,
+     * w[8]=poly_offset_scale_f32, w[9]=poly_offset_offset_f32,
+     * w[10]=(uint32_t)base_vertex_offset, w[11]=depth_clip_disable:1 | has_viewport:1 */
+    J250_RENDER_CUSTOM_RASTER = 14
 };
 
 /* Each command has exactly 16 words. Words after the documented fields must

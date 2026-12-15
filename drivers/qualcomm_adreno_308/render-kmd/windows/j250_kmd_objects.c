@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "j250_kmd_objects.h"
+#ifdef J250_WP81_TIMING
+#include "j250_profile.h"
+#endif
 
 #define ADAPTER_MAGIC 0x414b524au
 #define DEVICE_MAGIC 0x444b524au
@@ -49,9 +52,10 @@ struct J250_RENDER_KMD_ADAPTER {
     /* LastReported is serialized by DxgkCbSynchronizeExecution. Adapter reset
      * changes it only after joining the worker under OS level-3 exclusion. */
     ULONG LastReported;
+    BOOLEAN PairPending;
     BOOLEAN HaveSubmitted, HaveCompleted, HaveReported, HaveIssued, PreemptPending;
     ULONG PreemptionFence, PacketGeneration[RENDER_PACKET_LIMIT];
-    J250_KMD_RENDER_PACKET *Packet[RENDER_PACKET_LIMIT], *ActivePacket;
+    J250_KMD_RENDER_PACKET *Packet[RENDER_PACKET_LIMIT], *ActivePacket,*ActiveSecond;
     J250_KMD_RENDER_PACKET *SystemPackets;
     LIST_ENTRY RenderQueue;
 };
@@ -680,6 +684,9 @@ NTSTATUS APIENTRY J250RenderQuerySegments(CONST HANDLE handle, CONST DXGKARG_QUE
             DXGK_SEGMENTDESCRIPTOR *s=out->pSegmentDescriptor;RtlZeroMemory(s,sizeof(*s));
             s->BaseAddress.QuadPart=J250_VM_BASE;s->Size=J250_VM_BYTES;s->CommitLimit=J250_VM_BYTES;
             s->Flags.Aperture=1u;
+#ifdef J250_WP81_RENDER
+            s->Flags.DirectFlip=1u;
+#endif
         }
     } else {
         DXGK_QUERYSEGMENTOUT3 *out=args->pOutputData;
@@ -690,6 +697,9 @@ NTSTATUS APIENTRY J250RenderQuerySegments(CONST HANDLE handle, CONST DXGKARG_QUE
             DXGK_SEGMENTDESCRIPTOR3 *s=out->pSegmentDescriptor;RtlZeroMemory(s,sizeof(*s));
             s->BaseAddress.QuadPart=J250_VM_BASE;s->Size=J250_VM_BYTES;s->CommitLimit=J250_VM_BYTES;
             s->Flags.Aperture=1u;
+#ifdef J250_WP81_RENDER
+            s->Flags.DirectFlip=1u;
+#endif
         }
     }
     return STATUS_SUCCESS;
@@ -834,11 +844,16 @@ static VOID packet_release_passive(J250_RENDER_KMD_ADAPTER *a,J250_KMD_RENDER_PA
         KeAcquireSpinLock(&a->RenderLock,&old);RtlZeroMemory(p,sizeof(*p));
         KeReleaseSpinLock(&a->RenderLock,old);return;
     }
-    for(i=0;i<p->BindingCount;++i)--p->Payload->Binding[i].Open->PacketReferences;
+    BOOLEAN collect=FALSE;
+    for(i=0;i<p->BindingCount;++i){
+        J250_KMD_OPEN *opened=p->Payload->Binding[i].Open;
+        --opened->PacketReferences;
+        if(opened->ClosePending||opened->Allocation->DestroyPending)collect=TRUE;
+    }
     j250_release_job(a->Manager,&p->Payload->Job);
     --p->Context->PacketCount;
     ExFreePoolWithTag(p,OBJECT_TAG);
-    collect_locked(a);
+    if(collect)collect_locked(a);
 }
 static BOOLEAN packet_private_valid(const J250_KMD_DMA_PRIVATE *d,
                                     const J250_KMD_RENDER_PACKET *p)
@@ -870,14 +885,19 @@ static NTSTATUS binding_address(J250_KMD_PACKET_BINDING *binding,
         if(!allowPagedOut||entry->PhysicalAddress.QuadPart)return STATUS_INVALID_PARAMETER;
         binding->GpuAddress=0u;return STATUS_SUCCESS;
     }
+    ULONG offset=entry->PhysicalAddress.LowPart;
+#ifdef J250_WP81_RENDER
+    /* Accept a based GPU address as well as a segment-relative offset. */
+    if(offset>=J250_VM_BASE)offset-=J250_VM_BASE;
+#endif
     if(entry->SegmentId!=1u||entry->PhysicalAddress.HighPart||
-       (entry->PhysicalAddress.LowPart&(PAGE_SIZE-1u))||entry->PhysicalAddress.LowPart>=J250_VM_BYTES||
+       (offset&(PAGE_SIZE-1u))||offset>=J250_VM_BYTES||
        j250_rm_lookup_retained(allocation->Adapter->Manager,allocation->CoreHandle,&resource)!=J250_RENDER_OK||
-       resource->allocation_bytes>J250_VM_BYTES-entry->PhysicalAddress.LowPart)
+       resource->allocation_bytes>J250_VM_BYTES-offset)
         return STATUS_INVALID_PARAMETER;
     if(!allowPagedOut&&(!allocation->Resident||!allocation->AddressSpace||
-       entry->PhysicalAddress.LowPart!=allocation->ResidentStart*PAGE_SIZE))return STATUS_INVALID_PARAMETER;
-    binding->GpuAddress=J250_VM_BASE+entry->PhysicalAddress.LowPart;
+       offset!=allocation->ResidentStart*PAGE_SIZE))return STATUS_INVALID_PARAMETER;
+    binding->GpuAddress=J250_VM_BASE+offset;
     return STATUS_SUCCESS;
 }
 static NTSTATUS translate_operand(J250_KMD_RENDER_PACKET *p,ULONG listCount,
@@ -987,6 +1007,16 @@ static NTSTATUS prepare_packet(CONST HANDLE handle,DXGKARG_RENDER *args,BOOLEAN 
             }
         }
         switch(w[0]){
+#ifdef J250_WP81_RENDER
+        case J250_KMD_FLIP:
+            if(!present||h->command_count!=1||w[2]!=DXGK_PRESENT_SOURCE_INDEX){
+                status=STATUS_ILLEGAL_INSTRUCTION;goto fail;
+            }
+            status=translate_operand(p,args->AllocationListSize,&w[2],FALSE);
+            if(NT_SUCCESS(status)&&!p->Payload->Binding[0].Open->Allocation->Primary)
+                status=STATUS_INVALID_PARAMETER;
+            break;
+#endif
         case J250_RENDER_COPY_BUFFER:case J250_RENDER_COPY_TEXTURE2D:
             status=translate_operand(p,args->AllocationListSize,&w[2],FALSE);
             if(NT_SUCCESS(status))status=translate_operand(p,args->AllocationListSize,&w[3],TRUE);
@@ -998,6 +1028,31 @@ static NTSTATUS prepare_packet(CONST HANDLE handle,DXGKARG_RENDER *args,BOOLEAN 
         case J250_RENDER_COLOR_VERTEX:
         case J250_RENDER_FILL_BUFFER:case J250_RENDER_CLEAR_TEXTURE2D:
             status=translate_operand(p,args->AllocationListSize,&w[2],TRUE);break;
+        case J250_RENDER_CUSTOM_STATE:
+            status=translate_operand(p,args->AllocationListSize,&w[2],TRUE);
+            if(NT_SUCCESS(status)&&w[3])status=translate_operand(p,args->AllocationListSize,&w[3],TRUE);
+            if(NT_SUCCESS(status))status=translate_operand(p,args->AllocationListSize,&w[4],FALSE);
+            if(NT_SUCCESS(status))status=translate_operand(p,args->AllocationListSize,&w[5],FALSE);
+            if(NT_SUCCESS(status)&&w[6])status=translate_operand(p,args->AllocationListSize,&w[6],FALSE);
+            if(NT_SUCCESS(status)&&w[7])status=translate_operand(p,args->AllocationListSize,&w[7],FALSE);
+            break;
+        case J250_RENDER_CUSTOM_CONSTANTS:
+            status=STATUS_SUCCESS;
+            if(w[2])status=translate_operand(p,args->AllocationListSize,&w[2],FALSE);
+            if(NT_SUCCESS(status)&&w[4])status=translate_operand(p,args->AllocationListSize,&w[4],FALSE);
+            if(NT_SUCCESS(status)&&w[6])status=translate_operand(p,args->AllocationListSize,&w[6],FALSE);
+            break;
+        case J250_RENDER_CUSTOM_ATTR:
+            status=translate_operand(p,args->AllocationListSize,&w[2],FALSE);
+            break;
+        case J250_RENDER_CUSTOM_TEXTURE:
+            status=translate_operand(p,args->AllocationListSize,&w[3],FALSE);
+            break;
+        case J250_RENDER_CUSTOM_VARYINGS:
+        case J250_RENDER_CUSTOM_BLEND:
+        case J250_RENDER_CUSTOM_RASTER:
+        case J250_RENDER_CUSTOM_DRAW:
+            status=STATUS_SUCCESS;break;
         default:status=STATUS_ILLEGAL_INSTRUCTION;break;
         }
         if(!NT_SUCCESS(status))goto fail;
@@ -1014,6 +1069,16 @@ static NTSTATUS prepare_packet(CONST HANDLE handle,DXGKARG_RENDER *args,BOOLEAN 
         if(p->Payload->Binding[i].Open->PacketReferences==MAXULONG){status=STATUS_INTEGER_OVERFLOW;goto fail;}
     }
     h->magic=J250_RENDER_BATCH_MAGIC;h->version=J250_RENDER_ABI_VERSION;h->context_id=c->Identifier;
+#ifdef J250_WP81_RENDER
+    if(present&&*(ULONG *)(h+1)==J250_KMD_FLIP){
+        struct j250_render_job *job=&p->Payload->Job;
+        ULONG token=p->Payload->Binding[0].Open->Allocation->CoreHandle;
+        status=status_of(j250_rm_acquire(a->Manager,CORE_OWNER,token));
+        job->owner_id=CORE_OWNER;job->context_id=c->Identifier;
+        job->reference_count=job->command_count=1;job->references[0]=token;
+        job->command[0].word[0]=J250_KMD_FLIP;
+    }else
+#endif
     status=status_of(j250_prepare_job(a->Manager,CORE_OWNER,c->Identifier,p->Payload->Wire,args->CommandLength,&p->Payload->Job));
     if(!NT_SUCCESS(status))goto fail;
     pinned=TRUE;
@@ -1061,7 +1126,17 @@ fail:
 
 NTSTATUS APIENTRY J250RenderCommands(CONST HANDLE handle,DXGKARG_RENDER *args)
 {
+#ifdef J250_WD_TRACE
+    extern void J250TraceRender(PVOID,ULONG);
+    J250_KMD_CONTEXT *c=handle;
+    PVOID backend=c&&c->Magic==CONTEXT_MAGIC?c->Device->Adapter->Paging.Context:NULL;
+    if(backend)J250TraceRender(backend,1);
+    NTSTATUS result=prepare_packet(handle,args,FALSE,FALSE);
+    if(backend)J250TraceRender(backend,NT_SUCCESS(result)?2:3);
+    return result;
+#else
     return prepare_packet(handle,args,FALSE,FALSE);
+#endif
 }
 
 /* Translate kernel-generated GDI operations into the same validated queue as
@@ -1171,8 +1246,38 @@ NTSTATUS APIENTRY J250RenderPresent(CONST HANDLE handle,DXGKARG_PRESENT *a)
     ULONG i,n,bytes;
     RECT d,s;
     BOOLEAN copy;
+#ifdef J250_WD_TRACE
+    extern void J250TraceRender(PVOID,ULONG);
+    J250_KMD_CONTEXT *c=handle;
+    if(c&&c->Magic==CONTEXT_MAGIC&&a)
+        J250TraceRender(c->Device->Adapter->Paging.Context,
+            (1u<<26)|(a->Flags.Flip?1u<<27:0)|(a->pDmaBuffer?1u<<28:0)|
+            (a->pAllocationList?1u<<29:0)|(a->Flags.Blt?1u<<30:0)|
+            (a->Flags.Value&~15u?1u<<31:0));
+#endif
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL||!a||!a->pAllocationList||a->MultipassOffset||
        (a->SubRectCnt&&!a->pDstSubRects))return STATUS_INVALID_PARAMETER;
+#ifdef J250_WP81_RENDER
+    if(a->Flags.Value==4u||a->Flags.Value==12u){
+        struct {struct j250_render_batch_header header;struct j250_render_command cmd;} flip={0};
+        DXGKARG_RENDER r={.pCommand=&flip,.CommandLength=sizeof(flip)};
+        flip.header.magic=J250_RENDER_USER_BATCH_MAGIC;flip.header.version=J250_RENDER_USER_ABI_VERSION;
+        flip.header.total_bytes=sizeof(flip);flip.header.command_count=1;
+        flip.cmd.word[0]=J250_KMD_FLIP;flip.cmd.word[1]=J250_RENDER_COMMAND_BYTES;
+        flip.cmd.word[2]=DXGK_PRESENT_SOURCE_INDEX;
+        r.pDmaBuffer=a->pDmaBuffer;r.DmaSize=a->DmaSize;
+        r.pDmaBufferPrivateData=a->pDmaBufferPrivateData;
+        r.DmaBufferPrivateDataSize=a->DmaBufferPrivateDataSize;
+        r.DmaBufferSegmentId=a->DmaBufferSegmentId;
+        r.pAllocationList=a->pAllocationList;r.AllocationListSize=DXGK_PRESENT_SOURCE_INDEX+1;
+        r.pPatchLocationListOut=patches;r.PatchLocationListOutSize=RTL_NUMBER_OF(patches);
+        status=prepare_packet(handle,&r,TRUE,FALSE);
+        if(NT_SUCCESS(status)){
+            a->pDmaBuffer=r.pDmaBuffer;a->pDmaBufferPrivateData=r.pDmaBufferPrivateData;
+        }
+        return status;
+    }
+#endif
     if(a->Flags.Value!=1u&&a->Flags.Value!=2u)return STATUS_NOT_SUPPORTED;
     copy=a->Flags.Blt?TRUE:FALSE;
     d=a->DstRect;
@@ -1235,9 +1340,25 @@ NTSTATUS APIENTRY J250RenderPatch(CONST HANDLE handle,CONST DXGKARG_PATCH *args)
     ULONG i,seen[4]={0},*dma;
     NTSTATUS status=STATUS_SUCCESS;
     KIRQL old;
+#ifdef J250_WP81_RENDER
+    /* Synchronous aperture updates leave no DMA or relocations to patch.
+     * VidMm can still request an ordered fence for this empty buffer. */
+    if(args&&args->Flags.Value==1u&&KeGetCurrentIrql()==PASSIVE_LEVEL&&adapter_valid(a)&&
+       !args->EngineOrdinal&&!args->DmaBufferSegmentId&&!args->AllocationListSize&&
+       !args->PatchLocationListSubmissionStart&&!args->PatchLocationListSubmissionLength&&
+       !args->DmaBufferSubmissionStartOffset&&!args->DmaBufferSubmissionEndOffset&&
+       !args->DmaBufferPrivateDataSubmissionStartOffset&&!args->DmaBufferPrivateDataSubmissionEndOffset)
+        return STATUS_SUCCESS;
+#endif
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL||!adapter_valid(a)||!args||
-       args->DmaBufferSegmentId||args->EngineOrdinal||(args->Flags.Value&~8u)||
-       !args->pDmaBuffer||!args->pAllocationList||!args->pPatchLocationList||
+       args->DmaBufferSegmentId||args->EngineOrdinal||
+#ifdef J250_WP81_RENDER
+       (args->Flags.Value&~14u)||(args->Flags.RedirectedPresent&&!args->Flags.Present)||
+       (!args->Flags.Present&&(!args->pAllocationList||!args->pPatchLocationList))||
+#else
+       (args->Flags.Value&~8u)||!args->pAllocationList||!args->pPatchLocationList||
+#endif
+       !args->pDmaBuffer||
        args->AllocationListSize>DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT||
        args->DmaBufferSubmissionStartOffset||args->DmaBufferSubmissionEndOffset>args->DmaBufferSize||
        args->DmaBufferPrivateDataSubmissionStartOffset||
@@ -1253,7 +1374,12 @@ NTSTATUS APIENTRY J250RenderPatch(CONST HANDLE handle,CONST DXGKARG_PATCH *args)
        (p->State!=PACKET_PREPARED&&p->State!=PACKET_PREEMPTED)||
        args->DmaBufferSubmissionEndOffset!=p->DmaBytes||
        args->DmaBufferPrivateDataSubmissionEndOffset!=p->PrivateBytes||
+#ifdef J250_WP81_RENDER
+       p->Present!=args->Flags.Present||
+       args->PatchLocationListSubmissionLength!=(p->Present?0u:p->BindingCount)){
+#else
        args->PatchLocationListSubmissionLength!=p->BindingCount){
+#endif
         KeReleaseSpinLock(&a->RenderLock,old);unlock_adapter(a);return STATUS_INVALID_PARAMETER;
     }
     p->State=PACKET_PATCHING;p->Patched=FALSE;
@@ -1262,6 +1388,17 @@ NTSTATUS APIENTRY J250RenderPatch(CONST HANDLE handle,CONST DXGKARG_PATCH *args)
     if(((ULONG_PTR)dma&3u)||dma[0]!=RENDER_DMA_MAGIC||dma[1]!=p->Token||
        dma[2]!=p->Epoch||dma[3]!=p->BindingCount){status=STATUS_INVALID_PARAMETER;goto done;}
     for(i=0;i<p->BindingCount;++i){
+#ifdef J250_WP81_RENDER
+        if(p->Present){
+            J250_KMD_PACKET_BINDING *binding=&p->Payload->Binding[i];
+            ULONG index=binding->AllocationIndex;
+            const DXGK_ALLOCATIONLIST *entry=args->pAllocationList&&index<args->AllocationListSize?
+                &args->pAllocationList[index]:&p->Payload->CapturedAllocations[index];
+            status=binding_address(binding,entry,FALSE);
+            if(!NT_SUCCESS(status))goto done;
+            continue;
+        }
+#endif
         const D3DDDI_PATCHLOCATIONLIST *patch=&args->pPatchLocationList[args->PatchLocationListSubmissionStart+i];
         ULONG slot=patch->SlotId;
         if(slot>=p->BindingCount||patch->Reserved||patch->DriverId!=RENDER_PATCH_ID||
@@ -1297,7 +1434,7 @@ static NTSTATUS submit_context_switch(J250_RENDER_KMD_ADAPTER *a,
     J250_KMD_RENDER_PACKET *p=NULL;
     ULONG i,slot,generation;
     KIRQL old;
-    if((args->Flags.Value&~0x49u)||!args->Flags.ContextSwitch||
+    if((args->Flags.Value&~0x49u)||
        args->DmaBufferSubmissionStartOffset!=args->DmaBufferSubmissionEndOffset||
        args->DmaBufferSubmissionEndOffset>args->DmaBufferSize||
        args->DmaBufferPrivateDataSubmissionStartOffset!=args->DmaBufferPrivateDataSubmissionEndOffset||
@@ -1344,15 +1481,31 @@ NTSTATUS APIENTRY J250RenderSubmitCommand(CONST HANDLE handle,CONST DXGKARG_SUBM
     if(KeGetCurrentIrql()!=DISPATCH_LEVEL||!adapter_valid(a)||!args||
        args->EngineOrdinal||args->NodeOrdinal)return STATUS_INVALID_PARAMETER;
     if(args->Flags.ContextSwitch)return submit_context_switch(a,args);
+#ifdef J250_WP81_RENDER
+    if(args->Flags.Value==1u&&!args->DmaBufferSegmentId&&
+       !args->DmaBufferSubmissionStartOffset&&!args->DmaBufferPrivateDataSubmissionStartOffset)
+        return submit_context_switch(a,args);
+#endif
     if(args->DmaBufferSegmentId||
-       (args->Flags.Value&~14u)||(args->Flags.RedirectedPresent&&!args->Flags.Present)||args->DmaBufferSubmissionStartOffset||
+#ifdef J250_WP81_RENDER
+       (args->Flags.Value&~62u)||(args->Flags.FlipWithNoWait&&!args->Flags.Flip)||
+#else
+       (args->Flags.Value&~14u)||
+#endif
+       (args->Flags.RedirectedPresent&&!args->Flags.Present)||args->DmaBufferSubmissionStartOffset||
        args->DmaBufferSubmissionEndOffset>args->DmaBufferSize||
        args->DmaBufferPrivateDataSubmissionStartOffset)return STATUS_INVALID_PARAMETER;
     privateData=private_span(args->pDmaBufferPrivateData,args->DmaBufferPrivateDataSize,
         args->DmaBufferPrivateDataSubmissionStartOffset,args->DmaBufferPrivateDataSubmissionEndOffset);
     if(!privateData)return STATUS_INVALID_PARAMETER;
     KeAcquireSpinLock(&a->RenderLock,&old);p=packet_lookup_locked(a,privateData->Token);
-    if(!p||p->Present!=args->Flags.Present||!packet_private_valid(privateData,p)||(HANDLE)p->Context!=args->hContext||
+    if(!p||!packet_private_valid(privateData,p)||(HANDLE)p->Context!=args->hContext||
+#ifdef J250_WP81_RENDER
+       p->Present!=(args->Flags.Present||args->Flags.Flip)||
+       (args->Flags.Flip&&p->Payload->Job.command[0].word[0]!=J250_KMD_FLIP)||
+#else
+       p->Present!=args->Flags.Present||
+#endif
        (p->State!=PACKET_PREPARED&&p->State!=PACKET_PREEMPTED)||!p->Patched||
        args->DmaBufferSubmissionEndOffset!=p->DmaBytes||
        args->DmaBufferPrivateDataSubmissionEndOffset!=p->PrivateBytes||
@@ -1450,6 +1603,34 @@ static NTSTATUS notify_scheduler(J250_RENDER_KMD_ADAPTER *a,DXGK_INTERRUPT_TYPE 
     return STATUS_SUCCESS;
 }
 
+#if defined(J250_WP81_RENDER) || defined(J250_TEST_TILE_PAIR)
+/* Only pair two complete single-draw packets already owned by this queue.
+ * The only write is the color target. The backend checks live scanout
+ * under its mutex; primary-capable back buffers are not necessarily live. */
+static const struct j250_render_job *tile_candidate(const J250_KMD_RENDER_PACKET *p)
+{
+    if(p->Present||p->NullRendering||p->ContextSwitch||!p->Payload)return NULL;
+    const struct j250_render_job *j=&p->Payload->Job;
+    const uint32_t *s=j->command[0].word;
+    if(j->command_count<2||s[0]!=J250_RENDER_CUSTOM_STATE||s[3]||s[7]==s[2]||
+       !(s[15]&3u)||(s[15]&3u)==3u||
+       j->command[j->command_count-1].word[0]!=J250_RENDER_CUSTOM_DRAW)return NULL;
+    for(ULONG i=1;i+1<j->command_count;i++){
+        const uint32_t *w=j->command[i].word;
+        if(w[0]<J250_RENDER_CUSTOM_CONSTANTS||w[0]>J250_RENDER_CUSTOM_RASTER||
+           (w[0]==J250_RENDER_CUSTOM_TEXTURE&&w[3]==s[2]))return NULL;
+    }
+    return j;
+}
+static BOOLEAN overlapping_draws(const struct j250_render_job *a,const struct j250_render_job *b)
+{
+    if(!(a->command[0].word[15]&32u)||!(b->command[0].word[15]&32u))return TRUE;
+    const uint32_t *x=a->command[a->command_count-1].word,*y=b->command[b->command_count-1].word;
+    return (x[4]&65535u)<(y[5]&65535u)&&(y[4]&65535u)<(x[5]&65535u)&&
+           (x[4]>>16)<(y[5]>>16)&&(y[4]>>16)<(x[5]>>16);
+}
+#endif
+
 NTSTATUS J250RenderKmdDequeue(J250_RENDER_KMD_ADAPTER *a,J250_KMD_RENDER_WORK *work)
 {
     J250_KMD_RENDER_PACKET *p;
@@ -1465,6 +1646,8 @@ NTSTATUS J250RenderKmdDequeue(J250_RENDER_KMD_ADAPTER *a,J250_KMD_RENDER_WORK *w
     if(a->ActivePacket){KeReleaseSpinLock(&a->RenderLock,old);unlock_adapter(a);return STATUS_DEVICE_BUSY;}
     if(a->PreemptPending){
         preemption=a->PreemptionFence;completed=a->LastCompleted;
+        /* Preemption reports LastCompletedFenceId itself. */
+        a->PairPending=FALSE;
         while(!IsListEmpty(&a->RenderQueue)){
             p=CONTAINING_RECORD(RemoveHeadList(&a->RenderQueue),J250_KMD_RENDER_PACKET,QueueLink);
             if(p->ContextSwitch){
@@ -1492,6 +1675,28 @@ NTSTATUS J250RenderKmdDequeue(J250_RENDER_KMD_ADAPTER *a,J250_KMD_RENDER_WORK *w
     if(!p->ContextSwitch){
         work->ContextId=p->Context->Identifier;work->RuntimeDevice=p->Context->Device->RuntimeHandle;
         work->Job=&p->Payload->Job;
+#if defined(J250_WP81_RENDER) || defined(J250_TEST_TILE_PAIR)
+        if(work->Job->command[0].word[0]==J250_RENDER_CUSTOM_STATE){
+            work->TileFlags=1u;
+            if(p->Payload->Binding[0].Open->Allocation->Primary)work->TileFlags|=2u;
+            if(tile_candidate(p))work->TileFlags|=4u;
+        }
+        if(!IsListEmpty(&a->RenderQueue)&&(work->TileFlags&4u)){
+            work->TileFlags|=8u;
+            J250_KMD_RENDER_PACKET *q=CONTAINING_RECORD(a->RenderQueue.Flink,J250_KMD_RENDER_PACKET,QueueLink);
+            const struct j250_render_job *j=work->Job,*k=tile_candidate(q);
+            if(k)work->TileFlags|=16u;
+            if(k&&j->command[0].word[2]==k->command[0].word[2])work->TileFlags|=32u;
+            if(k&&q->Context==p->Context&&q->Epoch==p->Epoch&&q->Fence==p->Fence+1u&&
+               j->command[0].word[2]==k->command[0].word[2]&&
+               overlapping_draws(j,k)){
+                RemoveEntryList(&q->QueueLink);
+                q->State=PACKET_ACTIVE;a->ActiveSecond=q;
+                for(i=0;i<q->BindingCount;++i)++q->Payload->Binding[i].Open->Allocation->Executing;
+                work->SecondToken=q->Token;work->SecondJob=k;
+            }
+        }
+#endif
     }
     KeReleaseSpinLock(&a->RenderLock,old);unlock_adapter(a);return STATUS_SUCCESS;
 }
@@ -1507,7 +1712,7 @@ NTSTATUS J250RenderKmdGetAllocationSnapshot(J250_RENDER_KMD_ADAPTER *a,ULONG pac
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL||!adapter_valid(a)||!out)return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(out,sizeof(*out));lock_adapter(a);KeAcquireSpinLock(&a->RenderLock,&old);
     p=packet_lookup_locked(a,packetToken);
-    if(!p||p!=a->ActivePacket||p->State!=PACKET_ACTIVE||a->RenderState!=RENDER_RUNNING){
+    if(!p||(p!=a->ActivePacket&&p!=a->ActiveSecond)||p->State!=PACKET_ACTIVE||a->RenderState!=RENDER_RUNNING){
         KeReleaseSpinLock(&a->RenderLock,old);unlock_adapter(a);return STATUS_DEVICE_NOT_READY;
     }
     KeReleaseSpinLock(&a->RenderLock,old);
@@ -1520,6 +1725,10 @@ NTSTATUS J250RenderKmdGetAllocationSnapshot(J250_RENDER_KMD_ADAPTER *a,ULONG pac
         unlock_adapter(a);return STATUS_DEVICE_NOT_READY;
     }
     out->CoreHandle=coreHandle;out->GpuAddress=p->Payload->Binding[i].GpuAddress;
+    /* Different allocation-list entries can alias one core resource. */
+    for(;i<p->BindingCount;++i)
+        if(p->Payload->Binding[i].Open->Allocation==allocation)
+            out->WriteAccess|=p->Payload->Binding[i].WriteAccess;
     out->ByteLength=r->allocation_bytes;out->ResidentPageCount=allocation->ResidentPageCount;
     out->RuntimeDevice=p->Context->Device->RuntimeHandle;out->AddressSpace=allocation->AddressSpace;
     out->PhysicalPages=allocation->PhysicalPages;out->Description=r->desc;
@@ -1531,10 +1740,16 @@ NTSTATUS J250RenderKmdGetAllocationSnapshot(J250_RENDER_KMD_ADAPTER *a,ULONG pac
 NTSTATUS J250RenderKmdComplete(J250_RENDER_KMD_ADAPTER *a,ULONG token,ULONG epoch,NTSTATUS backendResult)
 {
     J250_KMD_RENDER_PACKET *p;
+    BOOLEAN pair=FALSE;
     KIRQL old;
     ULONG i,fence;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL||!adapter_valid(a))return STATUS_INVALID_PARAMETER;
-    lock_adapter(a);KeAcquireSpinLock(&a->RenderLock,&old);
+#ifdef J250_WP81_TIMING
+    JP_RUN(a->RenderOps.Profile,JP_ADAPTER,lock_adapter(a));
+#else
+    lock_adapter(a);
+#endif
+    KeAcquireSpinLock(&a->RenderLock,&old);
     p=packet_lookup_locked(a,token);
     if(!p||p!=a->ActivePacket||p->State!=PACKET_ACTIVE||p->Epoch!=epoch){
         KeReleaseSpinLock(&a->RenderLock,old);unlock_adapter(a);return STATUS_INVALID_PARAMETER;
@@ -1547,18 +1762,46 @@ NTSTATUS J250RenderKmdComplete(J250_RENDER_KMD_ADAPTER *a,ULONG token,ULONG epoc
     }
     fence=p->Fence;
     if(!NT_SUCCESS(backendResult)){
+        BOOLEAN pending=a->PairPending;
+        a->PairPending=FALSE;
         a->RenderState=RENDER_FAULTED;
         KeReleaseSpinLock(&a->RenderLock,old);unlock_adapter(a);
+        if(pending)(void)notify_scheduler(a,DXGK_INTERRUPT_DMA_COMPLETED,a->LastCompleted,STATUS_SUCCESS,a->LastCompleted);
         (void)notify_scheduler(a,DXGK_INTERRUPT_DMA_FAULTED,fence,backendResult,a->LastCompleted);
         return backendResult;
     }
     /* This value is advanced only for an actual successful backend result.
      * Aborted/preempted/reset work never takes this path. */
+    J250_KMD_RENDER_PACKET *q=a->ActiveSecond;
+    if(q){
+        fence=q->Fence;a->ActiveSecond=NULL;
+        a->Packet[(q->Token&RENDER_TOKEN_INDEX_MASK)-1u]=NULL;--a->PacketCount;
+        for(i=0;i<q->BindingCount;++i)--q->Payload->Binding[i].Open->Allocation->Executing;
+    }
     a->LastCompleted=fence;a->HaveCompleted=TRUE;a->ActivePacket=NULL;
+    /* A cumulative DMA fence can cover two adjacent draws. Never wait for
+     * a future submission or defer a flip, barrier, null job or preemption. */
+    if(!q&&!a->PairPending&&!p->Present&&!p->NullRendering&&!p->ContextSwitch&&
+       !a->PreemptPending&&!IsListEmpty(&a->RenderQueue)){
+        J250_KMD_RENDER_PACKET *next=CONTAINING_RECORD(a->RenderQueue.Flink,J250_KMD_RENDER_PACKET,QueueLink);
+        pair=next->Context==p->Context&&next->Epoch==p->Epoch&&next->Fence==fence+1u&&
+             !next->Present&&!next->NullRendering&&!next->ContextSwitch;
+    }
+    a->PairPending=pair;
     a->Packet[(p->Token&RENDER_TOKEN_INDEX_MASK)-1u]=NULL;--a->PacketCount;
     for(i=0;i<p->BindingCount;++i)--p->Payload->Binding[i].Open->Allocation->Executing;
     KeReleaseSpinLock(&a->RenderLock,old);
+    if(q)packet_release_passive(a,q);
+#ifdef J250_WP81_TIMING
+    JP_RUN(a->RenderOps.Profile,JP_RELEASE,packet_release_passive(a,p));
+    unlock_adapter(a);
+#else
     packet_release_passive(a,p);unlock_adapter(a);
+#endif
+    if(pair)return STATUS_SUCCESS;
+#ifdef J250_WP81_TIMING
+    JP_SCOPE(notify,a->RenderOps.Profile,JP_NOTIFY);
+#endif
     return notify_scheduler(a,DXGK_INTERRUPT_DMA_COMPLETED,fence,STATUS_SUCCESS,fence);
 }
 
@@ -1627,7 +1870,7 @@ NTSTATUS APIENTRY J250RenderResetFromTimeout(CONST HANDLE handle)
             for(j=0;j<p->BindingCount;++j)--p->Payload->Binding[j].Open->Allocation->Executing;
         retired[count++]=p;a->Packet[i]=NULL;
     }
-    a->PacketCount=0u;a->ActivePacket=NULL;InitializeListHead(&a->RenderQueue);
+    a->PacketCount=0u;a->ActivePacket=a->ActiveSecond=NULL;InitializeListHead(&a->RenderQueue);
     /* WDDM adapter-wide TDR retires the last submitted fence even though its
      * commands were aborted. This is the documented reset fence convention,
      * not GPU execution: no DMA_COMPLETED interrupt is emitted for that work.
@@ -1638,6 +1881,7 @@ NTSTATUS APIENTRY J250RenderResetFromTimeout(CONST HANDLE handle)
     if(a->HaveIssued){a->LastCompleted=a->LastIssued;a->HaveCompleted=TRUE;
         a->LastReported=a->LastCompleted;a->HaveReported=TRUE;}
     a->LastSubmitted=a->LastCompleted;a->HaveSubmitted=a->HaveCompleted;a->PreemptPending=FALSE;
+    a->PairPending=FALSE;
     if(a->RenderEpoch!=MAXULONG)++a->RenderEpoch;
     a->RenderState=RENDER_STOPPED;KeReleaseSpinLock(&a->RenderLock,old);
     for(i=0;i<count;++i)packet_release_passive(a,retired[i]);

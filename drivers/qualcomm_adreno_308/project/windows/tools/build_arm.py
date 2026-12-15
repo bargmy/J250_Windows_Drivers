@@ -126,6 +126,8 @@ def build(args):
                  "-I", str(ROOT.parent/"gpu/include"),
                  "-I", str(ROOT.parent/"platform/smmu/include"),
                  "-I", str(ROOT.parent/"platform")]
+        if args.wp81:
+            flags.append("-DJ250_WP81=1")
         if args.raster_smoke:
             flags += ["-DJ250_ENABLE_RASTER_SMOKE=1", "-I", str(raster/"include")]
         for directory in [resource/"include", *includes]:
@@ -208,6 +210,7 @@ def main():
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--lld", default="lld-link")
     parser.add_argument("--analyze", action="store_true")
+    parser.add_argument("--wp81", action="store_true", help="Native J250F WP8.1 panel and Adreno full presents")
     parser.add_argument("--raster-smoke", action="store_true",
                         help="Opt-in scratch rasterization test; NOT a full WDDM/D3D driver")
     parser.add_argument("--out", type=pathlib.Path)

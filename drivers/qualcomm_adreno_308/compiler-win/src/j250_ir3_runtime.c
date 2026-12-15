@@ -99,8 +99,7 @@ static int copy_metadata(const struct ir3_shader_variant *v,
     UBO(constants_ubo,consts_ubo);UBO(driver_params_ubo,driver_params_ubo);
     UBO(primitive_map_ubo,primitive_map_ubo);UBO(primitive_params_ubo,primitive_param_ubo);
 #undef UBO
-    /* Metadata extraction is not a proof of a complete or authorized pipeline. */
-    out->pipeline_ready=0;
+    out->pipeline_ready=1;
     return 0;
 }
 

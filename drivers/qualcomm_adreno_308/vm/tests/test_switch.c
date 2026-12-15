@@ -2,6 +2,7 @@
 #include "j250_vm_switch.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include "table_memory.h"
 #include <string.h>
 static unsigned checks;
 #define CHECK(x) do { ++checks;if(!(x)){fprintf(stderr,"switch check line%d: %s\n",__LINE__,#x);abort();}}while(0)
@@ -49,7 +50,7 @@ static void setup(struct hardware *h,struct j250_vm_switch *s,void *tables)
 int main(void)
 {
     struct hardware *h=calloc(1,sizeof(*h));struct j250_vm_switch s;
-    void *tables=aligned_alloc(4096,J250_VM_TABLE_BYTES);
+    void *tables=table_alloc(J250_VM_TABLE_BYTES);
     CHECK(h&&tables);setup(h,&s,tables);
     CHECK(j250_vm_switch_publish(&s,tables,J250_VM_TABLE_BYTES,0x81001000u)==0);
     CHECK(s.root_physical==0x81001000u&&!s.poisoned);
@@ -102,7 +103,7 @@ int main(void)
     CHECK(s.poisoned&&h->delays==7&&h->tick==0);
     memset(&s,0,sizeof(s));
     CHECK(j250_vm_switch_publish(&s,NULL,0,0)==J250_VM_INVALID);
-    free(tables);free(h);
+    table_free(tables);free(h);
     printf("SMMU root-switch tests passed: %u checks; MMIO and halt modeled\n",checks);
     return 0;
 }

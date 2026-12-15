@@ -17,7 +17,7 @@ def main():
     out.mkdir(exist_ok=True)
     sources = [ROOT/'src/j250_vm.c', ROOT/'tests/test_vm.c']
     switch_sources = [ROOT/'src/j250_vm_switch.c', ROOT/'tests/test_switch.c']
-    inputs = sources + switch_sources + sorted((ROOT/'include').glob('*.h')) + [Path(__file__)]
+    inputs = sources + switch_sources + sorted((ROOT/'include').glob('*.h')) + [Path(__file__), ROOT/'tests/table_memory.h']
     hashes = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     cmd = [args.cc, '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
            '-fsanitize=address,undefined', '-fno-omit-frame-pointer',

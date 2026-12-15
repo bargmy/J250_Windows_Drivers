@@ -32,7 +32,7 @@ static void write32(void *context,uint32_t offset,uint32_t value)
     p->regs[reg]=value;
     if(reg!=0x1c5)return;
     ++p->submissions;p->now+=p->tile_time;
-    uint32_t at=p->read_pointer;
+    uint32_t at=p->read_pointer,drains=0,tiles=0;
     while(at!=value){
         assert(at<J250_GPU_RING_DWORDS);
         uint32_t header=p->ring[at++],type=header>>30,n=((header>>16)&0x3fff)+1u;
@@ -49,11 +49,18 @@ static void write32(void *context,uint32_t offset,uint32_t value)
                 uint32_t blend=p->regs[0x20c4]&0x38u;
                 if((mode&0x80u) && blend)++p->bypass_blends;
                 if((p->ring[at+1]&63u)==8u){
-                    if((mode>>8&7u)==2u)++p->resolves;
-                    else {assert(!(control&0x2000u));++p->restores;}
+                    assert((mode>>8&7u)==2u);++p->resolves;++tiles;
+                }else if((p->ring[at+1]&63u)==6u && p->ring[at+2]==4u){
+                    assert(p->regs[0x2247]==p->gpu.config.shader_gpu+0x1600u+
+                           tiles*256u);
+                    assert(control&0x2000u);++p->restores;
                 }
             }else if(op==0x46 && n==3){
                 assert(p->ring[at]==4 && p->ring[at+1]==p->gpu.config.fence_gpu);
+                if(tiles){
+                    assert(++drains==tiles);
+                    assert(p->ring[at+2]==(at+n+2==value?p->gpu.next_fence:0u));
+                }
                 if(!p->lose_fence_after || p->submissions<p->lose_fence_after)
                     p->fence=p->ring[at+2];
             }else if(op==0x10){
@@ -62,6 +69,7 @@ static void write32(void *context,uint32_t offset,uint32_t value)
         }
         at+=n;if(at==J250_GPU_RING_DWORDS)at=0;
     }
+    assert(drains==tiles);
     p->read_pointer=value;
 }
 static void barrier(void *context){(void)context;}
@@ -96,12 +104,57 @@ static struct j250_gpu_raster reset_model(void)
 int main(void)
 {
     struct j250_gpu_raster r=reset_model();
+#if J250_GPU_TILE_BATCH > 1
+    {
+        struct j250_a3xx_textured_draw first={0};
+        struct j250_a3xx_draw *d=&first.draw;
+        d->custom_shaders=1;d->blend=1;
+        d->width=513;d->height=259;d->pitch=2176;
+        d->target_address=0x20000000;d->target_bytes=2176*259;
+        d->vertex_address=0x12000000;d->vertex_bytes=96;d->vertex_count=3;
+        d->vs_address=0x12000100;d->vs_bytes=64;
+        d->fs_address=0x12000200;d->fs_bytes=96;
+        d->regions[0]=(struct j250_a3xx_raster_region){0x20000000,2176*259,3};
+        d->regions[1]=(struct j250_a3xx_raster_region){0x12000000,4096,1};
+        d->region_count=2;
+        d->vs_meta=(struct j250_a3xx_shader_meta){4u,4u,0u,2u,0u,8u,0u,{252u,252u,252u,252u},252u,252u,252u,1u,{4u,252u,252u,252u},{15u},{8u,8u,8u,8u},{0u},0u};
+        d->fs_meta=(struct j250_a3xx_shader_meta){3u,2u,0u,1u,0u,4u,252u,{0u,252u,252u,252u},252u,4u,252u,0u,{0u},{0u},{0u},{0u},0u};
+        struct j250_a3xx_gmem_draw next={0};
+        next.scene=first;next.scene.draw.blend=2;
+        next.scene.draw.vertex_address+=128;
+        assert(j250_gpu_custom_pair(&m.gpu,&first,0,&next,10000)==J250_GPU_OK);
+        assert(m.restores==9&&m.resolves==9&&m.draws==36&&m.fence==m.gpu.completed_fence);
+        /* Cross one row with one column: five live bins, one shared.
+         * The first bin has only one scene, the middle needs both. */
+        r=reset_model();next.scene=first;
+        d->clip=1;d->top=128;d->bottom=255;d->right=512;
+        next.scene.draw.clip=1;next.scene.draw.left=256;next.scene.draw.right=511;
+        next.scene.draw.bottom=258;
+        assert(j250_gpu_custom_pair(&m.gpu,&first,0,&next,10000)==J250_GPU_OK);
+        assert(m.restores==5&&m.resolves==5&&m.draws==16&&m.fence==m.gpu.completed_fence);
+        r=reset_model();next.scene=first;next.scene.draw.regions[1].address+=4096;
+        assert(j250_gpu_custom_pair(&m.gpu,&first,0,&next,10000)==J250_GPU_INVALID&&!m.submissions);
+        r=reset_model();
+    }
+#endif
+    {
+        struct j250_gpu_copy op={0};
+        op.source_gpu=0x20000000;op.destination_gpu=0x20010000;
+        op.source_pitch=2176;op.destination_pitch=2160;
+        op.width=512;op.height=8;op.destination_bpp=4;
+        assert(j250_gpu_transfer_raw32(&m.gpu,&op,0,0,10000)==J250_GPU_OK);
+        assert(m.regs[0x220b]==128&&m.regs[0x22e3]==m.gpu.config.shader_gpu+1536);
+        op.source_gpu+=2048;op.destination_gpu+=2048;op.width=28;
+        assert(j250_gpu_transfer_raw32(&m.gpu,&op,0,0,10000)==J250_GPU_OK);
+        assert(m.regs[0x220b]==28&&m.regs[0x22e3]==m.gpu.config.shader_gpu);
+        r=reset_model();
+    }
     assert(j250_gpu_raster_triangle(&m.gpu,&r,10000)==J250_GPU_OK);
-    assert(m.submissions==9 && m.draws==27 && m.restores==9 && m.resolves==9);
+    assert(m.submissions==9/J250_GPU_TILE_BATCH && m.draws==27 && m.restores==9 && m.resolves==9);
     assert(!m.bypass_blends && !m.gpu.submitted && m.gpu.state==J250_GPU_READY);
-    assert(m.gpu.completed_fence==9 && m.fence==9);
+    assert(m.gpu.completed_fence==m.submissions && m.fence==m.submissions);
     /* Nine tiles force ring wrap; compute shaders in the first4KiB survive. */
-    assert(m.gpu.write_pointer<2000);
+    assert(m.gpu.write_pointer<2000*J250_GPU_TILE_BATCH);
     for(unsigned i=0;i<1024;i++)assert(m.shader[i]==0xa5a5a5a5);
 
     r=reset_model();r.blend=2;r.color_layout=2;r.clip=1;
@@ -111,6 +164,12 @@ int main(void)
     assert(j250_gpu_raster_texture(&m.gpu,&r,&tex,10000)==J250_GPU_OK);
     assert(m.submissions==1 && m.restores==1 && m.resolves==1 && !m.bypass_blends);
 
+    r=reset_model();r.clip=1;r.left=241;r.right=289;r.top=116;r.bottom=152;
+    assert(j250_gpu_raster_triangle(&m.gpu,&r,10000)==J250_GPU_OK);
+    assert(m.restores==1&&m.resolves==1&&m.submissions==1);
+    r=reset_model();r.clip=1;r.left=33;r.right=480;r.top=34;r.bottom=241;
+    assert(j250_gpu_raster_triangle(&m.gpu,&r,10000)==J250_GPU_OK);
+    assert(m.restores==4&&m.resolves==4);
     r=reset_model();r.blend=0;
     assert(j250_gpu_raster_triangle(&m.gpu,&r,10000)==J250_GPU_OK);
     assert(m.submissions==1 && m.draws==1 && !m.restores && !m.resolves);
@@ -123,7 +182,7 @@ int main(void)
     assert(j250_gpu_raster_triangle(&m.gpu,&r,10000)==J250_GPU_UNSUPPORTED && !m.submissions);
     r=reset_model();m.gpu.config.regions[0].access=2;
     assert(j250_gpu_raster_triangle(&m.gpu,&r,10000)==J250_GPU_INVALID && !m.submissions);
-    r=reset_model();r.blend=3;
+    r=reset_model();r.blend=4;
     assert(j250_gpu_raster_triangle(&m.gpu,&r,10000)==J250_GPU_INVALID && !m.submissions);
     r=reset_model();m.gpu.config.private_gpu=m.gpu.config.shader_gpu;
     assert(j250_gpu_raster_triangle(&m.gpu,&r,10000)==J250_GPU_INVALID && !m.submissions);
@@ -147,6 +206,34 @@ int main(void)
     assert(j250_gpu_raster_triangle(&m.gpu,&r,1000)==J250_GPU_TIMEOUT);
     assert(m.submissions==2 && m.gpu.completed_fence==2 && m.gpu.state==J250_GPU_FAULT);
     assert(!m.gpu.submitted && !m.gpu.dma_quiesced);
+    /* Custom IR3 shader draw through j250_gpu_custom_draw + unauthorized VA rejection */
+    {
+        struct j250_a3xx_textured_draw full = {0};
+        struct j250_a3xx_draw *dr = &full.draw;
+        (void)reset_model();
+        dr->target_address = 0x20000000u; dr->target_bytes = 256u * 1024u;
+        dr->width = 256u; dr->height = 256u; dr->pitch = 1024u;
+        dr->color_layout = J250_A3XX_BGRA8;
+        dr->vertex_address = 0x12000000u; dr->vertex_bytes = 96u; dr->vertex_count = 3u; dr->vertex_stride = 32u;
+        dr->vs_address = 0x21000000u; dr->vs_bytes = 64u;
+        dr->fs_address = 0x21000400u; dr->fs_bytes = 128u;
+        dr->custom_shaders = 1u;
+        dr->vs_meta = (struct j250_a3xx_shader_meta){2u, 3u, 0u, 1u, 0u, 4u, 0u, {252u,252u,252u,252u}, 252u, 252u, 252u, 1u, {4u,252u,252u,252u}, {15u,0u,0u,0u}, {8u,8u,8u,8u}, {0u}, 0u};
+        dr->fs_meta = (struct j250_a3xx_shader_meta){3u, 2u, 0u, 1u, 0u, 4u, 252u, {0u,252u,252u,252u}, 252u, 4u, 252u, 0u, {0u}, {0u}, {0u}, {0u}, 0u};
+        dr->regions[0] = (struct j250_a3xx_raster_region){0x20000000u, 0x100000u, 2u};
+        dr->regions[1] = (struct j250_a3xx_raster_region){0x12000000u, 4096u, 1u};
+        dr->regions[2] = (struct j250_a3xx_raster_region){0x21000000u, 4096u, 1u};
+        dr->region_count = 3u;
+        assert(j250_gpu_custom_draw(&m.gpu, &full, 0, 10000) == J250_GPU_OK);
+        assert(m.submissions == 1 && m.draws == 1);
+        /* Unauthorized VA outside configured SMMU regions must fail with 0 submissions */
+        dr->vs_address = 0x40000000u;
+        dr->regions[3] = (struct j250_a3xx_raster_region){0x40000000u, 64u, 1u};
+        dr->region_count = 4u;
+        m.submissions = 0;
+        assert(j250_gpu_custom_draw(&m.gpu, &full, 0, 10000) == J250_GPU_INVALID && m.submissions == 0);
+    }
+
     puts("PASS: native GMEM submission model, nine-tile ring wrap, clipping, immutable upload lifetime, preflight rejection, fault/fence/idle stop and shared deadline. No GPU execution.");
     return 0;
 }

@@ -4,13 +4,69 @@
 #include "j250_triangles.h"
 #include "j250_native_clip.h"
 #define J250_MAX_BUFFER_BYTES (16u*1024u*1024u)
+#ifdef J250_WP81_TRACE
+/* Keep the callback paired with its own runtime handle until CloseAdapter. */
+typedef struct { volatile LONG used; HANDLE rt; PFND3DDDI_QUERYADAPTERINFOCB query; } TraceAdapter;
+static TraceAdapter adapters[64];
+static TraceAdapter *traceAdapter(D3D10DDI_HADAPTER h)
+{
+    for(UINT i=0;i<64;i++)
+        if(h.pDrvPrivate==&adapters[i] && adapters[i].used)return &adapters[i];
+    return NULL;
+}
+static void traceBit(D3D10DDI_HADAPTER h,UINT step)
+{
+    TraceAdapter *t=traceAdapter(h);
+    if(t && step<32){
+        UINT reply[48]={0};
+        D3DDDICB_QUERYADAPTERINFO q={0};
+        q.pPrivateDriverData=reply;
+        q.PrivateDriverDataSize=(16+step)*sizeof(UINT);
+        (void)t->query(t->rt,&q);
+    }
+}
+#if defined(J250_TRACE_ALLOC) || defined(J250_TRACE_FRAME)
+#define traceStep(h,s) ((void)0)
+#else
+#define traceStep traceBit
+#endif
+#define VALID_ADAPTER(h) (traceAdapter(h)!=NULL)
+#else
 static const UINT adapterTag=J250_RENDER_ADAPTER_MAGIC;
+#define VALID_ADAPTER(h) ((h).pDrvPrivate==&adapterTag)
+#define traceStep(h,s) ((void)0)
+#endif
+#ifdef J250_WP81_TRACE
+static __declspec(noinline) void failAt(Device *d,HRESULT status,UINT line)
+{
+    if(!d->firstErrorLine){
+        d->firstErrorLine=line;
+#ifdef J250_TRACE_FRAME
+        traceBit(d->traceHandle,31);
+        traceBit(d->traceHandle,line&4096u?29:28);
+        for(UINT i=0;i<12;i++)traceBit(d->traceHandle,i+((line&(1u<<i))?0:12));
+        traceBit(d->traceHandle,status==E_INVALIDARG?24:status==E_NOTIMPL?25:status==E_OUTOFMEMORY?26:27);
+#endif
+        for(UINT i=0;i<12;i++)if(line&(1u<<i))traceStep(d->traceHandle,17+i);
+    }
+    d->error(d->layer,status);
+}
+#define fail(d,status) failAt((d),(status),__LINE__|(__INCLUDE_LEVEL__?4096u:0u))
+#else
 static void fail(Device *d,HRESULT status) { d->error(d->layer,status); }
+#endif
+#ifdef J250_TRACE_FRAME
+#define frameStep(d,n) ((void)0)
+#define presentStep(d,n) ((void)0)
+#else
+#define frameStep(d,n) ((void)0)
+#define presentStep(d,n) ((void)0)
+#endif
 static int buffers(Device *d,void *cmd,UINT bytes,D3DDDI_ALLOCATIONLIST *list,UINT entries)
 {
     if (!cmd || !list || bytes<sizeof(Batch) || entries<2 ||
         (((ULONG_PTR)cmd|(ULONG_PTR)list)&3))return 0;
-    d->commands=cmd; d->list=list;d->commandBytes=bytes;
+    d->commands=cmd; d->list=list;d->commandBytes=bytes;d->listEntries=entries;
     return 1;
 }
 static void submitRect(Device *d,Texture *dst,Texture *src,UINT pixel,UINT x,UINT y,UINT dx,UINT dy,UINT wdt,UINT hgt)
@@ -71,7 +127,7 @@ static void APIENTRY copyRegion(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE dest,UINT 
     if(dst&&src&&(dst->isDepth||src->isDepth)){
         if(ds||ss||dx||dy||dz||box||dst==src||!dst->isDepth||!src->isDepth||dst->owner!=d||src->owner!=d||
            dst->mapped||src->mapped||dst->format!=src->format||dst->width!=src->width||dst->height!=src->height){fail(d,E_INVALIDARG);return;}
-        memcpy(dst->buffer,src->buffer,src->byteCount);return;
+        memcpy(dst->buffer,src->buffer,src->byteCount);dst->gpuCurrent=0;return;
     }
     if(dst&&src&&(dst->isBuffer||src->isBuffer)){
         UINT off,bytes;
@@ -79,7 +135,7 @@ static void APIENTRY copyRegion(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE dest,UINT 
            dst->mapped||src->mapped||dst->usage==D3D10_DDI_USAGE_IMMUTABLE||
            !bufferRange(src,box,&off,&bytes)||dx>dst->byteCount||bytes>dst->byteCount-dx||
            ((dst->bind&D3D10_DDI_BIND_CONSTANT_BUFFER)&&(dx||bytes!=dst->byteCount))){fail(d,E_INVALIDARG);return;}
-        memcpy(dst->buffer+dx,src->buffer+off,bytes);return;
+        memcpy(dst->buffer+dx,src->buffer+off,bytes);dst->gpuCurrent=0;return;
     }
     if(ds||ss||dz||!dst||!src||dst==src||dst->owner!=d||src->owner!=d||
        !dst->allocation||!src->allocation||dst->mapped||src->mapped||dst->offered||src->offered||dst->usage==D3D10_DDI_USAGE_IMMUTABLE||src->format!=dst->format||
@@ -93,11 +149,14 @@ static HRESULT releaseMap(Device *d,Texture *t)
 {
     D3DDDICB_UNLOCK u={0};
     u.NumAllocations=1;u.phAllocations=&t->allocation;
+    if(t->width==1024)frameStep(d,4);
     HRESULT hr=d->cb->pfnUnlockCb(d->rt,&u);
+    if(t->width==1024)frameStep(d,5);
     if(FAILED(hr))d->failure=hr;
     else t->mapped=0;
     return hr;
 }
+static BOOL dxgiToWireFormat(DXGI_FORMAT f,UINT *wire,UINT *bpp,UINT *isBc);
 static HRESULT lockTexture(Device *d,Texture *t,UINT access,UINT flags,D3D10DDI_MAPPED_SUBRESOURCE *out)
 {
     D3DDDICB_LOCK lock={0};
@@ -108,13 +167,19 @@ static HRESULT lockTexture(Device *d,Texture *t,UINT access,UINT flags,D3D10DDI_
     lock.Flags.WriteOnly=access==D3D10_DDI_CPU_ACCESS_WRITE;
     lock.Flags.ReadOnly=access==D3D10_DDI_CPU_ACCESS_READ;
     lock.Flags.DonotWait=!!(flags&D3D10_DDI_MAP_FLAG_DONOTWAIT);
+    if(t->width==1024)frameStep(d,1);
     HRESULT hr=d->cb->pfnLockCb(d->rt,&lock);
+    if(t->width==1024)frameStep(d,FAILED(hr)?2:3);
     if(FAILED(hr))return hr;
     if(!lock.hAllocation){d->failure=E_FAIL;return E_FAIL;}
     t->allocation=lock.hAllocation;t->mapped=access;
     if(!lock.pData){hr=releaseMap(d,t);return FAILED(hr)?hr:E_FAIL;}
-    out->pData=lock.pData;out->RowPitch=(t->width*4U+J250_RENDER_ROW_ALIGNMENT-1u)&~(J250_RENDER_ROW_ALIGNMENT-1u);
-    out->DepthPitch=out->RowPitch*t->height;
+    UINT bpp=4u,isBc=0u;
+    dxgiToWireFormat(t->format,NULL,&bpp,&isBc);
+    UINT rowElems=isBc?((t->width+3u)>>2):t->width;
+    UINT rowCount=isBc?((t->height+3u)>>2):t->height;
+    out->pData=lock.pData;out->RowPitch=(rowElems*bpp+J250_RENDER_ROW_ALIGNMENT-1u)&~(J250_RENDER_ROW_ALIGNMENT-1u);
+    out->DepthPitch=out->RowPitch*rowCount;
     if(access&D3D10_DDI_CPU_ACCESS_WRITE)t->history=t->cleared=0;
     return S_OK;
 }
@@ -133,7 +198,7 @@ static void APIENTRY mapTexture(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT sub
             access=D3D10_DDI_CPU_ACCESS_WRITE;
             if(mode==D3D10_DDI_MAP_WRITE_DISCARD)memset(t->buffer,0,t->byteCount);
         }else if(t->usage!=D3D10_DDI_USAGE_STAGING||!access||(access&~t->access)){fail(d,E_INVALIDARG);return;}
-        t->mapped=access;out->pData=t->buffer;out->RowPitch=out->DepthPitch=t->byteCount;return;
+        t->gpuCurrent=0;t->mapped=access;out->pData=t->buffer;out->RowPitch=out->DepthPitch=t->byteCount;return;
     }
     if(!out||!t||t->owner!=d||sub||(flags&~D3D10_DDI_MAP_FLAG_MASK)){
         fail(d,E_INVALIDARG);return;
@@ -156,16 +221,25 @@ static void APIENTRY unmapTexture(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT s
     HRESULT hr=releaseMap(d,t);
     if(FAILED(hr))fail(d,hr);
 }
+static BOOL dxgiToWireFormat(DXGI_FORMAT f,UINT *wire,UINT *bpp,UINT *isBc);
 static HRESULT uploadPixels(Device *d,Texture *t,const D3D10_DDI_BOX *box,const void *pixels,UINT stride)
 {
     D3D10DDI_MAPPED_SUBRESOURCE map={0};
+    UINT bpp=4u,isBc=0u;
     if(!t||t->owner!=d||!pixels||!box2D(t,box)||!t->allocation||t->mapped)return E_INVALIDARG;
+    if(!dxgiToWireFormat(t->format,NULL,&bpp,&isBc))return E_INVALIDARG;
     UINT x=box?box->left:0,y=box?box->top:0;
-    UINT bytes=4U*(box?(UINT)box->right-x:t->width),rows=box?(UINT)box->bottom-y:t->height;
-    if(stride<bytes||(UINT64)(rows-1)*stride+bytes>0xffffffffU)return E_INVALIDARG;
+    UINT w=box?(UINT)box->right-x:t->width,h=box?(UINT)box->bottom-y:t->height;
+    if(isBc&&((x&3u)||(y&3u)))return E_INVALIDARG;
+    UINT rowElems=isBc?((w+3u)>>2):w, rowCount=isBc?((h+3u)>>2):h;
+    UINT xOff=isBc?((x>>2)*bpp):(x*bpp), yOff=isBc?(y>>2):y;
+    UINT bytes=bpp*rowElems;
+    if(stride<bytes||(UINT64)(rowCount-1u)*stride+bytes>0xffffffffU)return E_INVALIDARG;
     HRESULT hr=lockTexture(d,t,D3D10_DDI_CPU_ACCESS_WRITE,0,&map);
     if(FAILED(hr))return hr;
-    for(UINT i=0;i<rows;i++)memcpy((BYTE*)map.pData+(y+i)*map.RowPitch+x*4U,(const BYTE*)pixels+i*stride,bytes);
+    if(t->width==1024)frameStep(d,21);
+    for(UINT i=0;i<rowCount;i++)memcpy((BYTE*)map.pData+(yOff+i)*map.RowPitch+xOff,(const BYTE*)pixels+i*stride,bytes);
+    if(t->width==1024)frameStep(d,22);
     return releaseMap(d,t);
 }
 static void APIENTRY updatePixels(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT sub,
@@ -178,13 +252,62 @@ static void APIENTRY updatePixels(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT s
         if(t->owner!=d||sub||!pixels||t->mapped||t->usage!=D3D10_DDI_USAGE_DEFAULT||
            !bufferRange(t,box,&off,&bytes)||((t->bind&D3D10_DDI_BIND_CONSTANT_BUFFER)&&box)){
             fail(d,E_INVALIDARG);return;}
-        memcpy(t->buffer+off,pixels,bytes);return;
+        memcpy(t->buffer+off,pixels,bytes);t->gpuCurrent=0;return;
     }
     if(!t||sub||t->usage!=D3D10_DDI_USAGE_DEFAULT){fail(d,E_INVALIDARG);return;}
     HRESULT hr=uploadPixels(d,t,box,pixels,stride);
     if(FAILED(hr))fail(d,hr);
 }
-static BOOL colorFormat(DXGI_FORMAT f){return f==DXGI_FORMAT_B8G8R8A8_UNORM||f==DXGI_FORMAT_R8G8B8A8_UNORM||f==DXGI_FORMAT_B8G8R8X8_UNORM;}
+static BOOL dxgiToWireFormat(DXGI_FORMAT f,UINT *wire,UINT *bpp,UINT *isBc)
+{
+    UINT w=0,b=4,bc=0;
+    switch(f){
+    case DXGI_FORMAT_B8G8R8A8_UNORM:w=J250_RENDER_FORMAT_BGRA8;break;
+    case DXGI_FORMAT_B8G8R8X8_UNORM:w=J250_RENDER_FORMAT_BGRX8;break;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:w=J250_RENDER_FORMAT_RGBA8;break;
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:w=J250_RENDER_FORMAT_BGRA8_SRGB;break;
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:w=J250_RENDER_FORMAT_RGBA8_SRGB;break;
+    case DXGI_FORMAT_A8_UNORM:w=J250_RENDER_FORMAT_A8;b=1;break;
+    case DXGI_FORMAT_B5G6R5_UNORM:w=J250_RENDER_FORMAT_B5G6R5;b=2;break;
+    case DXGI_FORMAT_B5G5R5A1_UNORM:w=J250_RENDER_FORMAT_B5G5R5A1;b=2;break;
+    case DXGI_FORMAT_R16G16_FLOAT:w=J250_RENDER_FORMAT_R16G16F;b=4;break;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:w=J250_RENDER_FORMAT_R16G16B16A16F;b=8;break;
+    case DXGI_FORMAT_R32_FLOAT:w=J250_RENDER_FORMAT_R32F;b=4;break;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:w=J250_RENDER_FORMAT_R32G32B32A32F;b=16;break;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:w=J250_RENDER_FORMAT_R10G10B10A2;b=4;break;
+    case DXGI_FORMAT_BC1_UNORM:case DXGI_FORMAT_BC1_UNORM_SRGB:w=J250_RENDER_FORMAT_BC1;b=8;bc=1;break;
+    case DXGI_FORMAT_BC2_UNORM:case DXGI_FORMAT_BC2_UNORM_SRGB:w=J250_RENDER_FORMAT_BC2;b=16;bc=1;break;
+    case DXGI_FORMAT_BC3_UNORM:case DXGI_FORMAT_BC3_UNORM_SRGB:w=J250_RENDER_FORMAT_BC3;b=16;bc=1;break;
+    default:return FALSE;
+    }
+    if(wire)*wire=w;
+    if(bpp)*bpp=b;
+    if(isBc)*isBc=bc;
+    return TRUE;
+}
+static DXGI_FORMAT wireToDxgiFormat(UINT w)
+{
+    switch(w){
+    case J250_RENDER_FORMAT_BGRA8:return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case J250_RENDER_FORMAT_BGRX8:return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case J250_RENDER_FORMAT_RGBA8:return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case J250_RENDER_FORMAT_BGRA8_SRGB:return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    case J250_RENDER_FORMAT_RGBA8_SRGB:return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    case J250_RENDER_FORMAT_A8:return DXGI_FORMAT_A8_UNORM;
+    case J250_RENDER_FORMAT_B5G6R5:return DXGI_FORMAT_B5G6R5_UNORM;
+    case J250_RENDER_FORMAT_B5G5R5A1:return DXGI_FORMAT_B5G5R5A1_UNORM;
+    case J250_RENDER_FORMAT_R16G16F:return DXGI_FORMAT_R16G16_FLOAT;
+    case J250_RENDER_FORMAT_R16G16B16A16F:return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case J250_RENDER_FORMAT_R32F:return DXGI_FORMAT_R32_FLOAT;
+    case J250_RENDER_FORMAT_R32G32B32A32F:return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case J250_RENDER_FORMAT_R10G10B10A2:return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case J250_RENDER_FORMAT_BC1:return DXGI_FORMAT_BC1_UNORM;
+    case J250_RENDER_FORMAT_BC2:return DXGI_FORMAT_BC2_UNORM;
+    case J250_RENDER_FORMAT_BC3:return DXGI_FORMAT_BC3_UNORM;
+    default:return DXGI_FORMAT_UNKNOWN;
+    }
+}
+static BOOL colorFormat(DXGI_FORMAT f){return dxgiToWireFormat(f,NULL,NULL,NULL);}
 static UINT colorLayout(DXGI_FORMAT f){return f==DXGI_FORMAT_B8G8R8X8_UNORM?2u:f==DXGI_FORMAT_B8G8R8A8_UNORM?1u:0u;}
 static BOOL depthFormat(DXGI_FORMAT f){return f==DXGI_FORMAT_D16_UNORM||f==DXGI_FORMAT_D32_FLOAT||f==DXGI_FORMAT_D24_UNORM_S8_UINT;}
 static UINT depthBytes(const D3D11DDIARG_CREATERESOURCE *a)
@@ -195,6 +318,8 @@ static UINT depthBytes(const D3D11DDIARG_CREATERESOURCE *a)
 }
 static SIZE_T APIENTRY textureSize(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERESOURCE *a)
 {
+    traceStep(((Device*)h.pDrvPrivate)->traceHandle,29);
+    if(a&&a->pMipInfoList&&a->pMipInfoList->TexelWidth==1024)frameStep(((Device*)h.pDrvPrivate),19);
     (void)h;
     if(a&&depthFormat(a->Format)){UINT bytes=depthBytes(a);return bytes?sizeof(Texture)+(SIZE_T)bytes:0;}
     if(a&&a->ResourceDimension==D3D10DDIRESOURCE_BUFFER&&a->pMipInfoList){
@@ -211,7 +336,8 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
     struct j250_render_resource_desc desc={0};
     J250_PRIMARY_DESC primary={0};
     D3DDDICB_ALLOCATE alloc={0};
-    D3DDDI_ALLOCATIONINFO info={0};
+    D3DDDI_ALLOCATIONINFO2 info={0};
+    info.VidPnSourceId=D3DDDI_ID_NOTAPPLICABLE;
     HRESULT hr;
     if(!t){fail(d,E_INVALIDARG);return;}
     memset(t,0,sizeof(*t));
@@ -248,10 +374,25 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
         }
         t->owner=d;t->isDepth=1;t->format=a->Format;t->bind=a->BindFlags;t->usage=a->Usage;
         t->width=a->pMipInfoList->TexelWidth;t->height=a->pMipInfoList->TexelHeight;
-        t->byteCount=bytes;t->buffer=(BYTE*)(t+1);memset(t->buffer,0,bytes);return;
+        t->levels=1;t->arraySize=1;
+        t->byteCount=bytes;t->buffer=(BYTE*)(t+1);memset(t->buffer,0,bytes);
+        if(rt.handle&&d->cb->pfnAllocateCb){
+            desc.size=sizeof(desc);desc.version=J250_RENDER_ABI_VERSION;
+            desc.kind=J250_RENDER_TEXTURE2D;
+            desc.format=a->Format==DXGI_FORMAT_D16_UNORM?J250_RENDER_FORMAT_D16:
+                        a->Format==DXGI_FORMAT_D32_FLOAT?J250_RENDER_FORMAT_D32F:J250_RENDER_FORMAT_D24S8;
+            desc.width=t->width;desc.height=t->height;desc.levels=1;desc.array_size=1;
+            desc.bind_flags=J250_RENDER_BIND_DEPTH_STENCIL|J250_RENDER_BIND_COPY_SOURCE|J250_RENDER_BIND_COPY_DESTINATION;
+            info.pPrivateDriverData=&desc;info.PrivateDriverDataSize=sizeof(desc);
+            alloc.hResource=rt.handle;alloc.pAllocationInfo2=&info;alloc.NumAllocations=1;
+            if(SUCCEEDED(d->cb->pfnAllocateCb(d->rt,&alloc))&&info.hAllocation){
+                t->rt=rt.handle;t->allocation=info.hAllocation;
+            }
+        }
+        return;
     }
     if(!rt.handle || !a || !a->pMipInfoList || a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D ||
-       a->MipLevels!=1 || a->ArraySize!=1 || a->SampleDesc.Count!=1 || a->SampleDesc.Quality ||
+       !a->MipLevels || a->MipLevels>J250_RENDER_MAX_LEVELS || a->ArraySize!=1 || a->SampleDesc.Count!=1 || a->SampleDesc.Quality ||
        (a->Usage==D3D10_DDI_USAGE_STAGING?
           (!a->MapFlags||(a->MapFlags&~D3D10_DDI_CPU_ACCESS_MASK)||a->BindFlags||a->MiscFlags):
         a->Usage==D3D10_DDI_USAGE_DYNAMIC?
@@ -266,14 +407,19 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
     desc.width=a->pMipInfoList->TexelWidth;desc.height=a->pMipInfoList->TexelHeight;
     if(!desc.width || !desc.height || desc.width>4096 || desc.height>4096 ||
        a->pMipInfoList->TexelDepth!=1){fail(d,E_INVALIDARG);return;}
-    if(a->pInitialDataUP&&(!a->pInitialDataUP->pSysMem||a->pInitialDataUP->SysMemPitch<desc.width*4u||
-       (UINT64)(desc.height-1u)*a->pInitialDataUP->SysMemPitch+desc.width*4u>0xffffffffU)){fail(d,E_INVALIDARG);return;}
-    if(a->Format==DXGI_FORMAT_R8G8B8A8_UNORM)desc.format=J250_RENDER_FORMAT_RGBA8;
-    else if(a->Format==DXGI_FORMAT_B8G8R8A8_UNORM)desc.format=J250_RENDER_FORMAT_BGRA8;
-    else if(a->Format==DXGI_FORMAT_B8G8R8X8_UNORM)desc.format=J250_RENDER_FORMAT_BGRX8;
-    else {fail(d,E_INVALIDARG);return;}
+    UINT fmtWire=0,fmtBpp=0,fmtBc=0;
+    if(!dxgiToWireFormat(a->Format,&fmtWire,&fmtBpp,&fmtBc)){fail(d,E_INVALIDARG);return;}
+    if(fmtBc&&(a->BindFlags&D3D10_DDI_BIND_RENDER_TARGET)){fail(d,E_INVALIDARG);return;}
+    if(a->pInitialDataUP){
+        UINT rowElems=fmtBc?((desc.width+3u)>>2):desc.width;
+        UINT rowCount=fmtBc?((desc.height+3u)>>2):desc.height;
+        UINT minPitch=rowElems*fmtBpp;
+        if(!a->pInitialDataUP->pSysMem||a->pInitialDataUP->SysMemPitch<minPitch||
+           (UINT64)(rowCount-1u)*a->pInitialDataUP->SysMemPitch+minPitch>0xffffffffU){fail(d,E_INVALIDARG);return;}
+    }
+    desc.format=fmtWire;
     desc.size=sizeof(desc);desc.version=J250_RENDER_ABI_VERSION;
-    desc.kind=J250_RENDER_TEXTURE2D;desc.levels=desc.array_size=1;
+    desc.kind=J250_RENDER_TEXTURE2D;desc.levels=a->MipLevels;desc.array_size=1;
     desc.bind_flags=J250_RENDER_BIND_COPY_SOURCE|J250_RENDER_BIND_COPY_DESTINATION;
     if(a->BindFlags&D3D10_DDI_BIND_SHADER_RESOURCE)desc.bind_flags|=J250_RENDER_BIND_SHADER_RESOURCE;
     if(a->BindFlags&D3D10_DDI_BIND_RENDER_TARGET)desc.bind_flags|=J250_RENDER_BIND_RENDER_TARGET;
@@ -288,20 +434,58 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
             m->ModeDesc.RefreshRate.Numerator!=60ULL*m->ModeDesc.RefreshRate.Denominator)){
             fail(d,E_INVALIDARG);return;
         }
-        primary.Desc=desc;primary.Tag=PRIMARY_TAG;
-        info.pPrivateDriverData=&primary;info.PrivateDriverDataSize=sizeof(primary);
-        info.Flags.Primary=1;info.VidPnSourceId=0;m->DriverFlags=0;
+#ifdef J250_WP81
+        /* Optional swap-chain surfaces can be presented by blitting to
+         * the existing scanout instead of creating another primary. */
+        if(m->Flags&DXGI_DDI_PRIMARY_OPTIONAL){
+            m->DriverFlags=DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
+        }else
+#endif
+        {
+            primary.Desc=desc;primary.Tag=PRIMARY_TAG;
+            info.pPrivateDriverData=&primary;info.PrivateDriverDataSize=sizeof(primary);
+            info.Flags.Primary=1;info.VidPnSourceId=0;m->DriverFlags=0;
+        }
     }
-    alloc.hResource=rt.handle;alloc.pAllocationInfo=&info;alloc.NumAllocations=1;
+    alloc.hResource=rt.handle;alloc.pAllocationInfo2=&info;alloc.NumAllocations=1;
     hr=d->cb->pfnAllocateCb(d->rt,&alloc);
-    if(FAILED(hr)){fail(d,hr);return;}
+#ifdef J250_TRACE_ALLOC
+    if(FAILED(hr)){
+        UINT callback=(UINT)(UINT_PTR)d->cb->pfnAllocateCb;
+        UINT ddi=callback-(UINT)(UINT_PTR)GetModuleHandleW(L"d3d11.dll");
+        UINT dxgi=callback-(UINT)(UINT_PTR)GetModuleHandleW(L"dxgi.dll");
+        UINT diagnostic=(ddi<0xc0000u?ddi:dxgi<0x60000u?dxgi|0x100000u:0x200000u|(callback&0xffffu)) |
+            ((a->pPrimaryDesc?(a->pPrimaryDesc->Flags&7u):0u)<<22) |
+            (info.hAllocation?1u<<25:0) | (alloc.hKMResource?1u<<26:0) |
+            (a->Format==DXGI_FORMAT_B8G8R8A8_UNORM?1u<<27:0) | 0x80000000u;
+        for(UINT i=0;i<32;i++)if(diagnostic&(1u<<i))traceBit(d->traceHandle,i);
+    }
+#endif
+    if(FAILED(hr)){
+#if defined(J250_WP81_TRACE) && defined(J250_TRACE_FRAME)
+        /* Identify allocation failures by exact low HRESULT bits. */
+        if(!d->firstErrorLine){
+            d->firstErrorLine=__LINE__;
+            traceBit(d->traceHandle,30);
+            for(UINT bit=0;bit<16;bit++)if(((UINT)hr>>bit)&1u)traceBit(d->traceHandle,bit);
+        }
+        d->error(d->layer,hr);
+#else
+        fail(d,hr);
+#endif
+        return;
+    }
     if(!info.hAllocation){
         D3DDDICB_DEALLOCATE cleanup={0};cleanup.hResource=rt.handle;
         d->cb->pfnDeallocateCb(d->rt,&cleanup);fail(d,E_FAIL);return;
     }
     t->owner=d;t->rt=rt.handle;t->allocation=info.hAllocation;
-    t->width=desc.width;t->height=desc.height;t->format=a->Format;t->bind=a->BindFlags;t->access=a->MapFlags;t->usage=a->Usage;
+    if(desc.width==1024)frameStep(d,8);
+    if(a->pPrimaryDesc)frameStep(d,0);
+    t->width=desc.width;t->height=desc.height;t->levels=desc.levels;t->arraySize=desc.array_size;
+    t->format=a->Format;t->bind=a->BindFlags;t->access=a->MapFlags;t->usage=a->Usage;
     if(a->pInitialDataUP){
+        if(t->width==1024)frameStep(d,18);
         hr=uploadPixels(d,t,NULL,a->pInitialDataUP->pSysMem,a->pInitialDataUP->SysMemPitch);
         if(FAILED(hr)){
             /* An ambiguous unlock failure is latched; retain the allocation
@@ -322,6 +506,7 @@ static void APIENTRY openTexture(D3D10DDI_HDEVICE h,const D3D10DDIARG_OPENRESOUR
     Device *d=h.pDrvPrivate;
     Texture *t=out.pDrvPrivate;
     J250_PRIMARY_DESC data={0};
+    frameStep(d,9);
     const D3DDDI_OPENALLOCATIONINFO *info=a?a->pOpenAllocationInfo:NULL;
     const struct j250_render_resource_desc *r=&data.Desc;
     if(!t){fail(d,E_INVALIDARG);return;}
@@ -337,22 +522,29 @@ static void APIENTRY openTexture(D3D10DDI_HDEVICE h,const D3D10DDIARG_OPENRESOUR
        r->byte_length||(info->PrivateDriverDataSize==sizeof(data)&&data.Tag!=PRIMARY_TAG)){
         fail(d,E_INVALIDARG);return;
     }
-    if(r->format==J250_RENDER_FORMAT_BGRA8)t->format=DXGI_FORMAT_B8G8R8A8_UNORM;
-    else if(r->format==J250_RENDER_FORMAT_RGBA8)t->format=DXGI_FORMAT_R8G8B8A8_UNORM;
-    else if(r->format==J250_RENDER_FORMAT_BGRX8)t->format=DXGI_FORMAT_B8G8R8X8_UNORM;
-    else {fail(d,DXGI_ERROR_UNSUPPORTED);return;}
+    t->format=wireToDxgiFormat(r->format);
+    if(t->format==DXGI_FORMAT_UNKNOWN){fail(d,DXGI_ERROR_UNSUPPORTED);return;}
     t->allocation=info->hAllocation;t->rt=rt.handle;t->owner=d;t->width=r->width;t->height=r->height;
     if(r->bind_flags&J250_RENDER_BIND_RENDER_TARGET)t->bind=D3D10_DDI_BIND_RENDER_TARGET;
     if(r->bind_flags&J250_RENDER_BIND_SHADER_RESOURCE)t->bind|=D3D10_DDI_BIND_SHADER_RESOURCE;
     if(data.Tag==PRIMARY_TAG)t->bind|=D3D10_DDI_BIND_PRESENT;
+    t->levels=r->levels;t->arraySize=r->array_size;
+    frameStep(d,10);
 }
 static void APIENTRY destroyTexture(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE res)
 {
     Device *d=h.pDrvPrivate; Texture *t=res.pDrvPrivate;
     D3DDDICB_DEALLOCATE a={0};HRESULT status;
     if(!t || t->owner!=d || t->views || t->mapped){fail(d,E_INVALIDARG);return;}
-    if(t->isDepth){memset(t,0,sizeof(*t));return;}
+    if(t->isDepth){
+        if(t->rt&&d->cb->pfnDeallocateCb){a.hResource=t->rt;d->cb->pfnDeallocateCb(d->rt,&a);}
+        memset(t,0,sizeof(*t));return;
+    }
     if(t->isBuffer){
+        if(t->allocation && d->cb->pfnDeallocateCb){
+            D3DDDICB_DEALLOCATE de={0};de.NumAllocations=1;de.HandleList=&t->allocation;
+            d->cb->pfnDeallocateCb(d->rt,&de);
+        }
         if(d->ib==t)d->ib=NULL;
         for(UINT i=0;i<J250_IA_SLOTS;i++)if(d->vb[i]==t)d->vb[i]=NULL;
         for(UINT stage=0;stage<2;stage++)for(UINT i=0;i<J250_VM_CB;i++)if(d->constant[stage][i]==t)d->constant[stage][i]=NULL;
@@ -369,6 +561,7 @@ static void APIENTRY createView(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATERENDE
 {
     Device *d=h.pDrvPrivate;Texture *t=a?a->hDrvResource.pDrvPrivate:NULL;
     View *v=out.pDrvPrivate;(void)rt;
+    frameStep(d,13);
     if(v)v->resource=NULL;
     if(!v || !t || t->owner!=d || !(t->bind&D3D10_DDI_BIND_RENDER_TARGET) || a->Format!=t->format ||
        a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D || a->Tex2D.MipSlice ||
@@ -394,6 +587,7 @@ static UINT unorm(float x)
 }
 static void APIENTRY clear(D3D10DDI_HDEVICE h,D3D10DDI_HRENDERTARGETVIEW view,FLOAT c[4])
 {
+    frameStep(((Device*)h.pDrvPrivate),20);
     Device *d=h.pDrvPrivate;View *v=view.pDrvPrivate;
     if(!v || !v->resource || v->resource->owner!=d || v->resource->mapped || v->resource->offered || !c){fail(d,E_INVALIDARG);return;}
     UINT first=v->resource->format==DXGI_FORMAT_R8G8B8A8_UNORM?0:2;
@@ -526,6 +720,40 @@ static void createShader(Device *d,Shader *s,const UINT *code,UINT stage)
         if(!j250_program(&s->program,code,code[1],stage)){fail(d,E_NOTIMPL);return;}
         s->programmable=1;
         if(stage==2)s->nativePlan=j250_comp_plan(&s->program,&s->plan);
+        {
+            size_t tgsiLen=0;
+            s->tgsiReady=(UINT)j250_sm4_to_tgsi(&s->program,d->tgsiBuf,sizeof(d->tgsiBuf),&tgsiLen);
+            if(s->tgsiReady){
+                typedef int (*CompileTgsiFn)(const char *,size_t,struct j250_ir3_binary *);
+                typedef void (*FreeFn)(struct j250_ir3_binary *);
+                HMODULE comp=GetModuleHandleW(L"j250compiler.dll");
+#ifdef J250_WP81
+                if(!comp)comp=LoadLibraryExW(L"\\Windows\\System32\\j250compiler.dll",NULL,0);
+#else
+                if(!comp)comp=LoadLibraryW(L"j250compiler.dll");
+#endif
+                if(comp){
+                    CompileTgsiFn compileFn=(CompileTgsiFn)GetProcAddress(comp,"j250_ir3_compile_tgsi");
+                    FreeFn freeFn=(FreeFn)GetProcAddress(comp,"j250_ir3_binary_free");
+                    if(compileFn && freeFn){
+                        memset(&d->tmpIr3Bin,0,sizeof(d->tmpIr3Bin));
+                        int rc=compileFn(d->tgsiBuf,tgsiLen,&d->tmpIr3Bin);
+                        if(rc==0 && d->tmpIr3Bin.words && d->tmpIr3Bin.bytes<=sizeof(s->ir3Words)){
+                            if(j250_ir3_to_raster_meta(&d->tmpIr3Bin,&s->ir3Meta)){
+                                memcpy(s->ir3Words,d->tmpIr3Bin.words,d->tmpIr3Bin.bytes);
+                                s->ir3Bytes=d->tmpIr3Bin.bytes;
+                                s->ir3Bin=d->tmpIr3Bin;
+                                s->ir3Bin.words=NULL;
+                                s->ir3Ready=1u;
+                                frameStep(d,stage==1?6:7);
+                                traceStep(d->traceHandle,stage==2?30:31);
+                            }
+                        }
+                        freeFn(&d->tmpIr3Bin);
+                    }
+                }
+            }
+        }
     }
     s->owner=d;s->stage=stage;
 }
@@ -560,6 +788,16 @@ static void APIENTRY destroyShader(D3D10DDI_HDEVICE h,D3D10DDI_HSHADER s)
     Device *d=h.pDrvPrivate;
     Shader *shader=s.pDrvPrivate;
     if(!shader || shader->owner!=d){fail(d,E_INVALIDARG);return;}
+    if(shader->gpuAlloc && d->cb->pfnDeallocateCb){
+        D3DDDICB_DEALLOCATE de={0};
+        de.NumAllocations=1;de.HandleList=&shader->gpuAlloc;
+        d->cb->pfnDeallocateCb(d->rt,&de);
+    }
+    if(shader->constAlloc && d->cb->pfnDeallocateCb){
+        D3DDDICB_DEALLOCATE de={0};
+        de.NumAllocations=1;de.HandleList=&shader->constAlloc;
+        d->cb->pfnDeallocateCb(d->rt,&de);
+    }
     if(d->vs==shader)d->vs=NULL;
     if(d->ps==shader)d->ps=NULL;
     memset(shader,0,sizeof(*shader));
@@ -577,6 +815,415 @@ static UINT swapRB(UINT c)
 static Sampler *drawSampler(Device *d)
 {
     return d->samplers[d->ps->programmable?d->ps->program.sampler_slot:0];
+}
+static BOOL ensureBufferGpu(Device *d,const void *data,UINT len,UINT bindFlags,D3DKMT_HANDLE *allocOut,BOOL refresh)
+{
+    if(*allocOut && !refresh)return TRUE;
+    if(!d->cb->pfnAllocateCb||!d->cb->pfnLockCb||!d->cb->pfnUnlockCb||!len)return FALSE;
+    D3DKMT_HANDLE h=*allocOut;
+    BOOL newlyAllocated=FALSE;
+    if(!h){
+        struct j250_render_resource_desc desc={0};
+        desc.size=sizeof(desc);desc.version=J250_RENDER_ABI_VERSION;
+        desc.kind=J250_RENDER_BUFFER;desc.format=J250_RENDER_FORMAT_RAW;
+        desc.bind_flags=bindFlags|J250_RENDER_BIND_COPY_DESTINATION;
+        desc.byte_length=(len+31u)&~31u;
+        D3DDDICB_ALLOCATE alloc={0};D3DDDI_ALLOCATIONINFO info={0};
+        info.pPrivateDriverData=&desc;info.PrivateDriverDataSize=sizeof(desc);
+        alloc.pAllocationInfo=&info;alloc.NumAllocations=1;
+        if(FAILED(d->cb->pfnAllocateCb(d->rt,&alloc))||!info.hAllocation)return FALSE;
+        h=info.hAllocation;newlyAllocated=TRUE;
+    }
+    D3DDDICB_LOCK lk={0};lk.hAllocation=h;lk.Flags.LockEntire=1;lk.Flags.WriteOnly=1;
+    if(FAILED(d->cb->pfnLockCb(d->rt,&lk))||!lk.pData){
+        if(newlyAllocated){D3DDDICB_DEALLOCATE de={0};de.NumAllocations=1;de.HandleList=&h;d->cb->pfnDeallocateCb(d->rt,&de);}
+        return FALSE;
+    }
+    memcpy(lk.pData,data,len);
+    D3DDDICB_UNLOCK ul={0};ul.NumAllocations=1;ul.phAllocations=&lk.hAllocation;
+    if(FAILED(d->cb->pfnUnlockCb(d->rt,&ul))){
+        if(newlyAllocated){D3DDDICB_DEALLOCATE de={0};de.NumAllocations=1;de.HandleList=&h;d->cb->pfnDeallocateCb(d->rt,&de);}
+        return FALSE;
+    }
+    *allocOut=h;
+    return TRUE;
+}
+static BOOL syncStream(Device *d,Texture *t,UINT bind)
+{
+    if(t->mapped||t->offered)return FALSE;
+    if(!ensureBufferGpu(d,t->buffer,t->byteCount,bind,&t->allocation,!t->gpuCurrent))return FALSE;
+    t->gpuCurrent=1;
+    return TRUE;
+}
+static BOOL syncConstants(Device *d,Shader *s,const uint32_t *data,UINT vectors)
+{
+    if(!vectors)return TRUE;
+    if(vectors>128u)return FALSE;
+    if(s->constAlloc&&s->uploadedVec4s==vectors){
+        UINT i=0;
+        while(i<vectors*4u&&s->uploadedConstants[i]==data[i])++i;
+        if(i==vectors*4u)return TRUE;
+    }
+    s->uploadedVec4s=0;
+    if(!ensureBufferGpu(d,data,vectors*16u,J250_RENDER_BIND_CONSTANT_BUFFER,&s->constAlloc,TRUE))return FALSE;
+    memcpy(s->uploadedConstants,data,vectors*16u);
+    s->uploadedVec4s=vectors;
+    return TRUE;
+}
+static void mapIaToA3xxVfd(UINT fmt,UINT *vfmt,UINT *shift,UINT *swap,UINT *isInt)
+{
+    *swap=0u; /* WZYX, adreno_common.xml.h */
+    *isInt=0u;
+    switch(fmt){
+    case J250_IA_FLOAT1:*vfmt=0u;*shift=4u;break;   /* VFMT_32_FLOAT */
+    case J250_IA_FLOAT2:*vfmt=1u;*shift=8u;break;   /* VFMT_32_32_FLOAT */
+    case J250_IA_FLOAT3:*vfmt=2u;*shift=12u;break;  /* VFMT_32_32_32_FLOAT */
+    case J250_IA_FLOAT4:*vfmt=3u;*shift=16u;break;  /* VFMT_32_32_32_32_FLOAT */
+    case J250_IA_UNORM8:*vfmt=47u;*shift=4u;break;   /* VFMT_8_8_8_8_UNORM */
+    case J250_IA_UINT8:*vfmt=43u;*shift=4u;*isInt=1u;break; /* VFMT_8_8_8_8_UINT */
+    case J250_IA_SINT8:*vfmt=51u;*shift=4u;*isInt=1u;break; /* VFMT_8_8_8_8_SINT */
+    case J250_IA_SNORM8:*vfmt=55u;*shift=4u;break;  /* VFMT_8_8_8_8_SNORM */
+    case J250_IA_HALF2:*vfmt=5u;*shift=4u;break;    /* VFMT_16_16_FLOAT */
+    case J250_IA_HALF4:*vfmt=7u;*shift=8u;break;    /* VFMT_16_16_16_16_FLOAT */
+    case J250_IA_UNORM16_2:*vfmt=29u;*shift=4u;break;/* VFMT_16_16_UNORM */
+    case J250_IA_SNORM16_2:*vfmt=25u;*shift=4u;break;/* VFMT_16_16_SNORM */
+    case J250_IA_BGRA8_UNORM:*vfmt=47u;*shift=4u;*swap=1u;break; /* WXYZ */
+    default:*vfmt=3u;*shift=16u;break;
+    }
+}
+static UINT packBlendFactorA3xx(UINT f)
+{
+    switch(f){
+    case D3D10_DDI_BLEND_ZERO:return 0u;
+    case D3D10_DDI_BLEND_ONE:return 1u;
+    case D3D10_DDI_BLEND_SRC_COLOR:return 4u;
+    case D3D10_DDI_BLEND_INV_SRC_COLOR:return 5u;
+    case D3D10_DDI_BLEND_SRC_ALPHA:return 6u;
+    case D3D10_DDI_BLEND_INV_SRC_ALPHA:return 7u;
+    case D3D10_DDI_BLEND_DEST_ALPHA:return 8u;
+    case D3D10_DDI_BLEND_INV_DEST_ALPHA:return 9u;
+    case D3D10_DDI_BLEND_DEST_COLOR:return 10u;
+    case D3D10_DDI_BLEND_INV_DEST_COLOR:return 11u;
+    case D3D10_DDI_BLEND_SRC_ALPHASAT:return 12u;
+    case D3D10_DDI_BLEND_BLEND_FACTOR:return 14u;
+    case D3D10_DDI_BLEND_INVBLEND_FACTOR:return 15u;
+    default:return 1u;
+    }
+}
+static UINT packBlendOpA3xx(UINT op)
+{
+    switch(op){
+    case D3D10_DDI_BLEND_OP_ADD:return 0u;
+    case D3D10_DDI_BLEND_OP_SUBTRACT:return 1u;
+    case D3D10_DDI_BLEND_OP_REV_SUBTRACT:return 2u;
+    case D3D10_DDI_BLEND_OP_MIN:return 3u;
+    case D3D10_DDI_BLEND_OP_MAX:return 4u;
+    default:return 0u;
+    }
+}
+static UINT packStencilOpA3xx(UINT op)
+{
+    switch(op){
+    case D3D10_DDI_STENCIL_OP_KEEP:return 0u;
+    case D3D10_DDI_STENCIL_OP_ZERO:return 1u;
+    case D3D10_DDI_STENCIL_OP_REPLACE:return 2u;
+    case D3D10_DDI_STENCIL_OP_INCR_SAT:return 3u;
+    case D3D10_DDI_STENCIL_OP_DECR_SAT:return 4u;
+    case D3D10_DDI_STENCIL_OP_INVERT:return 5u;
+    case D3D10_DDI_STENCIL_OP_INCR:return 6u;
+    case D3D10_DDI_STENCIL_OP_DECR:return 7u;
+    default:return 0u;
+    }
+}
+static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,UINT start,INT base,
+                                BOOL indexed,BOOL strip,UINT instances,UINT first,
+                                LONG left,LONG top,LONG right,LONG bottom,UINT *pending,BOOL last)
+{
+    BOOL continuation=pending&&*pending;
+    if(!d->layout || !d->layout->mask || !count)return FALSE;
+    if(!d->vs || !d->ps || !d->vs->ir3Bin.pipeline_ready || !d->ps->ir3Bin.pipeline_ready)return FALSE;
+    if(indexed && (!d->ib || !d->ib->isBuffer || !d->ib->buffer || (d->indexSize!=2u && d->indexSize!=4u)))return FALSE;
+    if(!ensureBufferGpu(d,d->vs->ir3Words,d->vs->ir3Bytes,J250_RENDER_BIND_SHADER_BINARY,&d->vs->gpuAlloc,FALSE))return FALSE;
+    if(!ensureBufferGpu(d,d->ps->ir3Words,d->ps->ir3Bytes,J250_RENDER_BIND_SHADER_BINARY,&d->ps->gpuAlloc,FALSE))return FALSE;
+    const uint32_t *vsCbs[J250_VM_CB]={0}, *fsCbs[J250_VM_CB]={0};
+    uint32_t vsCbCnt[J250_VM_CB]={0}, fsCbCnt[J250_VM_CB]={0};
+    for(UINT c=0;c<J250_VM_CB;c++){
+        if(d->constant[0][c]&&d->constant[0][c]->buffer){
+            vsCbs[c]=(const uint32_t*)(d->constant[0][c]->buffer+d->constantFirst[0][c]*16u);
+            vsCbCnt[c]=d->constantCount[0][c]?d->constantCount[0][c]:d->constant[0][c]->byteCount/16u;
+        }
+        if(d->constant[1][c]&&d->constant[1][c]->buffer){
+            fsCbs[c]=(const uint32_t*)(d->constant[1][c]->buffer+d->constantFirst[1][c]*16u);
+            fsCbCnt[c]=d->constantCount[1][c]?d->constantCount[1][c]:d->constant[1][c]->byteCount/16u;
+        }
+    }
+    UINT vsConstVec4s=j250_ir3_pack_constants_multi(&d->vs->ir3Bin,vsCbs,vsCbCnt,J250_VM_CB,d->vsConstDwords,128u);
+    UINT fsConstVec4s=j250_ir3_pack_constants_multi(&d->ps->ir3Bin,fsCbs,fsCbCnt,J250_VM_CB,d->fsConstDwords,128u);
+    j250_ir3_pack_driver_params(&d->vs->ir3Bin,indexed?1u:0u,start,base,first,d->vsConstDwords,vsConstVec4s);
+    j250_ir3_pack_driver_params(&d->ps->ir3Bin,indexed?1u:0u,start,base,first,d->fsConstDwords,fsConstVec4s);
+    /* A split DrawIndexed changes only the index byte offset. Indexed
+     * driver constants use base, not start. Re-locking these buffers would
+     * serialize every quad against the preceding GPU read. */
+    if(!syncConstants(d,d->vs,d->vsConstDwords,vsConstVec4s)||
+       !syncConstants(d,d->ps,d->fsConstDwords,fsConstVec4s))return FALSE;
+    if(indexed&&!syncStream(d,d->ib,J250_RENDER_BIND_INDEX_BUFFER))return FALSE;
+
+    D3DKMT_HANDLE allocs[J250_RENDER_MAX_ALLOCATION_LIST];
+    UINT nalloc=0u;
+    allocs[nalloc++]=t->allocation; /* 0 */
+    allocs[nalloc++]=d->vs->gpuAlloc; /* 1 */
+    allocs[nalloc++]=d->ps->gpuAlloc; /* 2 */
+    UINT texIdx=0u,vsCbIdx=0u,fsCbIdx=0u,ibIdx=0u,depIdx=0u;
+    if(input&&input->allocation){texIdx=nalloc;allocs[nalloc++]=input->allocation;}
+    if(d->depthView&&d->depthView->resource&&d->depthView->resource->allocation){depIdx=nalloc;allocs[nalloc++]=d->depthView->resource->allocation;}
+    if(vsConstVec4s){vsCbIdx=nalloc;allocs[nalloc++]=d->vs->constAlloc;}
+    if(fsConstVec4s){fsCbIdx=nalloc;allocs[nalloc++]=d->ps->constAlloc;}
+    if(indexed){ibIdx=nalloc;allocs[nalloc++]=d->ib->allocation;}
+
+    struct j250_render_command *attrCmds=d->attrCmds;
+    memset(attrCmds,0,sizeof(d->attrCmds));
+    UINT attrCount=0u,vbIdx0=0u;
+    for(UINT r=0;r<J250_IA_REGS && attrCount<J250_A3XX_MAX_VTX_ATTRS;r++){
+        /* Mesa 24.3 tgsi_to_nir maps IN[r] to VERT_ATTRIB_GENERIC0+r.
+         * Only emit live fetches: extra lanes disagree with VFD_TOTALATTRTOVS. */
+        UINT regid=0,wmask=0;
+        for(UINT k=0;k<d->vs->ir3Bin.inputs_count;k++){
+            const struct j250_ir3_input *in=&d->vs->ir3Bin.inputs[k];
+            if(!(in->flags&J250_IR3_IN_SYSVAL)&&in->slot==15u+r){
+                regid=in->regid;
+                wmask=in->component_mask;
+                break;
+            }
+        }
+        if(!wmask)continue;
+        if(!(d->layout->mask&(1u<<r)))return FALSE;
+        const J250InputElement *el=&d->layout->element[r];
+        Texture *vb=d->vb[el->slot];
+        if(!vb||!vb->isBuffer||!vb->buffer)return FALSE;
+        UINT idx=nalloc;
+        if(vb->allocation)for(UINT m=0;m<nalloc;m++)if(allocs[m]==vb->allocation){idx=m;break;}
+        if(idx==nalloc){
+            if(nalloc>=J250_RENDER_MAX_ALLOCATION_LIST)return FALSE;
+            if(!syncStream(d,vb,J250_RENDER_BIND_VERTEX_BUFFER))return FALSE;
+            allocs[nalloc++]=vb->allocation;
+        }
+        if(!attrCount)vbIdx0=idx;
+        UINT vfmt=0,shift=16,swap=1,isInt=0;
+        mapIaToA3xxVfd(el->format,&vfmt,&shift,&swap,&isInt);
+        /* VFD_INDEX_OFFSET / VFD_INSTANCEID_OFFSET supply the draw start and
+         * start instance, exactly as fd3_draw.c does. Offsetting the fetch
+         * address here would apply those bases twice. */
+        UINT voff=d->vertexOffset[el->slot]+el->offset;
+        attrCmds[attrCount].word[0]=J250_RENDER_CUSTOM_ATTR;
+        attrCmds[attrCount].word[1]=J250_RENDER_COMMAND_BYTES;
+        attrCmds[attrCount].word[2]=idx;
+        attrCmds[attrCount].word[3]=voff;
+        attrCmds[attrCount].word[4]=d->stride[el->slot];
+        attrCmds[attrCount].word[5]=(vfmt&255u)|((regid&255u)<<8)|((wmask&15u)<<16)|((shift&31u)<<20)|
+                                   ((swap&7u)<<25)|((isInt&1u)<<28)|((el->per_instance&1u)<<29);
+        attrCmds[attrCount].word[6]=el->step;
+        attrCount++;
+    }
+    if(!attrCount)return FALSE;
+
+    d->tmpLinkMeta=d->vs->ir3Meta;
+    struct j250_a3xx_shader_meta *vmp=&d->tmpLinkMeta;
+    #define vm (*vmp)
+    const struct j250_a3xx_shader_meta *fm=&d->ps->ir3Meta;
+    j250_ir3_link_varyings_interp(&d->vs->ir3Bin,&d->ps->ir3Bin,d->ps->programmable?d->ps->program.interp:NULL,&vm);
+
+    struct j250_render_command *extraCmds=d->extraCmds;
+    memset(extraCmds,0,sizeof(d->extraCmds));
+    UINT extraCount=0u;
+    if(j250_ir3_needs_varying_command(&vm)){
+        for(UINT base_v=0;base_v<vm.varying_count;base_v+=4u){
+            UINT cnt=(vm.varying_count-base_v>4u)?4u:(vm.varying_count-base_v);
+            struct j250_render_command *vc=&extraCmds[extraCount++];
+            vc->word[0]=J250_RENDER_CUSTOM_VARYINGS;vc->word[1]=J250_RENDER_COMMAND_BYTES;
+            vc->word[2]=base_v;vc->word[3]=cnt;
+            for(UINT j=0;j<cnt;j++){
+                vc->word[4u+j]=vm.varying_regids[base_v+j];
+                vc->word[8u+j]=vm.varying_locs[base_v+j];
+                vc->word[12]|=(vm.varying_masks[base_v+j]&15u)<<(4u*j);
+                vc->word[13]|=(vm.varying_interp[base_v+j]&15u)<<(4u*j);
+            }
+        }
+    }
+    if(d->ps->programmable&&d->ps->program.resource_mask){
+        for(UINT s=0;s<16u;s++){
+            if(!(d->ps->program.resource_mask&(1u<<s)))continue;
+            View *v=d->inputs[s];Texture *tx=v?v->resource:NULL;
+            if(!tx||!tx->allocation||tx->mapped||tx->offered||tx->allocation==t->allocation)return FALSE;
+            UINT tidx=nalloc;
+            for(UINT m=0;m<nalloc;m++)if(allocs[m]==tx->allocation){tidx=m;break;}
+            if(tidx==nalloc){if(nalloc>=J250_RENDER_MAX_ALLOCATION_LIST)return FALSE;allocs[nalloc++]=tx->allocation;}
+            Sampler *smp=NULL;
+            for(UINT i=0;i<d->ps->program.count;i++){
+                const J250Instruction *ins=&d->ps->program.ins[i];
+                if(ins->op>=69u&&ins->op<=74u&&ins->tex_slot==s){
+                    if(ins->samp_slot>=16u)return FALSE;
+                    smp=d->samplers[ins->samp_slot];break;
+                }
+            }
+            struct j250_render_command *tc=&extraCmds[extraCount++];
+            tc->word[0]=J250_RENDER_CUSTOM_TEXTURE;tc->word[1]=J250_RENDER_COMMAND_BYTES;
+            tc->word[2]=s;tc->word[3]=tidx;
+            tc->word[4]=smp?(smp->bits|(smp->address_w<<6)|(smp->mip_filter<<8)):0u;
+            tc->word[5]=v->firstMip;tc->word[6]=v->mipCount?v->mipCount:tx->levels;
+            tc->word[7]=smp?smp->min_lod:0u;tc->word[8]=smp?smp->max_lod:0u;tc->word[9]=smp?smp->lod_bias:0u;
+        }
+    }
+    if((d->blend&&d->blend->mode==3u)||(d->depth&&d->depth->state.stencil_enable)){
+        struct j250_render_command *bc=&extraCmds[extraCount++];
+        bc->word[0]=J250_RENDER_CUSTOM_BLEND;bc->word[1]=J250_RENDER_COMMAND_BYTES;
+        if(d->blend){
+            const J250BlendState *bs=&d->blend->state;
+            bc->word[2]=(bs->enable?1u:0u)|((bs->mask&15u)<<1)|
+                        (packBlendFactorA3xx(bs->src)<<5)|(packBlendFactorA3xx(bs->dst)<<10)|
+                        (packBlendOpA3xx(bs->op)<<15)|(packBlendFactorA3xx(bs->src_alpha)<<18)|
+                        (packBlendFactorA3xx(bs->dst_alpha)<<23)|(packBlendOpA3xx(bs->op_alpha)<<28);
+            for(UINT k=0;k<4u;k++)memcpy(&bc->word[3u+k],&d->blendFactor[k],4u);
+        }else{
+            bc->word[2]=(15u<<1);
+        }
+        if(d->depth&&d->depth->state.stencil_enable){
+            const J250DepthState *ds=&d->depth->state;
+            UINT ffunc=ds->face[0].func?(ds->face[0].func-1u):7u;
+            UINT bfunc=ds->face[1].func?(ds->face[1].func-1u):7u;
+            bc->word[7]=1u|((ffunc&7u)<<1)|(packStencilOpA3xx(ds->face[0].fail)<<4)|
+                        (packStencilOpA3xx(ds->face[0].depth_fail)<<8)|(packStencilOpA3xx(ds->face[0].pass)<<12)|
+                        ((d->stencilRef&255u)<<16)|((ds->read_mask&255u)<<24);
+            bc->word[8]=(ds->write_mask&255u)|(ds->face[1].enable?(1u<<8):0u)|((bfunc&7u)<<9)|
+                        (packStencilOpA3xx(ds->face[1].fail)<<12)|(packStencilOpA3xx(ds->face[1].depth_fail)<<16)|
+                        (packStencilOpA3xx(ds->face[1].pass)<<20);
+        }
+    }
+    if(d->hasViewport==1||(indexed&&base!=0)||(d->raster&&(d->raster->depth_bias_scale||d->raster->depth_bias_offset||d->raster->depth_clip_disable))){
+        struct j250_render_command *rc=&extraCmds[extraCount++];
+        rc->word[0]=J250_RENDER_CUSTOM_RASTER;rc->word[1]=J250_RENDER_COMMAND_BYTES;
+        if(d->hasViewport==1){
+            rc->word[2]=(UINT)d->viewport.TopLeftX;rc->word[3]=(UINT)d->viewport.TopLeftY;
+            rc->word[4]=(UINT)d->viewport.Width;rc->word[5]=(UINT)d->viewport.Height;
+            memcpy(&rc->word[6],&d->viewport.MinDepth,4u);
+            float zrange=d->viewport.MaxDepth-d->viewport.MinDepth;
+            memcpy(&rc->word[7],&zrange,4u);
+            rc->word[11]|=2u;
+        }
+        if(d->raster){
+            rc->word[8]=d->raster->depth_bias_scale;
+            rc->word[9]=d->raster->depth_bias_offset;
+            if(d->raster->depth_clip_disable)rc->word[11]|=1u;
+        }
+        if(indexed)rc->word[10]=(UINT)base;
+    }
+
+    UINT ncmds=continuation?*pending+2u:3u+attrCount+extraCount;
+    if(ncmds>J250_RENDER_MAX_COMMANDS)return FALSE;
+    UINT cmdsBytes=sizeof(struct j250_render_batch_header)+ncmds*sizeof(struct j250_render_command);
+    if(cmdsBytes>d->commandBytes||nalloc>d->listEntries)return FALSE;
+    struct j250_render_batch_header hdr={0};
+    hdr.magic=J250_RENDER_USER_BATCH_MAGIC;hdr.version=J250_RENDER_USER_ABI_VERSION;
+    hdr.total_bytes=cmdsBytes;hdr.command_count=ncmds;
+
+    struct j250_render_command cmd[3]={0};
+    cmd[0].word[0]=J250_RENDER_CUSTOM_STATE;cmd[0].word[1]=J250_RENDER_COMMAND_BYTES;
+    cmd[0].word[2]=0u;cmd[0].word[3]=depIdx;cmd[0].word[4]=1u;cmd[0].word[5]=2u;cmd[0].word[6]=vbIdx0;
+    cmd[0].word[7]=texIdx;
+    cmd[0].word[8]=d->vs->ir3Bytes;cmd[0].word[9]=d->ps->ir3Bytes;
+    cmd[0].word[10]=(vm.instruction_groups&1023u)|((vm.full_registers&63u)<<10)|
+                    ((vm.constant_vec4s&1023u)<<16)|((vm.varying_count&31u)<<26);
+    cmd[0].word[11]=(fm->instruction_groups&1023u)|((fm->full_registers&63u)<<10)|
+                    ((fm->constant_vec4s&1023u)<<16)|((fm->sysval_components&63u)<<26);
+    cmd[0].word[12]=(vm.position_regid&255u)|((fm->color_regid[0]&255u)<<8)|
+                    ((fm->depth_regid&255u)<<16)|((input&&drawSampler(d)?drawSampler(d)->bits:0u)<<24);
+    for(UINT k=0;k<4u&&k<vm.varying_count;k++){
+        cmd[0].word[13]|=(vm.varying_regids[k]&255u)<<(8u*k);
+        cmd[0].word[14]|=(vm.varying_locs[k]&255u)<<(8u*k);
+    }
+    BOOL clipped=(pending||left||top||right!=(LONG)t->width||bottom!=(LONG)t->height);
+    UINT dtest=(d->depth&&d->depth->state.depth_enable)?1u:0u;
+    UINT dwrite=(d->depth&&d->depth->state.depth_write)?1u:0u;
+    UINT dfunc=(d->depth&&d->depth->state.depth_func)?(d->depth->state.depth_func-1u):7u;
+    UINT blendMode=d->blend?d->blend->mode:0u;
+    if((blendMode==1u||blendMode==2u)&&!d->depthView&&d->ps->nativePlan&&
+       j250_comp_opaque(&d->ps->plan,input&&input->format==DXGI_FORMAT_B8G8R8X8_UNORM))
+        blendMode=0;
+    cmd[0].word[15]=blendMode|((d->raster?d->raster->cull:6u)<<2)|
+                    (clipped?(1u<<5):0u)|(dtest<<6)|(dwrite<<7)|((dfunc&7u)<<8)|
+                    ((vm.half_registers&63u)<<11)|((fm->half_registers&63u)<<17)|
+                    ((fm->flags&J250_IR3_NEEDS_PIXEL_LOD)?(1u<<23):0u);
+
+    cmd[1].word[0]=J250_RENDER_CUSTOM_CONSTANTS;cmd[1].word[1]=J250_RENDER_COMMAND_BYTES;
+    cmd[1].word[2]=vsCbIdx;cmd[1].word[3]=vsConstVec4s;
+    cmd[1].word[4]=fsCbIdx;cmd[1].word[5]=fsConstVec4s;
+    cmd[1].word[6]=ibIdx;cmd[1].word[7]=indexed?d->indexSize:0u;
+    cmd[1].word[8]=indexed?(d->indexOffset+start*d->indexSize):0u;
+    cmd[1].word[9]=(vm.total_input_components&255u)|((fm->total_input_components&255u)<<8)|
+                   ((fm->barycentric_regid&255u)<<16)|((vm.point_size_regid&255u)<<24);
+    cmd[1].word[10]=((strip?6u:4u)&255u)|((instances&0xffffu)<<8);
+    /* Draw bases and the real index bounds (fd3_draw.c VFD_INDEX_MIN/MAX,
+     * VFD_INSTANCEID_OFFSET and VFD_INDEX_OFFSET). */
+    UINT ibMin=0u,ibMax=count?count-1u:0u;
+    if(indexed){
+        const BYTE *ip=d->ib->buffer+d->indexOffset+start*d->indexSize;
+        ibMin=0xffffffffu;ibMax=0u;
+        for(UINT q=0;q<count;q++){
+            UINT v=d->indexSize==2u?((UINT)ip[q*2u]|((UINT)ip[q*2u+1u]<<8)):
+                ((UINT)ip[q*4u]|((UINT)ip[q*4u+1u]<<8)|((UINT)ip[q*4u+2u]<<16)|((UINT)ip[q*4u+3u]<<24));
+            if(v<ibMin)ibMin=v;
+            if(v>ibMax)ibMax=v;
+        }
+        if(!count)ibMin=ibMax=0u;
+    }
+    cmd[1].word[11]=start;
+    cmd[1].word[12]=first;
+    cmd[1].word[13]=ibMin;
+    cmd[1].word[14]=ibMax;
+    cmd[1].word[15]=1u;
+
+    cmd[2].word[0]=J250_RENDER_CUSTOM_DRAW;cmd[2].word[1]=J250_RENDER_COMMAND_BYTES;
+    cmd[2].word[2]=count;cmd[2].word[3]=d->stride[d->layout->element[0].slot];
+    if(clipped){
+        cmd[2].word[4]=((UINT)left&0xffffu)|(((UINT)top&0xffffu)<<16);
+        cmd[2].word[5]=((UINT)right&0xffffu)|(((UINT)bottom&0xffffu)<<16);
+    }
+
+    BYTE *dst=(BYTE*)d->commands;
+    memcpy(dst,&hdr,sizeof(hdr));dst+=sizeof(hdr);
+    /* A single DrawIndexed has immutable bindings. Keep the initial state,
+     * then append just the index range and scissor for each later quad. */
+    if(continuation)dst+=*pending*sizeof(cmd[0]);
+    else {memcpy(dst,&cmd[0],sizeof(cmd[0]));dst+=sizeof(cmd[0]);}
+    memcpy(dst,&cmd[1],sizeof(cmd[1]));dst+=sizeof(cmd[1]);
+    if(!continuation){
+        for(UINT a=0;a<attrCount;a++){memcpy(dst,&attrCmds[a],sizeof(attrCmds[a]));dst+=sizeof(attrCmds[a]);}
+        for(UINT e=0;e<extraCount;e++){memcpy(dst,&extraCmds[e],sizeof(extraCmds[e]));dst+=sizeof(extraCmds[e]);}
+    }
+    memcpy(dst,&cmd[2],sizeof(cmd[2]));
+    if(pending){
+        if(!last && ncmds+2u<=J250_RENDER_MAX_COMMANDS && cmdsBytes+2u*sizeof(cmd[0])<=d->commandBytes){
+            *pending=ncmds;
+            return TRUE;
+        }
+        *pending=0;
+    }
+
+    memset(d->list,0,nalloc*sizeof(*d->list));
+    for(UINT i=0;i<nalloc;i++){
+        d->list[i].hAllocation=allocs[i];
+        /* CUSTOM_STATE captures the depth attachment as writable even
+         * when the draw disables depth writes. */
+        if(i==0||i==depIdx)d->list[i].WriteOperation=1;
+    }
+    D3DDDICB_RENDER r={0};
+    r.NumAllocations=nalloc;r.hContext=d->context;r.CommandLength=cmdsBytes;
+    d->failure=d->cb->pfnRenderCb(d->rt,&r);
+    if(SUCCEEDED(d->failure)&&!buffers(d,r.pNewCommandBuffer,r.NewCommandBufferSize,
+                                      r.pNewAllocationList,r.NewAllocationListSize))d->failure=E_FAIL;
+    if(FAILED(d->failure)){fail(d,d->failure);return TRUE;}
+    d->nativeDrawsSubmitted++;
+    return TRUE;
+    #undef vm
 }
 static void submitVertices(Device *d,Texture *t,Texture *input,UINT count)
 {
@@ -707,6 +1354,55 @@ static int softwareVertex(Device *d,UINT index,UINT instance,UINT first,const J2
     else if(d->vs->programmable)memcpy(v->uv,out[2],8);
     return 1;
 }
+#ifdef J250_WP81
+/* Bound small primitives before cache and GMEM scheduling. Only use simple
+ * transforms with positive W; retain the application scissor on uncertainty.
+ * The native VS still runs on the original buffers and indices. */
+static void boundTiles(Device *d,Texture *t,const J250TriangleStream *stream,
+                       UINT offset,UINT count,UINT first,const J250Constants *cb,
+                       LONG *left,LONG *top,LONG *right,LONG *bottom)
+{
+    if(!count||count>96||d->depthView)return;
+    if((!d->blend||!d->blend->mode)&&count>6)return;
+    if(d->vs->programmable){
+        const J250Program *p=&d->vs->program;
+        if(p->position_reg!=0||p->outputs[0]!=15u)return;
+        for(UINT i=0;i<p->count;i++)switch(p->ins[i].op){
+        case 0:case 15:case 16:case 17:case 50:case 54:case 56:case 62:break;
+        default:return;
+        }
+    }
+    FLOAT x0=0,y0=0,w=(FLOAT)t->width,h=(FLOAT)t->height;
+    if(d->hasViewport==1){
+        x0=d->viewport.TopLeftX;y0=d->viewport.TopLeftY;
+        w=d->viewport.Width;h=d->viewport.Height;
+    }
+    LONG l=*right,r=*left,u=*bottom,b=*top;
+    UINT seen[16]={0};
+    for(UINT i=0;i<count;i++){
+        UINT index;J250SwVertex v;
+        if(j250_draw_vertex(stream,offset+i,&index)!=1)return;
+        /* Within this instance the transform is immutable. A collision
+         * only causes another evaluation, never a skipped vertex. */
+        if(index!=~0u&&seen[index&15u]==index+1u)continue;
+        seen[index&15u]=index+1u;
+        if(!softwareVertex(d,index,0,first,cb,&v))return;
+        if(!(v.p[3]>=0.01f && v.p[3]<=65536.f))return;
+        FLOAT x=x0+(1.f+v.p[0]/v.p[3])*w*.5f;
+        FLOAT y=y0+(1.f-v.p[1]/v.p[3])*h*.5f;
+        if(!(x>=-8192.f&&x<=8192.f&&y>=-8192.f&&y<=8192.f))return;
+        if((LONG)x-2<l)l=(LONG)x-2;
+        if((LONG)x+3>r)r=(LONG)x+3;
+        if((LONG)y-2<u)u=(LONG)y-2;
+        if((LONG)y+3>b)b=(LONG)y+3;
+    }
+    if(l>=*right||r<=*left||u>=*bottom||b<=*top)return;
+    if(l>*left)*left=l;
+    if(r<*right)*right=r;
+    if(u>*top)*top=u;
+    if(b<*bottom)*bottom=b;
+}
+#endif
 /* 1: native eligible, 0: requires reference renderer, -1: invalid fetch. */
 static int nativeVertex(Device *d,UINT index,UINT instance,UINT first,J250SwVertex *v,const J250Constants cb[2][J250_VM_CB])
 {
@@ -776,7 +1472,16 @@ static void softwareDraw(Device *d,Texture *t,Texture *input,J250TriangleStream 
         tex.bgra=colorLayout(input->format);tex.bits=drawSampler(d)->bits;target.texture=&tex;
     }
     hr=lockTexture(d,t,D3D10_DDI_CPU_ACCESS_MASK,0,&map);
-    if(FAILED(hr)){if(input)releaseMap(d,input);fail(d,hr);return;}
+    if(FAILED(hr)){
+        if(input)releaseMap(d,input);
+#ifdef J250_WP81_TRACE
+        if(!d->vs->ir3Ready){fail(d,hr);return;}
+        if(!d->ps->ir3Ready){fail(d,hr);return;}
+        if(!d->layout||!d->layout->mask){fail(d,hr);return;}
+        if(FAILED(d->failure)){fail(d,hr);return;}
+#endif
+        fail(d,hr);return;
+    }
     target.pixels=map.pData;target.pitch=map.RowPitch;
     UINT order[3];int next=0,fault=0;target.execution_fault=&fault;
     for(UINT instance=0;instance<instances&&!fault;instance++){
@@ -909,6 +1614,49 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
     /* Cache a complete native batch during preflight. Small draws (including
      * desktop quads) then need only one pass through VS, clipping and fetch.
      * No commands are published until the entire draw has passed. */
+    if(scheduled&&d->vs->ir3Ready&&d->ps->ir3Ready&&(!d->blend||d->blend->mode<=3u)){
+#ifdef J250_WP81
+        /* Rejoin adjacent ranges from the same DrawIndexed when they
+         * touch the same blocks. Keep the original primitive order, packet
+         * boundary and exact index bytes. Never join separate API draws. */
+        if(indexed&&!strip&&instances==1&&count>96&&count%3u==0){
+            UINT pending=0;
+            for(UINT offset=0;offset<count;){
+                UINT n=count-offset>96u?96u:count-offset;
+                LONG l=left,u=top,r=right,b=bottom;
+                boundTiles(d,t,&stream,offset,n,first,nativeCB[0],&l,&u,&r,&b);
+                while(!d->depthView&&n<384u&&offset+n<count&&(offset+n)%(8u*96u)){
+                    UINT more=count-offset-n;
+                    if(more>96u)more=96u;
+                    LONG x=left,y=top,endx=right,endy=bottom;
+                    boundTiles(d,t,&stream,offset+n,more,first,nativeCB[0],&x,&y,&endx,&endy);
+                    if(!j250_same_blocks(l,u,r,b,x,y,endx,endy))break;
+                    if(x<l)l=x;
+                    if(y<u)u=y;
+                    if(endx>r)r=endx;
+                    if(endy>b)b=endy;
+                    n+=more;
+                }
+                BOOL last=offset+n==count||((offset+n)%(8u*96u))==0;
+                if(!submitCustomIr3Draw(d,t,input,n,start+offset,base,TRUE,FALSE,1,first,l,u,r,b,&pending,last)){
+                    fail(d,FAILED(d->failure)?d->failure:E_NOTIMPL);return;
+                }
+                if(FAILED(d->failure))return;
+                if(!pending)t->history=t->cleared=0;
+                offset+=n;
+            }
+            return;
+        }
+        if(instances==1)boundTiles(d,t,&stream,0,count,first,nativeCB[0],&left,&top,&right,&bottom);
+#endif
+        if(submitCustomIr3Draw(d,t,input,count,start,base,indexed,strip,instances,first,left,top,right,bottom,NULL,TRUE)){
+            t->history=t->cleared=0;return;
+        }
+    }
+    if(d->strictHardware){
+        d->softwareDrawsRejected++;
+        fail(d,E_NOTIMPL);return;
+    }
     UINT order[3],total=0;int next=0;
     BOOL cached=scheduled&&!software;
     for(UINT instance=0;instance<instances;instance++){
@@ -1013,9 +1761,9 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
     t->history=total;
 }
 static void APIENTRY drawTriangle(D3D10DDI_HDEVICE h,UINT count,UINT start)
-{emitDraw(h,count,start,0,FALSE,1,0);}
+{frameStep(((Device*)h.pDrvPrivate),11);emitDraw(h,count,start,0,FALSE,1,0);}
 static void APIENTRY drawIndexed(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base)
-{emitDraw(h,count,start,base,TRUE,1,0);}
+{frameStep(((Device*)h.pDrvPrivate),11);emitDraw(h,count,start,base,TRUE,1,0);}
 static void APIENTRY drawInstanced(D3D10DDI_HDEVICE h,UINT count,UINT instances,UINT start,UINT first)
 {emitDraw(h,count,start,0,FALSE,instances,first);}
 static void APIENTRY drawIndexedInstanced(D3D10DDI_HDEVICE h,UINT count,UINT instances,UINT start,INT base,UINT first)
@@ -1045,27 +1793,53 @@ static Texture *surface(Device *d,DXGI_DDI_HRESOURCE h)
 }
 static HRESULT APIENTRY presentFrame(DXGI_DDI_ARG_PRESENT *a)
 {
+    if(a&&a->hDevice)presentStep(((Device*)a->hDevice),0);
     DXGIDDICB_PRESENT p={0};
     Device *d;
     Texture *src,*dst;
     if(!a||!a->hDevice||a->SrcSubResourceIndex||a->DstSubResourceIndex)return E_INVALIDARG;
     d=(Device*)a->hDevice;
-    if(!d->present||!d->context||(a->Flags.Value&~1U))return DXGI_ERROR_UNSUPPORTED;
+    presentStep(d,1);
+    if(a->Flags.Flip)presentStep(d,2);
+    if(a->Flags.Blt)presentStep(d,3);
+    if(a->Flags.Value&~3u)presentStep(d,4);
+    if(a->hDstResource)presentStep(d,5);
+    if(!d->present||!d->context)return DXGI_ERROR_UNSUPPORTED;
+#ifdef J250_WP81
+    if(a->Flags.Flip){
+        DXGI_DDI_PRESENT_FLAGS flip={0};flip.Flip=1;
+        if(a->Flags.Value!=flip.Value||a->hDstResource)return DXGI_ERROR_UNSUPPORTED;
+    }else
+#endif
+    if(a->Flags.Value&~1U)return DXGI_ERROR_UNSUPPORTED;
     src=surface(d,a->hSurfaceToPresent);dst=surface(d,a->hDstResource);
+    presentStep(d,6);
     if(!src||(a->hDstResource&&!dst)||src==dst)return E_INVALIDARG;
+    presentStep(d,7);
+    if(a->Flags.Flip&&!(src->bind&D3D10_DDI_BIND_PRESENT))return DXGI_ERROR_UNSUPPORTED;
+    presentStep(d,8);
     if(FAILED(d->failure))return d->failure;
     p.hContext=d->context;p.pDXGIContext=a->pDXGIContext;
     p.hSrcAllocation=src->allocation;p.hDstAllocation=dst?dst->allocation:0;
-    return d->present(d->rt,&p);
+    presentStep(d,9);
+    HRESULT result=d->present(d->rt,&p);
+    presentStep(d,FAILED(result)?11:10);
+    if(FAILED(result)){
+        for(UINT bit=0;bit<16;bit++)if((UINT)result&(1u<<bit))presentStep(d,12+bit);
+    }
+    return result;
 }
 static HRESULT APIENTRY mode(DXGI_DDI_ARG_SETDISPLAYMODE *a)
 {
     D3DDDICB_SETDISPLAYMODE m={0};
+    if(a&&a->hDevice)frameStep(((Device*)a->hDevice),12);
     Texture *t=a?surface((Device*)a->hDevice,a->hResource):NULL;
     if(!t||a->SubResourceIndex)return E_INVALIDARG;
     if(!t->owner->cb->pfnSetDisplayModeCb)return DXGI_ERROR_UNSUPPORTED;
     m.hPrimaryAllocation=t->allocation;
-    return t->owner->cb->pfnSetDisplayModeCb(t->owner->rt,&m);
+    HRESULT result=t->owner->cb->pfnSetDisplayModeCb(t->owner->rt,&m);
+    if(SUCCEEDED(result))frameStep(t->owner,14);
+    return result;
 }
 static HRESULT APIENTRY priority(DXGI_DDI_ARG_SETRESOURCEPRIORITY *a)
 {
@@ -1074,10 +1848,12 @@ static HRESULT APIENTRY priority(DXGI_DDI_ARG_SETRESOURCEPRIORITY *a)
     if(!t)return E_INVALIDARG;
     if(!t->owner->cb->pfnSetPriorityCb)return DXGI_ERROR_UNSUPPORTED;
     p.NumAllocations=1;p.HandleList=&t->allocation;p.pPriorities=&a->Priority;
-    return t->owner->cb->pfnSetPriorityCb(t->owner->rt,&p);
+    HRESULT result=t->owner->cb->pfnSetPriorityCb(t->owner->rt,&p);
+    return result;
 }
 static HRESULT APIENTRY residency(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *a)
 {
+    if(a&&a->hDevice)frameStep(((Device*)a->hDevice),23);
     D3DDDICB_QUERYRESIDENCY q={0};
     D3DDDI_RESIDENCYSTATUS status;
     Device *d;
@@ -1098,12 +1874,14 @@ static HRESULT APIENTRY residency(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *a)
 }
 static HRESULT APIENTRY gammaCaps(DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *a)
 {
+    if(a&&a->hDevice)frameStep(((Device*)a->hDevice),24);
     if(!a||!a->pGammaCapabilities)return E_INVALIDARG;
     memset(a->pGammaCapabilities,0,sizeof(*a->pGammaCapabilities));
     return DXGI_ERROR_UNSUPPORTED;
 }
 static HRESULT APIENTRY rotateResources(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
 {
+    if(a&&a->hDevice)frameStep(((Device*)a->hDevice),25);
     Device *d;
     Texture *first;
     if(!a||!a->pResources||!a->Resources||a->Resources>16)return E_INVALIDARG;
@@ -1137,8 +1915,34 @@ static HRESULT APIENTRY bltFrame(DXGI_DDI_ARG_BLT *a)
 }
 static void APIENTRY checkFormat(D3D10DDI_HDEVICE h,DXGI_FORMAT format,UINT *out)
 {
+    UINT flags=0,wire=0,bc=0;
     (void)h;
-    if(out)*out=colorFormat(format)?D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_BLENDABLE:0;
+    if(dxgiToWireFormat(format,&wire,&bc,&bc)){
+        flags=D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+        if(format==DXGI_FORMAT_B8G8R8A8_UNORM||format==DXGI_FORMAT_R8G8B8A8_UNORM||
+           format==DXGI_FORMAT_B8G8R8X8_UNORM||format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB||
+           format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||format==DXGI_FORMAT_R10G10B10A2_UNORM){
+            flags|=D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
+        }
+    }
+    if(out)*out=flags;
+}
+static void APIENTRY checkCounterInfo(D3D10DDI_HDEVICE h,D3D10DDI_COUNTER_INFO *out)
+{
+    (void)h;
+    /* No device-dependent performance counters are exposed. */
+    if(out)memset(out,0,sizeof(*out));
+}
+static void APIENTRY checkCounter(D3D10DDI_HDEVICE h,D3D10DDI_QUERY query,
+    D3D10DDI_COUNTER_TYPE *type,UINT *active,LPSTR name,UINT *names,
+    LPSTR units,UINT *unitBytes,LPSTR description,UINT *descriptionBytes)
+{
+    (void)query;(void)type;(void)name;(void)units;(void)description;
+    if(active)*active=0;
+    if(names)*names=0;
+    if(unitBytes)*unitBytes=0;
+    if(descriptionBytes)*descriptionBytes=0;
+    fail(h.pDrvPrivate,E_INVALIDARG);
 }
 static void APIENTRY checkSamples(D3D10DDI_HDEVICE h,DXGI_FORMAT format,UINT samples,UINT *out)
 {
@@ -1147,6 +1951,7 @@ static void APIENTRY checkSamples(D3D10DDI_HDEVICE h,DXGI_FORMAT format,UINT sam
 }
 static void APIENTRY flushImmediate(D3D10DDI_HDEVICE h)
 {
+    frameStep(((Device*)h.pDrvPrivate),26);
     Device *d=h.pDrvPrivate;
     /* Every batch is submitted by send before returning to the runtime. */
     if(FAILED(d->failure))fail(d,d->failure);
@@ -1158,7 +1963,7 @@ static void APIENTRY createLayout(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATEELE
 {
     Device *d=h.pDrvPrivate;Layout *l=out.pDrvPrivate;
     (void)rt;
-    if(!l||!a||!a->NumElements||a->NumElements>3||!a->pVertexElements){fail(d,E_INVALIDARG);return;}
+    if(!l||!a||!a->NumElements||a->NumElements>J250_IA_REGS||!a->pVertexElements){fail(d,E_INVALIDARG);return;}
     memset(l,0,sizeof(*l));
     for(UINT i=0;i<a->NumElements;i++){
         const D3D10DDIARG_INPUT_ELEMENT_DESC *e=a->pVertexElements+i;
@@ -1172,6 +1977,11 @@ static void APIENTRY createLayout(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATEELE
         case DXGI_FORMAT_R8G8B8A8_UINT:fmt=J250_IA_UINT8;break;
         case DXGI_FORMAT_R8G8B8A8_SINT:fmt=J250_IA_SINT8;break;
         case DXGI_FORMAT_R8G8B8A8_SNORM:fmt=J250_IA_SNORM8;break;
+        case DXGI_FORMAT_R16G16_FLOAT:fmt=J250_IA_HALF2;break;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:fmt=J250_IA_HALF4;break;
+        case DXGI_FORMAT_R16G16_UNORM:fmt=J250_IA_UNORM16_2;break;
+        case DXGI_FORMAT_R16G16_SNORM:fmt=J250_IA_SNORM16_2;break;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:fmt=J250_IA_BGRA8_UNORM;break;
         default:break;
         }
         UINT per=e->InputSlotClass==D3D10_DDI_INPUT_PER_INSTANCE_DATA;
@@ -1191,10 +2001,13 @@ static void APIENTRY createRaster(D3D10DDI_HDEVICE h,const D3D10_DDI_RASTERIZER_
 {
     Device *d=h.pDrvPrivate;Raster *r=out.pDrvPrivate;
     (void)rt;
-    if(!r||!a||a->FillMode!=D3D10_DDI_FILL_SOLID||a->CullMode<1||a->CullMode>3||
-       a->DepthBias||a->SlopeScaledDepthBias!=0||!a->DepthClipEnable){fail(d,E_NOTIMPL);return;}
+    if(!r||!a||a->FillMode!=D3D10_DDI_FILL_SOLID||a->CullMode<1||a->CullMode>3){fail(d,E_NOTIMPL);return;}
     r->owner=d;r->cull=(a->CullMode-1U)|(a->FrontCounterClockwise?0:4);
     r->scissor=a->ScissorEnable;
+    r->depth_clip_disable=!a->DepthClipEnable;
+    float dbf=(float)a->DepthBias;
+    memcpy(&r->depth_bias_offset,&dbf,4u);
+    memcpy(&r->depth_bias_scale,&a->SlopeScaledDepthBias,4u);
 }
 static SIZE_T APIENTRY depthSize(D3D10DDI_HDEVICE h,const D3D10_DDI_DEPTH_STENCIL_DESC *a)
 {(void)h;(void)a;return sizeof(Depth);}
@@ -1247,6 +2060,13 @@ static void APIENTRY clearDepthView(D3D10DDI_HDEVICE h,D3D10DDI_HDEPTHSTENCILVIE
     Device *d=h.pDrvPrivate;View *v=view.pDrvPrivate;Texture *t=v?v->resource:NULL;
     if(!t||t->owner!=d||!t->isDepth||(flags&~3u)||(flags&v->flags)||
        (t->format!=DXGI_FORMAT_D24_UNORM_S8_UINT&&(flags&2u))){fail(d,E_INVALIDARG);return;}
+    if(t->allocation&&d->cb->pfnRenderCb){
+        UINT val=(t->format==DXGI_FORMAT_D16_UNORM)?j250_depth16(depth):
+                 j250_depth_clear(0u,t->format==DXGI_FORMAT_D24_UNORM_S8_UINT,flags,depth,stencil);
+        submitRect(d,t,NULL,0,0,0,0,t->width,t->height,val);
+        return;
+    }
+    if(d->strictHardware){d->softwareDrawsRejected++;fail(d,E_NOTIMPL);return;}
     uint32_t *pixels=(uint32_t*)t->buffer;
     if(t->format==DXGI_FORMAT_D16_UNORM){
         UINT value=j250_depth16(depth);
@@ -1321,6 +2141,8 @@ static void APIENTRY createBlend(D3D10DDI_HDEVICE h,const D3D10_1_DDI_BLEND_DESC
         bs->src=r->SrcBlend;bs->dst=r->DestBlend;bs->op=r->BlendOp;
         bs->src_alpha=r->SrcBlendAlpha;bs->dst_alpha=r->DestBlendAlpha;bs->op_alpha=r->BlendOpAlpha;
         b->mode=3;
+        if(bs->mask==15u&&bs->op==1u&&bs->op_alpha==1u&&bs->src==2u&&
+           bs->src_alpha==2u&&bs->dst==1u&&bs->dst_alpha==1u)b->mode=0;
         if(bs->mask==15u&&bs->op==1u&&bs->op_alpha==1u&&bs->src_alpha==2u&&bs->dst_alpha==6u&&bs->dst==6u&&(bs->src==2u||bs->src==5u))b->mode=bs->src==2u?1u:2u;
     }else if(bs->mask!=15u)b->mode=3;
     b->owner=d;
@@ -1350,11 +2172,12 @@ static void APIENTRY createSrv(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATESHADER
     if(v)v->resource=NULL;
     if(!v||!t||t->owner!=d||!(t->bind&D3D10_DDI_BIND_SHADER_RESOURCE)||!t->allocation||
        (!colorFormat(t->format))||a->Format!=t->format||
-       a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D||a->Tex2D.MostDetailedMip||
-       a->Tex2D.MipLevels!=1||a->Tex2D.ArraySize!=1||a->Tex2D.FirstArraySlice||t->views==~0U){
+       a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D||a->Tex2D.MostDetailedMip>=t->levels||
+       !a->Tex2D.MipLevels||a->Tex2D.MipLevels>t->levels-a->Tex2D.MostDetailedMip||
+       a->Tex2D.ArraySize!=1||a->Tex2D.FirstArraySlice||t->views==~0U){
         fail(d,E_INVALIDARG);return;
     }
-    v->flags=0;v->resource=t;t->views++;
+    v->flags=0;v->resource=t;v->firstMip=a->Tex2D.MostDetailedMip;v->mipCount=a->Tex2D.MipLevels;t->views++;
 }
 static void APIENTRY destroySrv(D3D10DDI_HDEVICE h,D3D10DDI_HSHADERRESOURCEVIEW handle)
 {
@@ -1382,9 +2205,17 @@ static void APIENTRY createSampler(D3D10DDI_HDEVICE h,const D3D10_DDI_SAMPLER_DE
     Device *d=h.pDrvPrivate;Sampler *s=out.pDrvPrivate;
     (void)rt;
     if(s)memset(s,0,sizeof(*s));
-    if(!a||!s||(a->Filter&~0x15U)||a->AddressU<1||a->AddressU>3||a->AddressV<1||a->AddressV>3||
-       a->MipLODBias!=0.0f||!(a->MinLOD<=0&&a->MaxLOD>=0)){fail(d,E_INVALIDARG);return;}
-    s->bits=((a->Filter>>4)&1)|((a->Filter>>1)&2)|((a->AddressU%3)<<2)|((a->AddressV%3)<<4);
+    if(!a||!s||(a->Filter&~0x95U)||a->AddressU<1||a->AddressU>5||a->AddressV<1||a->AddressV>5){fail(d,E_INVALIDARG);return;}
+    UINT au=a->AddressU<=3?a->AddressU:1u;
+    UINT av=a->AddressV<=3?a->AddressV:1u;
+    UINT aw=a->AddressW<=3?a->AddressW:1u;
+    s->min_filter=(a->Filter>>4)&1u;
+    s->mag_filter=(a->Filter>>2)&1u;
+    s->mip_filter=a->Filter&1u;
+    s->address_u=(au%3u);s->address_v=(av%3u);s->address_w=(aw%3u);
+    s->bits=s->min_filter|(s->mag_filter<<1)|(s->address_u<<2)|(s->address_v<<4);
+    if(a->MinLOD>0.f)s->min_lod=(UINT)(a->MinLOD*64.f)&0x3ffu;
+    if(a->MaxLOD>0.f&&a->MaxLOD<16.f)s->max_lod=(UINT)(a->MaxLOD*64.f)&0x3ffu;
     s->owner=d;
 }
 static void APIENTRY destroySampler(D3D10DDI_HDEVICE h,D3D10DDI_HSAMPLER handle)
@@ -1455,65 +2286,112 @@ static void deviceFunctions11_0(D3D11DDI_DEVICEFUNCS *f)
 static void deviceFunctions11_1(D3D11_1DDI_DEVICEFUNCS *f)
 {
     memset(f,0,sizeof(*f));
-#include "j250_device_common.inc"
-    f->pfnCalcPrivateRasterizerStateSize=rasterSize11_1;f->pfnCreateRasterizerState=createRaster11_1;
-    f->pfnCalcPrivateBlendStateSize=blendSize11_1;f->pfnCreateBlendState=createBlend11_1;
-    f->pfnCalcPrivateShaderSize=shaderSize11_1;
-    f->pfnCreateVertexShader=createVS11_1;f->pfnCreatePixelShader=createPS11_1;
-    f->pfnResourceCopyRegion=copyRegion11_1;f->pfnResourceUpdateSubresourceUP=updatePixels11_1;
-    f->pfnDefaultConstantBufferUpdateSubresourceUP=updatePixels11_1;
-    f->pfnGsSetConstantBuffers=f->pfnHsSetConstantBuffers=f->pfnDsSetConstantBuffers=f->pfnCsSetConstantBuffers=unusedCB1;
-    f->pfnVsSetConstantBuffers=vsConstants11_1;f->pfnPsSetConstantBuffers=psConstants11_1;
-    f->pfnFlush=flush11_1;f->pfnDiscard=discard11_1;f->pfnClearView=clearView11_1;
-    f->pfnCheckDirectFlipSupport=directFlip11_1;
-    f->pfnDynamicConstantBufferMapNoOverwrite=mapTexture;
+#include "j250_device_11plus.inc"
     f->pfnRelocateDeviceFuncs=relocate11_1;
 }
+#ifdef J250_WP81
+static void APIENTRY checkSamples13(D3D10DDI_HDEVICE h,DXGI_FORMAT format,UINT samples,UINT flags,UINT *out)
+{
+    if(flags){if(out)*out=0;return;}
+    checkSamples(h,format,samples,out);
+}
+static void APIENTRY relocate13(D3D10DDI_HDEVICE h,D3DWDDM1_3DDI_DEVICEFUNCS *table)
+{(void)h;(void)table;}
+static void deviceFunctions13(D3DWDDM1_3DDI_DEVICEFUNCS *f)
+{
+    memset(f,0,sizeof(*f));
+#define J250_TABLE_13
+#include "j250_device_11plus.inc"
+#undef J250_TABLE_13
+    f->pfnRelocateDeviceFuncs=relocate13;
+}
+#endif
 static BOOL interfaceSupported(UINT interface,UINT version)
 {
+#ifdef J250_WP81
+    if(interface==D3DWDDM1_3_DDI_INTERFACE_VERSION)
+        return (version>>16)>=D3DWDDM1_3_DDI_BUILD_VERSION;
+#endif
     return interface==D3D11_1_DDI_INTERFACE_VERSION||
         (interface==D3D11_0_DDI_INTERFACE_VERSION&&(version>>16)>=D3D11_0_DDI_BUILD_VERSION);
 }
 static SIZE_T APIENTRY deviceSize(D3D10DDI_HADAPTER h,const D3D10DDIARG_CALCPRIVATEDEVICESIZE *a)
-{ return h.pDrvPrivate==&adapterTag && a && interfaceSupported(a->Interface,a->Version)?sizeof(Device):0; }
+{
+    BOOL valid=VALID_ADAPTER(h) && a && interfaceSupported(a->Interface,a->Version);
+#ifdef J250_WP81_PROBE
+    /* Record phone 9.x selection before rejecting an unknown table ABI. */
+    if(a && a->Interface==0xb0001u)traceStep(h,28);
+#endif
+    traceStep(h,valid?5:6);
+    return valid?sizeof(Device):0;
+}
 static HRESULT APIENTRY createDevice(D3D10DDI_HADAPTER h,D3D10DDIARG_CREATEDEVICE *a)
 {
     D3DDDICB_CREATECONTEXT ctx={0};Device *d;HRESULT hr;
-    if(h.pDrvPrivate!=&adapterTag || !a || !interfaceSupported(a->Interface,a->Version) ||
+    traceStep(h,7);
+    if(!VALID_ADAPTER(h) || !a || !interfaceSupported(a->Interface,a->Version) ||
        !a->hDrvDevice.pDrvPrivate || !a->p11DeviceFuncs || !a->pKTCallbacks ||
        !a->p11UMCallbacks || !a->p11UMCallbacks->pfnSetErrorCb)return E_INVALIDARG;
     d=a->hDrvDevice.pDrvPrivate;
     memset(d,0,sizeof(*d));d->ddiInterface=a->Interface;d->cb=a->pKTCallbacks;d->rt=a->hRTDevice.handle;
+#ifdef J250_WP81_TRACE
+    d->traceHandle=h;
+#endif
+    {
+        WCHAR strictVal[8]={0};
+        if(GetEnvironmentVariableW(L"J250_STRICT_HARDWARE",strictVal,8)&&strictVal[0]==L'1')
+            d->strictHardware=1u;
+    }
     if(!d->rt || !d->cb->pfnCreateContextCb || !d->cb->pfnDestroyContextCb ||
        !d->cb->pfnAllocateCb || !d->cb->pfnDeallocateCb || !d->cb->pfnRenderCb)return E_INVALIDARG;
     d->error=a->p11UMCallbacks->pfnSetErrorCb;d->layer=a->hRTCoreLayer;
     ctx.EngineAffinity=1;
     hr=d->cb->pfnCreateContextCb(d->rt,&ctx);
+    traceStep(h,FAILED(hr)?8:9);
     if(FAILED(hr))return hr;
     d->context=ctx.hContext;
     if(!d->context || !buffers(d,ctx.pCommandBuffer,ctx.CommandBufferSize,ctx.pAllocationList,ctx.AllocationListSize)){
         if(d->context)destroyDevice(a->hDrvDevice);
         return E_FAIL;
     }
+#ifdef J250_WP81
+    if(a->Interface==D3DWDDM1_3_DDI_INTERFACE_VERSION)deviceFunctions13(a->pWDDM1_3DeviceFuncs);
+    else
+#endif
     if(a->Interface==D3D11_1_DDI_INTERFACE_VERSION)deviceFunctions11_1(a->p11_1DeviceFuncs);
     else deviceFunctions11_0(a->p11DeviceFuncs);
     if(a->DXGIBaseDDI.pDXGIBaseCallbacks)d->present=a->DXGIBaseDDI.pDXGIBaseCallbacks->pfnPresentCb;
     if(a->DXGIBaseDDI.pDXGIDDIBaseFunctions)dxgiFunctions(a);
-    if(a->Interface==D3D11_1_DDI_INTERFACE_VERSION&&a->ppfnRetrieveSubObject)
+    if(a->Interface>=D3D11_1_DDI_INTERFACE_VERSION&&a->ppfnRetrieveSubObject)
         *a->ppfnRetrieveSubObject=retrieveSubObject;
     return S_OK;
 }
 static HRESULT APIENTRY versions(D3D10DDI_HADAPTER h,UINT32 *count,UINT64 *out)
 {
-    if(h.pDrvPrivate!=&adapterTag || !count)return E_INVALIDARG;
+    if(!VALID_ADAPTER(h) || !count)return E_INVALIDARG;
+    traceStep(h,!out?1:(*count<2u?2:3));
+#if defined(J250_WP81) && !defined(J250_WP81_PROBE)
+    if(out&&*count<3u){*count=3;return DXGI_ERROR_MORE_DATA;}
+    if(out){out[0]=D3DWDDM1_3_DDI_SUPPORTED;out[1]=D3D11_1_DDI_SUPPORTED;out[2]=D3D11_0_DDI_SUPPORTED;}
+    *count=3;return S_OK;
+#else
     if(out&&*count<2u){*count=2;return DXGI_ERROR_MORE_DATA;}
-    if(out){out[0]=D3D11_1_DDI_SUPPORTED;out[1]=D3D11_0_DDI_SUPPORTED;}
+    if(out){
+        out[0]=D3D11_1_DDI_SUPPORTED;
+#ifdef J250_WP81_PROBE
+        out[1]=(UINT64)0xb0001u<<32;
+#else
+        out[1]=D3D11_0_DDI_SUPPORTED;
+#endif
+    }
     *count=2;return S_OK;
+#endif
 }
 static HRESULT APIENTRY caps(D3D10DDI_HADAPTER h,const D3D10_2DDIARG_GETCAPS *a)
 {
     UINT bytes;
-    if(h.pDrvPrivate!=&adapterTag||!a||!a->pData)return E_INVALIDARG;
+    if(!VALID_ADAPTER(h)||!a||!a->pData)return E_INVALIDARG;
+    traceStep(h,10u+((UINT)a->Type&15u));
     switch(a->Type){
     case D3D11DDICAPS_THREADING:bytes=sizeof(D3D11DDI_THREADING_CAPS);break;
     case D3D11DDICAPS_SHADER:bytes=sizeof(D3D11DDI_SHADER_CAPS);break;
@@ -1521,13 +2399,30 @@ static HRESULT APIENTRY caps(D3D10DDI_HADAPTER h,const D3D10_2DDIARG_GETCAPS *a)
     case D3D11_1DDICAPS_D3D11_OPTIONS:bytes=sizeof(D3D11_1DDI_D3D11_OPTIONS_DATA);break;
     case D3D11_1DDICAPS_ARCHITECTURE_INFO:bytes=sizeof(D3D11_1DDI_ARCHITECTURE_INFO_DATA);break;
     case D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT:bytes=sizeof(D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA);break;
-    default:return E_NOTIMPL;
+#ifdef J250_WP81
+    case D3DWDDM1_3DDICAPS_D3D11_OPTIONS1:bytes=sizeof(D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1);break;
+    case D3DWDDM1_3DDICAPS_MARKER:bytes=sizeof(D3DWDDM1_3DDI_MARKER_TYPE);break;
+#endif
+    default:traceStep(h,26);return E_NOTIMPL;
     }
-    if(a->DataSize!=bytes)return E_INVALIDARG;
+    if(a->DataSize!=bytes){traceStep(h,27);return E_INVALIDARG;}
     memset(a->pData,0,bytes);
     /* Opt-in shell trial. 9_1 is a test target, not a conformance claim.
      * Never advertise this in the display-only or scratch build. */
-#if defined(J250_SHELL_TRIAL_91) && !defined(J250_TEST_SCRATCH_DRAW)
+#if defined(J250_SHELL_TRIAL_93) && !defined(J250_TEST_SCRATCH_DRAW)
+    if(a->Type==D3D11DDICAPS_3DPIPELINESUPPORT)
+        ((D3D11DDI_3DPIPELINESUPPORT_CAPS*)a->pData)->Caps=
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_1)|
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_2)|
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_3);
+    else if(a->Type==D3D11_1DDICAPS_ARCHITECTURE_INFO)
+        ((D3D11_1DDI_ARCHITECTURE_INFO_DATA*)a->pData)->TileBasedDeferredRenderer=TRUE;
+    else if(a->Type==D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT){
+        D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA *mp=a->pData;
+        mp->PixelShaderMinPrecision=D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
+        mp->AllOtherStagesMinPrecision=D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
+    }
+#elif defined(J250_SHELL_TRIAL_91) && !defined(J250_TEST_SCRATCH_DRAW)
     if(a->Type==D3D11DDICAPS_3DPIPELINESUPPORT)
         ((D3D11DDI_3DPIPELINESUPPORT_CAPS*)a->pData)->Caps=
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_1);
@@ -1535,7 +2430,16 @@ static HRESULT APIENTRY caps(D3D10DDI_HADAPTER h,const D3D10_2DDIARG_GETCAPS *a)
     return S_OK;
 }
 static HRESULT APIENTRY closeAdapter(D3D10DDI_HADAPTER h)
-{ return h.pDrvPrivate==&adapterTag?S_OK:E_INVALIDARG; }
+{
+#ifdef J250_WP81_TRACE
+    TraceAdapter *t=traceAdapter(h);
+    if(!t)return E_INVALIDARG;
+    InterlockedExchange(&t->used,0);
+    return S_OK;
+#else
+    return VALID_ADAPTER(h)?S_OK:E_INVALIDARG;
+#endif
+}
 HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *a)
 {
     struct j250_render_adapter_info i={0};D3DDDICB_QUERYADAPTERINFO q={0};
@@ -1548,7 +2452,17 @@ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *a)
        i.size!=sizeof(i) || i.command_mask!=J250_RENDER_USER_COMMAND_MASK || !i.max_commands ||
        i.max_commands>J250_RENDER_MAX_COMMANDS || i.max_allocations<2 ||
        i.max_allocations>J250_RENDER_MAX_ALLOCATION_LIST || i.flags || i.reserved)return E_FAIL;
+#ifdef J250_WP81_TRACE
+    UINT slot=0;
+    while(slot<64 && InterlockedCompareExchange(&adapters[slot].used,1,0))++slot;
+    if(slot==64)return E_OUTOFMEMORY;
+    adapters[slot].rt=a->hRTAdapter.handle;
+    adapters[slot].query=a->pAdapterCallbacks->pfnQueryAdapterInfoCb;
+    a->hAdapter.pDrvPrivate=&adapters[slot];
+    traceStep(a->hAdapter,0);
+#else
     a->hAdapter.pDrvPrivate=(void*)&adapterTag;
+#endif
     f=a->pAdapterFuncs_2;f->pfnGetSupportedVersions=versions;f->pfnGetCaps=caps;
     f->pfnCalcPrivateDeviceSize=deviceSize;f->pfnCreateDevice=createDevice;f->pfnCloseAdapter=closeAdapter;
     return S_OK;

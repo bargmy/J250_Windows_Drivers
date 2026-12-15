@@ -19,7 +19,12 @@ static void compare(const J250Program *p,const J250CompPlan *plan,const float in
 int main(void)
 {
     J250Program p;J250CompPlan plan;unsigned rng=42;
+    assert(j250_same_blocks(32,64,96,128,33,65,95,127));
+    assert(!j250_same_blocks(32,64,96,128,31,65,95,127));
+    assert(!j250_same_blocks(32,64,96,128,33,65,97,127));
+    assert(!j250_same_blocks(32,64,96,128,33,65,95,129));
     assert(j250_program(&p,texps,sizeof(texps)/4,2)&&j250_comp_plan(&p,&plan)&&plan.textured);
+    assert(!j250_comp_opaque(&plan,1));
     for(unsigned i=0;i<10000;i++){
         float in[3][4]={{0}};
         for(unsigned r=1;r<3;r++)for(unsigned j=0;j<4;j++)in[r][j]=(float)(randword(&rng)>>24)/255.f;
@@ -30,6 +35,7 @@ int main(void)
         0x03001062,0x101032,1,0x03000065,0x1020f2,0,
         0x09000045,0x1020f2,0,0x101046,1,0x107e46,0,0x106000,0,0x0100003e};
     code[1]=sizeof(code)/4;assert(j250_program(&p,code,code[1],2)&&j250_comp_plan(&p,&plan));
+    assert(j250_comp_opaque(&plan,1)&&!j250_comp_opaque(&plan,0));
     float in[3][4]={{0},{.2f,.8f,.1f,.5f},{0}},out[3][4];
     compare(&p,&plan,in,NULL);
     /* Constant color and swizzle. */

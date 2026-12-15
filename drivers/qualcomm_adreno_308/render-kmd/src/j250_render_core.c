@@ -3,7 +3,7 @@
 #include <string.h>
 
 #define GENERATION_MAX 0x00ffffffu
-#define ALL_BINDS 0x000000ffu
+#define ALL_BINDS 0x000001ffu
 
 _Static_assert(sizeof(struct j250_render_resource_desc) == J250_RENDER_RESOURCE_DESC_BYTES,
                "resource wire layout");
@@ -33,11 +33,39 @@ static uint64_t align_up(uint64_t n, uint32_t alignment)
 
 static uint32_t pixel_bytes(uint32_t format)
 {
-    if (format >= J250_RENDER_FORMAT_BGRA8 && format <= J250_RENDER_FORMAT_D24S8)
+    switch (format) {
+    case J250_RENDER_FORMAT_A8:
+        return 1u;
+    case J250_RENDER_FORMAT_R16:
+    case J250_RENDER_FORMAT_B5G6R5:
+    case J250_RENDER_FORMAT_B5G5R5A1:
+    case J250_RENDER_FORMAT_D16:
+        return 2u;
+    case J250_RENDER_FORMAT_BGRA8:
+    case J250_RENDER_FORMAT_BGRX8:
+    case J250_RENDER_FORMAT_RGBA8:
+    case J250_RENDER_FORMAT_RGBX8:
+    case J250_RENDER_FORMAT_D24S8:
+    case J250_RENDER_FORMAT_R32:
+    case J250_RENDER_FORMAT_BGRA8_SRGB:
+    case J250_RENDER_FORMAT_RGBA8_SRGB:
+    case J250_RENDER_FORMAT_R16G16F:
+    case J250_RENDER_FORMAT_R32F:
+    case J250_RENDER_FORMAT_R10G10B10A2:
+    case J250_RENDER_FORMAT_D32F:
         return 4u;
-    if (format == J250_RENDER_FORMAT_R16) return 2u;
-    if (format == J250_RENDER_FORMAT_R32) return 4u;
-    return 0u;
+    case J250_RENDER_FORMAT_R16G16B16A16F:
+        return 8u;
+    case J250_RENDER_FORMAT_R32G32B32A32F:
+        return 16u;
+    case J250_RENDER_FORMAT_BC1:
+        return 8u; /* bytes per 4x4 block */
+    case J250_RENDER_FORMAT_BC2:
+    case J250_RENDER_FORMAT_BC3:
+        return 16u; /* bytes per 4x4 block */
+    default:
+        return 0u;
+    }
 }
 
 static uint32_t handle_of(uint32_t index, const struct j250_render_resource *r)
@@ -112,10 +140,14 @@ static int make_layout(const struct j250_resource_manager *m,
         !d->levels || d->levels > J250_RENDER_MAX_LEVELS || !d->array_size ||
         d->array_size > J250_RENDER_MAX_ARRAY_SIZE ||
         (d->bind_flags & (J250_RENDER_BIND_VERTEX_BUFFER | J250_RENDER_BIND_INDEX_BUFFER |
-                          J250_RENDER_BIND_CONSTANT_BUFFER))) return J250_RENDER_INVALID;
-    if (d->format == J250_RENDER_FORMAT_D24S8) {
+                          J250_RENDER_BIND_CONSTANT_BUFFER | J250_RENDER_BIND_SHADER_BINARY))) return J250_RENDER_INVALID;
+    if (j250_render_is_depth_format(d->format)) {
         if (d->bind_flags & J250_RENDER_BIND_RENDER_TARGET) return J250_RENDER_INVALID;
     } else if (d->bind_flags & J250_RENDER_BIND_DEPTH_STENCIL) return J250_RENDER_INVALID;
+    if (j250_render_is_bc_format(d->format)) {
+        if (d->bind_flags & (J250_RENDER_BIND_RENDER_TARGET | J250_RENDER_BIND_DEPTH_STENCIL))
+            return J250_RENDER_INVALID;
+    }
     largest = d->width > d->height ? d->width : d->height;
     max_levels = 1u;
     while (largest > 1u) { largest >>= 1; ++max_levels; }
@@ -125,8 +157,10 @@ static int make_layout(const struct j250_resource_manager *m,
         width = d->width; height = d->height;
         for (level = 0; level < d->levels; ++level) {
             struct j250_render_subresource *sub = &r->sub[r->subresource_count];
-            uint64_t pitch = align_up((uint64_t)width * bpp, J250_RENDER_ROW_ALIGNMENT);
-            uint64_t length = pitch * height;
+            uint32_t row_elems = j250_render_is_bc_format(d->format) ? ((width + 3u) >> 2) : width;
+            uint32_t row_count = j250_render_is_bc_format(d->format) ? ((height + 3u) >> 2) : height;
+            uint64_t pitch = align_up((uint64_t)row_elems * bpp, J250_RENDER_ROW_ALIGNMENT);
+            uint64_t length = pitch * row_count;
             end = align_up(end, J250_RENDER_ROW_ALIGNMENT);
             if (end + length > m->capacity_bytes) return J250_RENDER_NO_MEMORY;
             sub->offset = (uint32_t)end;
@@ -309,6 +343,14 @@ static int command_valid(struct j250_resource_manager *m, struct j250_render_job
     case J250_RENDER_FILL_BUFFER: first_reserved = 6u; break;
     case J250_RENDER_COPY_TEXTURE2D: first_reserved = 12u; break;
     case J250_RENDER_CLEAR_TEXTURE2D: first_reserved = 9u; break;
+    case J250_RENDER_CUSTOM_STATE: first_reserved = 16u; break;
+    case J250_RENDER_CUSTOM_DRAW: first_reserved = 6u; break;
+    case J250_RENDER_CUSTOM_CONSTANTS: first_reserved = 16u; break;
+    case J250_RENDER_CUSTOM_ATTR: first_reserved = 7u; break;
+    case J250_RENDER_CUSTOM_VARYINGS: first_reserved = 14u; break;
+    case J250_RENDER_CUSTOM_TEXTURE: first_reserved = 10u; break;
+    case J250_RENDER_CUSTOM_BLEND: first_reserved = 9u; break;
+    case J250_RENDER_CUSTOM_RASTER: first_reserved = 12u; break;
     default: return J250_RENDER_UNSUPPORTED;
     }
     for (i = first_reserved; i < 16u; ++i) if (w[i]) return J250_RENDER_INVALID;
@@ -378,6 +420,147 @@ static int command_valid(struct j250_resource_manager *m, struct j250_render_job
         if (pixel_bytes(dst->desc.format) != 4u) return J250_RENDER_UNSUPPORTED;
         if (!rectangle(dst, w[3], w[4], w[5], w[6], w[7])) return J250_RENDER_INVALID;
         return J250_RENDER_OK;
+    case J250_RENDER_CUSTOM_STATE: {
+        const struct j250_render_resource *vs_buf, *fs_buf, *vb_buf, *depth_tex = NULL, *tex = NULL;
+        uint32_t vs_grp = w[10] & 1023u, vs_reg = (w[10] >> 10) & 63u;
+        uint32_t vs_cst = (w[10] >> 16) & 1023u, var_cnt = (w[10] >> 26) & 31u;
+        uint32_t fs_grp = w[11] & 1023u, fs_reg = (w[11] >> 10) & 63u;
+        uint32_t fs_cst = (w[11] >> 16) & 1023u;
+        uint32_t blend = w[15] & 3u, cull = (w[15] >> 2) & 7u, clip = (w[15] >> 5) & 1u;
+        if ((w[10] >> 31) || (w[15] & ~0x00ffffffu) || blend > 3u || cull > 6u || (cull & 3u) == 3u)
+            return J250_RENDER_INVALID;
+        if (!vs_grp || vs_grp > 512u || vs_reg > 48u || vs_cst > 512u || var_cnt > 16u ||
+            !fs_grp || fs_grp > 512u || fs_reg > 48u || fs_cst > 512u)
+            return J250_RENDER_INVALID;
+        if (w[4] == w[5] || (w[6] && (w[4] == w[6] || w[5] == w[6]))) return J250_RENDER_INVALID;
+        result = get_resource(m, job, w[2], J250_RENDER_BIND_RENDER_TARGET, J250_RENDER_TEXTURE2D, &dst);
+        if (result != J250_RENDER_OK) return result;
+        if (!j250_render_color32(dst->desc.format) || dst->desc.width > 4096u ||
+            !dst->desc.levels || dst->desc.array_size != 1u || (dst->sub[0].row_pitch & 127u))
+            return J250_RENDER_UNSUPPORTED;
+        if (w[3]) {
+            if (w[3] == w[2]) return J250_RENDER_INVALID;
+            result = get_resource(m, job, w[3], J250_RENDER_BIND_DEPTH_STENCIL, J250_RENDER_TEXTURE2D, &depth_tex);
+            if (result != J250_RENDER_OK) return result;
+            if (!j250_render_is_depth_format(depth_tex->desc.format) ||
+                depth_tex->desc.width != dst->desc.width || depth_tex->desc.height != dst->desc.height)
+                return J250_RENDER_INVALID;
+        }
+        result = get_resource(m, job, w[4], J250_RENDER_BIND_SHADER_BINARY, J250_RENDER_BUFFER, &vs_buf);
+        if (result != J250_RENDER_OK) return result;
+        result = get_resource(m, job, w[5], J250_RENDER_BIND_SHADER_BINARY, J250_RENDER_BUFFER, &fs_buf);
+        if (result != J250_RENDER_OK) return result;
+        if (!w[8] || (w[8] & 7u) || w[8] > vs_buf->desc.byte_length ||
+            !w[9] || (w[9] & 7u) || w[9] > fs_buf->desc.byte_length)
+            return J250_RENDER_INVALID;
+        if (w[6]) {
+            result = get_resource(m, job, w[6], J250_RENDER_BIND_VERTEX_BUFFER, J250_RENDER_BUFFER, &vb_buf);
+            if (result != J250_RENDER_OK) return result;
+            job->custom_vb_bytes = vb_buf->desc.byte_length;
+        } else {
+            job->custom_vb_bytes = 0u;
+        }
+        if (w[7]) {
+            if (w[7] == w[2] || w[7] == w[3]) return J250_RENDER_INVALID;
+            result = get_resource(m, job, w[7], J250_RENDER_BIND_SHADER_RESOURCE, J250_RENDER_TEXTURE2D, &tex);
+            if (result != J250_RENDER_OK) return result;
+        }
+        job->has_custom_state = 1u;
+        job->custom_target_w = dst->desc.width;
+        job->custom_target_h = dst->desc.height;
+        job->custom_clip = clip;
+        job->custom_has_attrs = 0u;
+        job->custom_prim_type = 0u;
+        job->custom_index_size = 0u;
+        job->custom_ib_bytes = 0u;
+        job->custom_index_offset = 0u;
+        return J250_RENDER_OK;
+    }
+    case J250_RENDER_CUSTOM_CONSTANTS: {
+        const struct j250_render_resource *cb, *ib;
+        if (!job->has_custom_state) return J250_RENDER_INVALID;
+        if (w[3] > 512u || w[5] > 512u || (w[3] && !w[2]) || (w[5] && !w[4]))
+            return J250_RENDER_INVALID;
+        if (w[2]) {
+            result = get_resource(m, job, w[2], J250_RENDER_BIND_CONSTANT_BUFFER, J250_RENDER_BUFFER, &cb);
+            if (result != J250_RENDER_OK) return result;
+            if ((uint64_t)w[3] * 16u > cb->desc.byte_length) return J250_RENDER_INVALID;
+        }
+        if (w[4]) {
+            result = get_resource(m, job, w[4], J250_RENDER_BIND_CONSTANT_BUFFER, J250_RENDER_BUFFER, &cb);
+            if (result != J250_RENDER_OK) return result;
+            if ((uint64_t)w[5] * 16u > cb->desc.byte_length) return J250_RENDER_INVALID;
+        }
+        if (w[7] && w[7] != 2u && w[7] != 4u) return J250_RENDER_INVALID;
+        if (w[6]) {
+            if (!w[7] || (w[8] & 3u)) return J250_RENDER_INVALID;
+            result = get_resource(m, job, w[6], J250_RENDER_BIND_INDEX_BUFFER, J250_RENDER_BUFFER, &ib);
+            if (result != J250_RENDER_OK) return result;
+            if (w[8] >= ib->desc.byte_length) return J250_RENDER_INVALID;
+            job->custom_index_size = w[7];
+            job->custom_ib_bytes = ib->desc.byte_length;
+            job->custom_index_offset = w[8];
+        } else if (w[7] || w[8]) {
+            return J250_RENDER_INVALID;
+        }
+        job->custom_prim_type = w[10] & 255u;
+        if (w[15] > 1u || (w[15] && w[13] > w[14])) return J250_RENDER_INVALID;
+        return J250_RENDER_OK;
+    }
+    case J250_RENDER_CUSTOM_ATTR: {
+        const struct j250_render_resource *vb;
+        if (!job->has_custom_state || job->custom_has_attrs >= 16u) return J250_RENDER_INVALID;
+        if ((w[3] & 3u) || w[4] > 256u || (w[4] & 3u)) return J250_RENDER_INVALID;
+        result = get_resource(m, job, w[2], J250_RENDER_BIND_VERTEX_BUFFER, J250_RENDER_BUFFER, &vb);
+        if (result != J250_RENDER_OK) return result;
+        if (w[3] >= vb->desc.byte_length) return J250_RENDER_INVALID;
+        job->custom_has_attrs++;
+        return J250_RENDER_OK;
+    }
+    case J250_RENDER_CUSTOM_VARYINGS: {
+        if (!job->has_custom_state || w[2] >= 16u || !w[3] || w[3] > 4u || w[2] + w[3] > 16u)
+            return J250_RENDER_INVALID;
+        return J250_RENDER_OK;
+    }
+    case J250_RENDER_CUSTOM_TEXTURE: {
+        const struct j250_render_resource *tex;
+        if (!job->has_custom_state || w[2] >= 16u) return J250_RENDER_INVALID;
+        result = get_resource(m, job, w[3], J250_RENDER_BIND_SHADER_RESOURCE, J250_RENDER_TEXTURE2D, &tex);
+        if (result != J250_RENDER_OK) return result;
+        if (w[5] >= tex->desc.levels || w[6] > tex->desc.levels - w[5]) return J250_RENDER_INVALID;
+        return J250_RENDER_OK;
+    }
+    case J250_RENDER_CUSTOM_BLEND:
+    case J250_RENDER_CUSTOM_RASTER:
+        if (!job->has_custom_state) return J250_RENDER_INVALID;
+        return J250_RENDER_OK;
+    case J250_RENDER_CUSTOM_DRAW: {
+        uint32_t vcount = w[2], vstride = w[3];
+        if (!job->has_custom_state) return J250_RENDER_INVALID;
+        if (!vcount || vcount > 65535u) return J250_RENDER_INVALID;
+        if (job->custom_prim_type != 6u && (vcount % 3u)) return J250_RENDER_INVALID;
+        if (job->custom_prim_type == 6u && vcount < 3u) return J250_RENDER_INVALID;
+        if (job->custom_has_attrs) {
+            if (vstride && (vstride > 256u || (vstride & 3u))) return J250_RENDER_INVALID;
+        } else {
+            if (!job->custom_vb_bytes || vstride < 16u || vstride > 256u || (vstride & 3u) ||
+                (!job->custom_index_size && (uint64_t)vcount * vstride > job->custom_vb_bytes))
+                return J250_RENDER_INVALID;
+        }
+        if (job->custom_index_size) {
+            if ((uint64_t)job->custom_index_offset + (uint64_t)vcount * job->custom_index_size > job->custom_ib_bytes)
+                return J250_RENDER_INVALID;
+        }
+        if (job->custom_clip) {
+            uint32_t l = w[4] & 0xffffu, t = w[4] >> 16;
+            uint32_t r = w[5] & 0xffffu, b = w[5] >> 16;
+            if (l >= r || t >= b || r > job->custom_target_w || b > job->custom_target_h)
+                return J250_RENDER_INVALID;
+        } else if (w[4] || w[5]) {
+            return J250_RENDER_INVALID;
+        }
+        return J250_RENDER_OK;
+    }
     default: return J250_RENDER_UNSUPPORTED;
     }
 }

@@ -11,13 +11,37 @@ typedef LONG NTSTATUS;
 #include "j250_sw_raster.h"
 #include "j250_input_fetch.h"
 #include "j250_compositor.h"
+#include "j250_sm4_to_tgsi.h"
+#include "j250_ir3_link.h"
 #include "../project/windows/driver/include/j250_draw.h"
 
-typedef struct Shader { struct Device *owner; UINT stage,position,color,textured,programmable,nativePlan; J250CompPlan plan; J250Program program; } Shader;
+typedef struct Shader {
+    struct Device *owner;
+    UINT stage,position,color,textured,programmable,nativePlan,tgsiReady,ir3Ready,ir3Bytes;
+    D3DKMT_HANDLE gpuAlloc;
+    D3DKMT_HANDLE constAlloc;
+    UINT uploadedVec4s;
+    uint32_t uploadedConstants[512];
+    HANDLE gpuRt;
+    struct j250_a3xx_shader_meta ir3Meta;
+    struct j250_ir3_binary ir3Bin;
+    uint32_t ir3Words[1024];
+    J250CompPlan plan;
+    J250Program program;
+} Shader;
 typedef struct Blend { struct Device *owner; UINT mode; J250BlendState state; } Blend;
-typedef struct Sampler { struct Device *owner; UINT bits; } Sampler;
+typedef struct Sampler {
+    struct Device *owner;
+    UINT bits, min_filter, mag_filter, mip_filter;
+    UINT address_u, address_v, address_w;
+    UINT min_lod, max_lod, lod_bias;
+} Sampler;
 typedef struct Layout {struct Device *owner;J250InputElement element[J250_IA_REGS];UINT mask;} Layout;
-typedef struct Raster {struct Device *owner;UINT cull,scissor;} Raster;
+typedef struct Raster {
+    struct Device *owner;
+    UINT cull, scissor;
+    UINT depth_bias_scale, depth_bias_offset, depth_clip_disable;
+} Raster;
 typedef struct Depth {struct Device *owner;J250DepthState state;} Depth;
 typedef struct Device {
     UINT ddiInterface;
@@ -28,9 +52,13 @@ typedef struct Device {
     PFND3D10DDI_SETERROR_CB error;
     const D3DDDI_DEVICECALLBACKS *cb;
     void *commands;
-    UINT commandBytes;
+    UINT commandBytes,listEntries;
     D3DDDI_ALLOCATIONLIST *list;
     HRESULT failure;
+#ifdef J250_WP81_TRACE
+    D3D10DDI_HADAPTER traceHandle;
+    UINT firstErrorLine;
+#endif
     struct Texture *vb[J250_IA_SLOTS],*ib,*constant[2][J250_VM_CB];
     /* D3D11.1 offsets/counts are in 16-byte constants, not bytes. */
     UINT constantFirst[2][J250_VM_CB],constantCount[2][J250_VM_CB];
@@ -50,6 +78,13 @@ typedef struct Device {
     UINT uv[J250_MAX_VERTICES][2];
     D3D10_DDI_PRIMITIVE_TOPOLOGY topology;
     J250_DRAW_BATCH batch;
+    char tgsiBuf[32768];
+    uint32_t vsConstDwords[512], fsConstDwords[512];
+    struct j250_ir3_binary tmpIr3Bin;
+    struct j250_a3xx_shader_meta tmpLinkMeta;
+    struct j250_render_command attrCmds[J250_A3XX_MAX_VTX_ATTRS];
+    struct j250_render_command extraCmds[24];
+    UINT strictHardware, nativeDrawsSubmitted, softwareDrawsRejected;
 } Device;
 
 typedef struct Texture {
@@ -57,11 +92,12 @@ typedef struct Texture {
     HANDLE rt;
     D3DKMT_HANDLE allocation;
     DXGI_FORMAT format;
-    UINT width,height,views,bind,access,mapped,usage,isBuffer,isDepth,misc,offered;
+    UINT width,height,levels,arraySize,views,bind,access,mapped,usage,isBuffer,isDepth,misc,offered;
     BYTE *buffer;
+    UINT gpuCurrent;
     UINT vertices[J250_MAX_VERTICES*8],vertexCount,background,cleared,byteCount,history;
 } Texture;
-typedef struct View { Texture *resource; UINT flags; } View;
+typedef struct View { Texture *resource; UINT flags, firstMip, mipCount; } View;
 typedef struct Batch {
     struct j250_render_batch_header header;
     struct j250_render_command command;

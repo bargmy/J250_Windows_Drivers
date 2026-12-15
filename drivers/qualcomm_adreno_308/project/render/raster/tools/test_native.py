@@ -29,6 +29,7 @@ def run(out, cc):
          [RASTER / "src/j250_a3xx_raster.c", GPU / "src/j250_gpu.c",
           RASTER / "tests/test_gpu_gmem.c"]),
     ]
+    cases.append(("batched-submission", cases[1][1]+["-DJ250_TEST_CONTIGUOUS_TILES=1"], cases[1][2]))
     results = []
     for name, defines, sources in cases:
         binary = out / name

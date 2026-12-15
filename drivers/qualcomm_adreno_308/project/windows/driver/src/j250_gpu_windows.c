@@ -122,7 +122,13 @@ static void GpuWrite(void *context,uint32_t offset,uint32_t value)
     if(!g->Csr || (offset&3U) || offset>J250_GPU_CSR_BYTES-4U) {
         g->SoftwareFault=1U;return;
     }
-    *(volatile ULONG *)(g->Csr+offset)=value;J250MemoryBarrier();
+    *(volatile ULONG *)(g->Csr+offset)=value;
+#ifdef J250_WP81_RENDER
+    /* ME_DATA and PFP_DATA are repeated writes to one Device register.
+     * The loader drains each stream before selecting another port. */
+    if(offset==0x1faU*4U || offset==0x1caU*4U)return;
+#endif
+    J250MemoryBarrier();
 }
 
 static uint32_t SmmuRead(void *context,uint32_t offset)
@@ -226,26 +232,52 @@ VOID J250GpuReport(J250_DEVICE *d,ULONG stage,NTSTATUS status)
     r->SoftwareFault=g->SoftwareFault;r->SmmuResult=(ULONG)g->SmmuResult;
     r->SelfTestMask=g->SelfTestMask;
     r->GpuFills=g->GpuFills;r->FillFailures=g->FillFailures;
+#ifdef J250_WP81_RENDER
+    /* Slots 22..24 accumulate UMD and pixel observations across draws. */
+    for(i=6;i<22U;++i)if(i!=13&&i!=14)r->Reserved[i]=i<10U?g->Smmu.readback_values[i]:0;
+#else
     for(i=0;i<25U;++i)r->Reserved[i]=i<10U?g->Smmu.readback_values[i]:0;
+#endif
     r->Reserved[10]=g->Fault.global_fsr;r->Reserved[11]=g->Fault.fsr;
-    r->Reserved[12]=g->Fault.far_low;r->Reserved[13]=g->Fault.far_high;r->Reserved[14]=g->Fault.syndrome;
+    r->Reserved[12]=g->Fault.far_low;
+#ifndef J250_WP81_RENDER
+    r->Reserved[13]=g->Fault.far_high;
+    r->Reserved[14]=g->Fault.syndrome;
+#endif
     r->Reserved[15]=g->BeforeAttach[0];r->Reserved[16]=g->BeforeAttach[1];
     r->Reserved[17]=g->AfterAttach[0];r->Reserved[18]=g->AfterAttach[1];
-    r->Reserved[15]=g->CpMeStatus;r->Reserved[16]=g->CpQueue;r->Reserved[24]=g->CpError;
+    r->Reserved[15]=g->CpMeStatus;r->Reserved[16]=g->CpQueue;
     r->Reserved[19]=g->TestRead;r->Reserved[20]=g->TestWrite;r->Reserved[21]=g->TestFence;
-    r->Reserved[22]=g->TestKind;r->Reserved[23]=g->TestWord;
+#ifndef J250_WP81_RENDER
+    r->Reserved[22]=g->TestKind;
+#endif
+#ifndef J250_WP81_RENDER
+    r->Reserved[23]=g->TestWord;r->Reserved[24]=g->CpError;
     r->Reserved[0]=g->PartialFrames;r->Reserved[1]=g->LastPixels;r->Reserved[2]=g->TotalPixelsK;
+#endif
 #if J250_ENABLE_RASTER_SMOKE
     for(i=0;i<4;++i)r->Reserved[15+i]=g->DrawCounters[i];
+#ifndef J250_WP81_RENDER
     r->Reserved[3]=g->DrawStatus;r->Reserved[4]=g->DrawBusy;r->Reserved[5]=g->DrawWord;
+#endif
     r->Reserved[6]=g->DrawFence;r->Reserved[7]=g->DrawRead;r->Reserved[8]=g->DrawWrite;
 #endif
     r->Reserved[9]=d->DirectFrames;
     d->MoveFrames=g->MoveFrames;d->MoveRects=g->MoveRects;
     d->DirtyRects=g->DirtyRects;d->FullFrames=g->FullFrames;
     r->Reserved[19]=d->CapturePitch;r->Reserved[20]=d->CaptureCalls;
-    r->Reserved[21]=d->CaptureTicks;r->Reserved[22]=d->UploadTicks;
+    r->Reserved[21]=d->CaptureTicks;
+#ifndef J250_WP81_RENDER
+    r->Reserved[22]=d->UploadTicks;
+#endif
+#ifndef J250_WP81_RENDER
     r->Reserved[23]=d->EngineTicks;r->Reserved[24]=d->TimerHz;
+#endif
+#if J250_ENABLE_RENDER_BACKEND
+    r->Reserved[19]=d->NativeDrawAttempts;
+    r->Reserved[20]=d->NativeDrawSuccess;
+    r->Reserved[21]=d->NativeDrawStatus;
+#endif
     J250MemoryBarrier();r->Sequence=seq+1U;J250MemoryBarrier();g->Sequence=seq+1U;
 }
 
@@ -792,7 +824,16 @@ static J250_GPU_PRESENT_RESULT PresentLocked(J250_DEVICE *d,ULONG width,ULONG he
     if(box.left>=box.right || box.top>=box.bottom)return J250_GPU_PRESENT_COMPLETE;
     /* Already composited, same pitch. The panel ignores X. Preserve the
      * cached canonical image for moves and do not submit a redundant copy. */
+#if defined(J250_WP81)
+#if J250_WIDTH != 540 || J250_HEIGHT != 960 || J250_ENABLE_RENDER_BACKEND
+#error WP8.1 display-only presentation requires the native 540x960 path
+#endif
+    /* A full native frame can use the existing, self-tested A3xx copy
+     * path. Keep small dirty updates on the write-combined CPU mapping. */
+    if(!replace && !shared && d->DirectWrites && d->BytesPerPixel==4 && d->Snapshot.Pitch==pitch){
+#else
     if(!shared && d->DirectWrites && d->BytesPerPixel==4 && d->Snapshot.Pitch==pitch){
+#endif
         ULONG now=KeQueryPerformanceCounter(NULL).LowPart;
         UCHAR *out=(UCHAR *)d->Framebuffer;
         if(InterlockedCompareExchange(&g->Busy,TRUE,FALSE)){

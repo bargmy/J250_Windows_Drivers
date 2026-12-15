@@ -75,12 +75,13 @@ class Image:
 
 
 def build(args,out):
-    sources = [ROOT/'src/j250_render_core.c',ROOT/'windows/j250_kmd_objects.c',
+    sources = [ROOT/'src/j250_render_core.c',ROOT/'tests/pair_fixture.c',
                ROOT.parent/'vm/src/j250_vm.c',ROOT/'tests/test_kmd_arm.c']
     binary = out/'kmd-test-arm.dll'
     symbols = out/'kmd-test-arm.map'
     with tempfile.TemporaryDirectory(prefix='wdk-',dir=out) as temp:
         opts = flags(args.clang,args.wdk,overlay(args.wdk,Path(temp)))
+        opts = [*opts,'-DJ250_PAIR_FIXTURE=1']
         objects = []
         for source in sources:
             obj = out/(source.stem+'.obj')

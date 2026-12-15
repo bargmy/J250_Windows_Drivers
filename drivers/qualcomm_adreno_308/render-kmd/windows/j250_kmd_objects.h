@@ -15,6 +15,9 @@ typedef NTSTATUS (*J250_PRIMARY_BIND)(PVOID,ULONG,ULONG,ULONG,ULONG);
 NTSTATUS J250RenderSelectPrimary(J250_RENDER_KMD_ADAPTER *,CONST DXGKARG_SETVIDPNSOURCEADDRESS *,
                                  J250_PRIMARY_BIND,PVOID);
 typedef struct J250_KMD_RENDER_OPS {
+#ifdef J250_WP81_TIMING
+    struct jp_state *Profile;
+#endif
     PVOID Context;
     /* PASSIVE_LEVEL: actual execution backend is initialized and usable. */
     BOOLEAN (*Ready)(PVOID Context);
@@ -28,6 +31,8 @@ typedef struct J250_KMD_RENDER_OPS {
     NTSTATUS (*Restart)(PVOID Context);
 } J250_KMD_RENDER_OPS;
 
+/* Private command generated only by DxgkDdiPresent. */
+#define J250_KMD_FLIP 0x464c4950u
 typedef struct J250_KMD_RENDER_WORK {
     ULONG PacketToken, Epoch, SubmissionFenceId, ContextId;
     BOOLEAN NullRendering, ContextSwitch;
@@ -39,10 +44,13 @@ typedef struct J250_KMD_RENDER_WORK {
      * completing this ordered barrier, including when NullRendering was set.
      * No previous resource may remain bound to an asynchronous GPU DMA client. */
     const struct j250_render_job *Job;
+    const struct j250_render_job *SecondJob;
+    ULONG SecondToken;
+    ULONG TileFlags;
 } J250_KMD_RENDER_WORK;
 
 typedef struct J250_KMD_ALLOCATION_SNAPSHOT {
-    ULONG CoreHandle, GpuAddress, ByteLength, ResidentPageCount;
+    ULONG CoreHandle, GpuAddress, ByteLength, ResidentPageCount, WriteAccess;
     HANDLE RuntimeDevice;
     struct j250_vm *AddressSpace;
     const uint32_t *PhysicalPages;

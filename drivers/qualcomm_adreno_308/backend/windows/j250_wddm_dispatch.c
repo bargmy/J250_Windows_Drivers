@@ -1,5 +1,20 @@
 /* SPDX-License-Identifier: MIT */
 #include "j250_wddm_backend.h"
+#ifdef J250_WP81_RENDER
+#include "j250_gpu_diagnostics.h"
+/* Sole WP render build: reserve JGD1 slots 0..5 for startup diagnostics.
+ * The display-only build uses these for copy statistics. */
+static void StartupResult(J250_DEVICE *d,ULONG slot,NTSTATUS status)
+{
+    if(d && d->Handoff){
+        volatile J250_GPU_DIAGNOSTICS *r=(volatile J250_GPU_DIAGNOSTICS *)
+            ((volatile UCHAR *)d->Handoff+J250_GPU_DIAG_OFFSET);
+        r->Reserved[slot+1]=(ULONG)status;
+        J250MemoryBarrier();
+        InterlockedIncrement((volatile LONG *)&r->Reserved[slot]);
+    }
+}
+#endif
 
 /* Parent PnP owns the adapter. Call attach after the display and GPU have
  * started. Detach under OS stop exclusion after draining callbacks and DPCs,
@@ -35,31 +50,79 @@ static J250_RENDER_KMD_ADAPTER *DisplayAdapter(const J250_DEVICE *d)
 
 /* Only adapter-level DDIs receive a J250_DEVICE. Device and context handles
  * must pass through unchanged, including Present, Render and RenderKm. */
+#ifdef J250_WD_TRACE
+static __declspec(noinline) void Flight(J250_DEVICE *d,ULONG slot,ULONG phase)
+{
+#ifdef J250_WP81_TIMING
+    if(slot>=6 && slot<=11)return;
+#endif
+    if(d&&d->Handoff){
+        volatile J250_GPU_DIAGNOSTICS *r=(volatile J250_GPU_DIAGNOSTICS *)
+            ((volatile UCHAR *)d->Handoff+J250_GPU_DIAG_OFFSET);
+        r->Reserved[slot]=0xf0000000u|(phase<<24)|((ULONG)KeQueryInterruptTime()&0xffffffu);
+    }
+}
+#else
+#define Flight(d,s,p) ((void)0)
+#endif
 static VOID APIENTRY DisplayRenderDpc(CONST PVOID handle)
 {
     J250_RENDER_KMD_ADAPTER *a=DisplayAdapter(handle);
+    Flight(handle,6,1);
     if(a)J250RenderKmdDpc(a);
+    Flight(handle,6,2);
 }
 
 static NTSTATUS APIENTRY DisplayCreateDevice(CONST HANDLE handle, DXGKARG_CREATEDEVICE *args)
 {
     J250_RENDER_KMD_ADAPTER *a=DisplayAdapter(handle);
     if(!a)return STATUS_DEVICE_NOT_READY;
-    { NTSTATUS result=J250RenderCreateDevice(a,args); J250BootValue(L"CreateDevice60",result);return result; }
+    NTSTATUS result=J250RenderCreateDevice(a,args);
+#ifdef J250_WP81_RENDER
+    StartupResult(handle,2,result);
+#endif
+    J250BootValue(L"CreateDevice60",result);return result;
 }
 
+#ifdef J250_WD_ALLOCATION_LOG
+/* Diagnostic only: ARM WP 9651 watchdog.sys, WdError category 2.
+ * Report only page offsets of call sites, never the event payload. */
+__declspec(dllimport) ULONG NTAPI WdLogGetRecentEvents(ULONG,ULONG,PVOID,ULONG);
+static void AllocationLog(J250_DEVICE *d)
+{
+    ULONG records[3][8]={0};
+    if(!d->Handoff || KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
+    volatile J250_GPU_DIAGNOSTICS *r=(volatile J250_GPU_DIAGNOSTICS *)
+        ((volatile UCHAR *)d->Handoff+J250_GPU_DIAG_OFFSET);
+    WdLogGetRecentEvents(2,3,records,sizeof(records));
+    r->Reserved[23]=(records[0][2]&4095)|((records[1][2]&4095)<<12);
+    r->Reserved[24]=records[2][2]&4095;
+}
+#endif
 static NTSTATUS APIENTRY DisplayCreateAllocation(CONST HANDLE handle, DXGKARG_CREATEALLOCATION *args)
 {
     J250_RENDER_KMD_ADAPTER *a=DisplayAdapter(handle);
     if(!a)return STATUS_DEVICE_NOT_READY;
-    { NTSTATUS result=J250RenderCreateAllocation(a,args); J250BootValue(L"CreateAllocation60",result);return result; }
+    Flight(handle,7,1);
+    NTSTATUS result=J250RenderCreateAllocation(a,args);
+#ifdef J250_WP81_RENDER
+    StartupResult(handle,4,result);
+#ifdef J250_WD_TRACE
+#ifdef J250_WD_ALLOCATION_LOG
+    AllocationLog(handle);
+#endif
+#endif
+#endif
+    J250BootValue(L"CreateAllocation60",result);Flight(handle,7,2);return result;
 }
 
 static NTSTATUS APIENTRY DisplayDestroyAllocation(CONST HANDLE handle, CONST DXGKARG_DESTROYALLOCATION *args)
 {
     J250_RENDER_KMD_ADAPTER *a=DisplayAdapter(handle);
     if(!a)return STATUS_DEVICE_NOT_READY;
-    return J250RenderDestroyAllocation(a,args);
+    Flight(handle,8,1);
+    NTSTATUS result=J250RenderDestroyAllocation(a,args);
+    Flight(handle,8,2);return result;
 }
 
 static NTSTATUS APIENTRY DisplayDescribeAllocation(CONST HANDLE handle, DXGKARG_DESCRIBEALLOCATION *args)
@@ -80,6 +143,27 @@ static NTSTATUS APIENTRY DisplayQuerySegments(CONST HANDLE handle, CONST DXGKARG
 {
     J250_RENDER_KMD_ADAPTER *a=DisplayAdapter(handle);
     if(!args)return STATUS_INVALID_PARAMETER;
+#ifdef J250_WP81_RENDER
+    if(args->Type==DXGKQAITYPE_UMDRIVERPRIVATE && a){
+        if(!args->InputDataSize && args->pOutputData && args->OutputDataSize>=64 &&
+           args->OutputDataSize<192 && !(args->OutputDataSize&3)){
+            J250_DEVICE *d=handle;
+            ULONG step=args->OutputDataSize/4-16;
+            if(!d->Handoff)return STATUS_DEVICE_NOT_READY;
+            volatile J250_GPU_DIAGNOSTICS *r=(volatile J250_GPU_DIAGNOSTICS *)
+                ((volatile UCHAR *)d->Handoff+J250_GPU_DIAG_OFFSET);
+            RtlZeroMemory(args->pOutputData,args->OutputDataSize);
+            InterlockedOr((volatile LONG *)&r->Reserved[22],(LONG)(1U<<step));
+            return STATUS_SUCCESS;
+        }
+        NTSTATUS status=J250RenderQuerySegments(a,args);
+        StartupResult(handle,0,status);
+        J250BootValue(L"UmdInputBytes",args->InputDataSize);
+        J250BootValue(L"UmdOutputBytes",args->OutputDataSize);
+        J250BootValue(L"UmdQueryStatus",status);
+        return status;
+    }
+#endif
     J250BootValue(L"AdapterQuery",args->Type);
     if(args->Type==DXGKQAITYPE_DRIVERCAPS){
         DXGK_DRIVERCAPS *c=args->pOutputData;
@@ -99,6 +183,10 @@ static NTSTATUS APIENTRY DisplayQuerySegments(CONST HANDLE handle, CONST DXGKARG
         /* The primary lives in system RAM behind the GPU-only SMMU.
          * There is no CPU I/O range for the aperture. */
         c->MemoryManagementCaps.SectionBackedPrimary=TRUE;
+#ifdef J250_WP81_RENDER
+        /* Shared native primaries are selectable by J250RenderSelectPrimary. */
+        c->SupportDirectFlip=TRUE;
+#endif
         c->ApertureSegmentCommitLimit=J250_VM_BYTES;
         c->GpuEngineTopology.NbAsymetricProcessingNodes=1;
         /* Patch and SubmitCommand consume hContext even with one physical node. */
@@ -106,6 +194,8 @@ static NTSTATUS APIENTRY DisplayQuerySegments(CONST HANDLE handle, CONST DXGKARG
         c->SchedulingCaps.VSyncPowerSaveAware=TRUE;
         c->SchedulingCaps.PreemptionAware=TRUE;
         c->SchedulingCaps.CancelCommandAware=TRUE;
+        /* Adapter-wide TDR is implemented; per-engine hardware reset is not yet wired. */
+        c->SupportPerEngineTDR=FALSE;
         c->PreemptionCaps.GraphicsPreemptionGranularity=D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
         c->PreemptionCaps.ComputePreemptionGranularity=D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
         return STATUS_SUCCESS;
@@ -118,21 +208,66 @@ static NTSTATUS APIENTRY DisplayBuildPagingBuffer(CONST HANDLE handle, DXGKARG_B
 {
     J250_RENDER_KMD_ADAPTER *a=DisplayAdapter(handle);
     if(!a)return STATUS_DEVICE_NOT_READY;
-    { NTSTATUS result=J250RenderBuildPagingBuffer(a,args); J250BootValue(L"BuildPagingBuffer60",result); if(args && !NT_SUCCESS(result))J250BootValue(L"FailedPagingOp60",args->Operation); return result; }
+    Flight(handle,9,1);
+    NTSTATUS result=J250RenderBuildPagingBuffer(a,args);
+#ifdef J250_WD_TRACE
+    J250_DEVICE *d=handle;
+    if(args&&d->Handoff){
+        volatile J250_GPU_DIAGNOSTICS *r=(volatile J250_GPU_DIAGNOSTICS *)
+            ((volatile UCHAR *)d->Handoff+J250_GPU_DIAG_OFFSET);
+#ifndef J250_WP81_TIMING
+        ULONG pages=0;
+        if(args->Operation==DXGK_OPERATION_MAP_APERTURE_SEGMENT)
+            pages=(ULONG)args->MapApertureSegment.NumberOfPages;
+        else if(args->Operation==DXGK_OPERATION_UNMAP_APERTURE_SEGMENT)
+            pages=(ULONG)args->UnmapApertureSegment.NumberOfPages;
+        r->Reserved[12]=(args->Operation<<24)|pages;
+#endif
+        if(!NT_SUCCESS(result))r->Reserved[13]=result;
+    }
+#endif
+    Flight(handle,9,2);
+    J250BootValue(L"BuildPagingBuffer60",result);
+    if(args && !NT_SUCCESS(result))J250BootValue(L"FailedPagingOp60",args->Operation);
+    Flight(handle,9,3);return result;
 }
 
 static NTSTATUS APIENTRY DisplayPatch(CONST HANDLE handle,CONST DXGKARG_PATCH *args)
 {
     J250_RENDER_KMD_ADAPTER *a=DisplayAdapter(handle);
     if(!a)return STATUS_DEVICE_NOT_READY;
-    return J250RenderPatch(a,args);
+    Flight(handle,16,1);
+    NTSTATUS result=J250RenderPatch(a,args);
+    Flight(handle,16,NT_SUCCESS(result)?2:3);
+#ifdef J250_WD_PATCH_LOG
+    J250_DEVICE *d=handle;
+    if(args&&d->Handoff&&!NT_SUCCESS(result)){
+        volatile J250_GPU_DIAGNOSTICS *r=(volatile J250_GPU_DIAGNOSTICS *)
+            ((volatile UCHAR *)d->Handoff+J250_GPU_DIAG_OFFSET);
+        r->Reserved[16]=0xe0000000u|(KeGetCurrentIrql()<<24)|
+            ((args->Flags.Value&255)<<16)|((args->AllocationListSize&255)<<8)|
+            (args->PatchLocationListSubmissionLength&255);
+    }
+#endif
+    return result;
 }
 
 static NTSTATUS APIENTRY DisplaySubmitCommand(CONST HANDLE handle,CONST DXGKARG_SUBMITCOMMAND *args)
 {
     J250_RENDER_KMD_ADAPTER *a=DisplayAdapter(handle);
     if(!a)return STATUS_DEVICE_NOT_READY;
-    return J250RenderSubmitCommand(a,args);
+    Flight(handle,10,1);
+    NTSTATUS result=J250RenderSubmitCommand(a,args);
+#ifdef J250_WD_TRACE
+    J250_DEVICE *d=handle;
+    if(args&&d->Handoff&&(args->Flags.Present||args->Flags.Flip||!NT_SUCCESS(result))){
+        volatile J250_GPU_DIAGNOSTICS *r=(volatile J250_GPU_DIAGNOSTICS *)
+            ((volatile UCHAR *)d->Handoff+J250_GPU_DIAG_OFFSET);
+        InterlockedOr((volatile LONG *)&r->Reserved[13],
+            (args->Flags.Value&255u)<<(NT_SUCCESS(result)?0:8));
+    }
+#endif
+    Flight(handle,10,NT_SUCCESS(result)?2:3);return result;
 }
 
 static NTSTATUS APIENTRY DisplayCancelCommand(CONST HANDLE handle,CONST DXGKARG_CANCELCOMMAND *args)
@@ -167,6 +302,41 @@ static NTSTATUS APIENTRY DisplayRestartFromTimeout(CONST HANDLE handle)
 {
     J250_RENDER_KMD_ADAPTER *a=DisplayAdapter(handle);
     if(!a)return STATUS_DEVICE_NOT_READY;
+    return J250RenderRestartFromTimeout(a);
+}
+
+static NTSTATUS APIENTRY DisplayQueryDependentEngineGroup(CONST HANDLE handle,
+    DXGKARG_QUERYDEPENDENTENGINEGROUP *args)
+{
+    if(!DisplayAdapter(handle))return STATUS_DEVICE_NOT_READY;
+    if(!args||args->NodeOrdinal)return STATUS_INVALID_PARAMETER;
+    args->DependentNodeOrdinalMask=1U;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY DisplayQueryEngineStatus(CONST HANDLE handle,
+    DXGKARG_QUERYENGINESTATUS *args)
+{
+    const J250_DEVICE *d=handle;
+    J250_RENDER_KMD_ADAPTER *a=DisplayAdapter(handle);
+    if(!a||!d)return STATUS_DEVICE_NOT_READY;
+    if(!args||args->NodeOrdinal)return STATUS_INVALID_PARAMETER;
+    args->EngineStatus.Responsive=(d->Started && d->RenderOnline && !d->RenderSuspended)?TRUE:FALSE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY DisplayResetEngine(CONST HANDLE handle,
+    DXGKARG_RESETENGINE *args)
+{
+    J250_RENDER_KMD_ADAPTER *a=DisplayAdapter(handle);
+    DXGKARG_QUERYCURRENTFENCE fence={0};
+    NTSTATUS status;
+    if(!a)return STATUS_DEVICE_NOT_READY;
+    if(!args||args->NodeOrdinal)return STATUS_INVALID_PARAMETER;
+    status=J250RenderResetFromTimeout(a);
+    if(!NT_SUCCESS(status))return status;
+    status=J250RenderQueryCurrentFence(a,&fence);
+    if(NT_SUCCESS(status))args->LastAbortedFenceId=fence.CurrentFence;
     return J250RenderRestartFromTimeout(a);
 }
 
@@ -237,4 +407,7 @@ VOID J250WddmBindDisplayDdis(DRIVER_INITIALIZATION_DATA *table)
     table->DxgkDdiQueryCurrentFence=DisplayQueryCurrentFence;
     table->DxgkDdiResetFromTimeout=DisplayResetFromTimeout;
     table->DxgkDdiRestartFromTimeout=DisplayRestartFromTimeout;
+    table->DxgkDdiQueryDependentEngineGroup=DisplayQueryDependentEngineGroup;
+    table->DxgkDdiQueryEngineStatus=DisplayQueryEngineStatus;
+    table->DxgkDdiResetEngine=DisplayResetEngine;
 }

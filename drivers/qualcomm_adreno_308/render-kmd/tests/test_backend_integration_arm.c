@@ -24,6 +24,7 @@ volatile ULONG ModelBoundaryCalls;
 volatile int ModelBoundaryStatus=J250_GPU_HW_FAULT;
 volatile ULONG ModelBoundaryArguments[5];
 static ULONG Checks,CallbackErrors,Quiesces,Restarts,RawCalls;
+VOID J250BootValue(PCWSTR name,NTSTATUS status) {(void)name;(void)status;}
 static ULONG FailQuiesce,FailRestart,FailRaw,FailDetach;
 static ULONG Completed,Faulted,LastFence,StopAtFence;
 ULONG ModelBackendMutex;
@@ -125,6 +126,21 @@ int j250_gpu_raster_texture(struct j250_gpu *g,const struct j250_gpu_raster *dra
        j250_vm_lookup(&Backend->Vm,draw->destination_gpu,&dp,&access)!=J250_VM_OK)
        return J250_GPU_HW_FAULT;
     return ModelDma(sp,dp,4,0,0);
+}
+/* Route the current draw descriptor to the same modeled GPU boundary. */
+int j250_gpu_custom_draw(struct j250_gpu *g,const struct j250_a3xx_textured_draw *full,
+                         int textured,uint32_t timeout)
+{
+    const struct j250_a3xx_draw *d=&full->draw;
+    struct j250_gpu_raster draw={d->target_address,d->pitch,d->width,d->height,
+        d->vertex_address,d->vertex_count,d->blend,d->cull,d->clip,d->left,d->top,
+        d->right,d->bottom,d->color_layout};
+    if(d->custom_shaders || full->tex_count>1U)return J250_GPU_INVALID;
+    if(!textured)return j250_gpu_raster_triangle(g,&draw,timeout);
+    struct j250_gpu_texture tex={full->texture_address,full->texture_bytes,full->texture_width,
+        full->texture_height,full->texture_pitch,full->min_filter|(full->mag_filter<<1)|
+        (full->address_u<<2)|(full->address_v<<4),full->texture_layout};
+    return j250_gpu_raster_texture(g,&draw,&tex,timeout);
 }
 static ULONG InterleavedDraw(void)
 {

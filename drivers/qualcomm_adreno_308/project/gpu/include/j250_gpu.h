@@ -18,7 +18,15 @@
 #ifndef J250_ENABLE_RASTER_SMOKE
 #define J250_ENABLE_RASTER_SMOKE 0
 #endif
-#define J250_GPU_RASTER_STAGING_DWORDS 1152u
+#ifdef J250_TEST_CONTIGUOUS_TILES
+#define J250_GPU_TILE_BATCH 3u
+#else
+#define J250_GPU_TILE_BATCH 1u
+#endif
+#define J250_GPU_RASTER_STAGING_DWORDS (1280u*J250_GPU_TILE_BATCH+10u*(J250_GPU_TILE_BATCH-1u))
+#if J250_ENABLE_RASTER_SMOKE
+#include "j250_a3xx_raster.h"
+#endif
 enum j250_gpu_result {
     J250_GPU_OK = 0, J250_GPU_INVALID = -1, J250_GPU_NOT_READY = -2,
     J250_GPU_TIMEOUT = -3, J250_GPU_HW_FAULT = -4, J250_GPU_RING_FULL = -5,
@@ -56,7 +64,11 @@ struct j250_gpu_config {
     struct j250_gpu_region regions[J250_GPU_MAX_REGIONS];
     uint32_t region_count;
 };
+#include "j250_profile.h"
 struct j250_gpu {
+#ifdef J250_WP81_TIMING
+    struct jp_state *profile;
+#endif
     struct j250_gpu_ops io;
     struct j250_gpu_config config;
     enum j250_gpu_state state;
@@ -69,6 +81,11 @@ struct j250_gpu {
     /* Serialized kernel-owned PM4 staging. Keep tile packets out of the small
      * ARM kernel stack; the Windows owner allocates this object from pool. */
     uint32_t raster_staging[J250_GPU_RASTER_STAGING_DWORDS];
+    /* Serialized with raster_staging; never put nested scenes on the kernel stack. */
+    struct j250_a3xx_gmem_draw raster_tile;
+#ifdef J250_WD_TRACE
+    uint32_t tile_start_us;
+#endif
 #endif
 };
 struct j250_gpu_copy {
@@ -107,9 +124,14 @@ struct j250_gpu_texture {
     uint32_t address, bytes, width, height, pitch, sampler;
     uint32_t color_layout;
 };
+struct j250_a3xx_textured_draw;
 int j250_gpu_raster_texture(struct j250_gpu *,const struct j250_gpu_raster *,
                             const struct j250_gpu_texture *,uint32_t);
 int j250_gpu_raster_triangle(struct j250_gpu *, const struct j250_gpu_raster *, uint32_t timeout_us);
+int j250_gpu_custom_draw(struct j250_gpu *, const struct j250_a3xx_textured_draw *,
+                         int textured, uint32_t timeout_us);
+int j250_gpu_custom_pair(struct j250_gpu *,const struct j250_a3xx_textured_draw *,
+                         int,struct j250_a3xx_gmem_draw *,uint32_t);
 #endif
 /* Success requires ME halted and all A30x VBIF clients acknowledge halt.
  * Leaves VBIF halted. On failure dma_quiesced remains0: retain mappings,

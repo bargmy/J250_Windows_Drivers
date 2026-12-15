@@ -31,6 +31,9 @@ typedef struct J250_DEVICE {
     ULONG ScanQueries;
     volatile ULONG *PanelIrq;
     volatile ULONG VsyncCount,VsyncDpcs;
+#ifdef J250_WP81_RENDER
+    volatile ULONG VsyncPrimaryAddress;
+#endif
     volatile BOOLEAN VsyncOn;
     BOOLEAN VsyncRequested;
     ULONG SyncChanges,SyncResult;
@@ -42,6 +45,7 @@ typedef struct J250_DEVICE {
     DXGK_DISPLAY_INFORMATION Post;
     J250_DISPLAY_HANDOFF Snapshot;
     volatile J250_DISPLAY_HANDOFF *Handoff;
+    ULONG NativeDrawAttempts, NativeDrawSuccess, NativeDrawStatus;
     volatile UCHAR *Framebuffer;
     volatile UCHAR *GopFramebuffer;
     UCHAR *SourceStaging;

@@ -48,6 +48,8 @@ struct j250_render_job {
     uint32_t owner_id, context_id, fence, epoch, command_count;
     uint32_t reference_count, references[J250_RENDER_MAX_JOB_REFS];
     struct j250_render_command command[J250_RENDER_MAX_COMMANDS];
+    uint32_t has_custom_state, custom_target_w, custom_target_h, custom_vb_bytes, custom_clip;
+    uint32_t custom_has_attrs, custom_prim_type, custom_index_size, custom_ib_bytes, custom_index_offset;
 };
 struct j250_render_scheduler {
     struct j250_resource_manager *manager;

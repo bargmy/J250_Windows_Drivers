@@ -2,7 +2,7 @@
 
 Use the matching wp8.1 UEFI branch. The Windows RT packages and binaries inherited from main are historical. Rebuild from source for WP. The instructions below assume PowerShell from the repository root, LLVM-MinGW on PATH and an ARM Windows 8.1 WDK for display and battery.
 
-* Display uses the build 138 sources with a 720x1280 logical surface on the 540x960 panel. The current WP image has 720p UI resources.
+* [Adreno 308 graphics](drivers/qualcomm_adreno_308/wp81/README.md) uses native 540x960 with experimental hardware-accelerated Direct3D. Use matching native UI resources and touch coordinates. The display-only command below does not build the rendering driver.
 * The SAM2501 keypad maps Home to Windows, plus power and volume. The IST3038H driver handles Recents as Search and Back as Back. Verify capacitive key order on hardware.
 * The storage filter requires this port's partition layout and Data volume GUID. DPP and MMOS seed images are separate device files. Review J250fImages.h before deployment.
 * Wi-Fi uses the existing WCN3610 build 243. Boot 142 reached firmware stage 56 with the battery driver disabled. Windows scanning remains unconfirmed.

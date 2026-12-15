@@ -32,14 +32,6 @@ int j250_blit_rect(volatile uint8_t *dst, size_t dst_bytes,
         return 0;
     if ((rotation & 1U) ? (dw != sh || dh != sw) : (dw != sw || dh != sh))
         return 0;
-    // This variant blits into normal, non-overlapping pool memory.
-    if (rotation == J250_ROTATE_0 && dbpp == 4U) {
-        for (y = (uint32_t)r->top; y < (uint32_t)r->bottom; ++y)
-            __builtin_memcpy((void *)(dst + (size_t)y * dp + r->left * 4U),
-                             src + (size_t)y * sp + r->left * 4U,
-                             (size_t)(r->right-r->left)*4U);
-        return 1;
-    }
     for (y = (uint32_t)r->top; y < (uint32_t)r->bottom; ++y) {
         const uint8_t *s = src + (size_t)y * sp + (size_t)r->left * 4U;
         for (x = (uint32_t)r->left; x < (uint32_t)r->right; ++x, s += 4U) {

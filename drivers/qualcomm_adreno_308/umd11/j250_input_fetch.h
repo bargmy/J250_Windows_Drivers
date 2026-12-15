@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #define J250_IA_SLOTS 32u
-#define J250_IA_REGS 3u
+#define J250_IA_REGS 8u
 #define J250_IA_FLOAT1 1u
 #define J250_IA_FLOAT2 2u
 #define J250_IA_FLOAT3 3u
@@ -16,6 +16,11 @@
 #define J250_IA_UINT8 6u
 #define J250_IA_SINT8 7u
 #define J250_IA_SNORM8 8u
+#define J250_IA_HALF2 9u
+#define J250_IA_HALF4 10u
+#define J250_IA_UNORM16_2 11u
+#define J250_IA_SNORM16_2 12u
+#define J250_IA_BGRA8_UNORM 13u
 typedef struct { uint32_t slot,offset,format,per_instance,step; } J250InputElement;
 typedef struct { const unsigned char *data; uint32_t bytes,stride,offset; } J250InputBuffer;
 static inline uint32_t j250_divu(uint32_t a,uint32_t b)
@@ -27,7 +32,7 @@ static inline uint32_t j250_divu(uint32_t a,uint32_t b)
     return q;
 }
 static inline uint32_t j250_input_size(uint32_t fmt)
-{return fmt>=1u&&fmt<=4u?fmt*4u:fmt>=5u&&fmt<=8u?4u:0u;}
+{return (fmt>=1u&&fmt<=4u)?fmt*4u:((fmt>=5u&&fmt<=9u)||(fmt>=11u&&fmt<=13u))?4u:fmt==10u?8u:0u;}
 /* Number of readable vertices from a per-vertex attribute. Stride zero
  * repeats a single element; the caller still bounds index arithmetic. */
 static inline uint32_t j250_input_capacity(const J250InputBuffer *b,const J250InputElement *e)

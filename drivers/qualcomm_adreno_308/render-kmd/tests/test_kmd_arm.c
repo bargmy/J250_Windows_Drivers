@@ -358,6 +358,9 @@ static struct {
     struct j250_render_command Command;
 } RenderWire;
 static J250_KMD_ALLOCATION_SNAPSHOT Snapshot;
+#ifdef J250_PAIR_FIXTURE
+void ModelTileDraw(J250_RENDER_KMD_ADAPTER *,ULONG);
+#endif
 
 static NTSTATUS render_packet(HANDLE context,ULONG index,DXGK_ALLOCATIONLIST *list)
 {
@@ -620,6 +623,25 @@ ULONG J250KmdTestRendering(ULONG mode)
         T(NT_SUCCESS(J250RenderKmdDequeue(a,&work))&&work.ContextSwitch);
         T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
         T(CompletedNotifications==4u&&LastNotifiedFence==16u);
+#ifdef J250_PAIR_FIXTURE
+        for(ULONG i=0;i<2;++i){
+            T(NT_SUCCESS(render_packet(ctx.hContext,i,&list)));
+            ModelTileDraw(a,RenderPrivate[i][2]);
+            T(NT_SUCCESS(submit_packet(a,ctx.hContext,i,17u+i,TRUE)));
+        }
+        T(NT_SUCCESS(J250RenderKmdDequeue(a,&work)));
+        T(work.SecondJob&&work.SecondToken==RenderPrivate[1][2]);
+        T(NT_SUCCESS(J250RenderKmdGetAllocationSnapshot(a,work.SecondToken,work.SecondJob->references[0],&Snapshot)));
+        T(J250RenderKmdComplete(a,work.SecondToken,work.Epoch,STATUS_SUCCESS)==STATUS_INVALID_PARAMETER);
+        T(NT_SUCCESS(J250RenderQueryCurrentFence(a,&current))&&current.CurrentFence==16u);
+        preempt.PreemptionFenceId=91u;
+        KeRaiseIrql(DISPATCH_LEVEL,&old);status=J250RenderPreemptCommand(a,&preempt);KeLowerIrql(old);
+        T(NT_SUCCESS(status));
+        T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
+        T(CompletedNotifications==5u&&LastNotifiedFence==18u);
+        T(J250RenderKmdDequeue(a,&work)==STATUS_NO_MORE_ENTRIES);
+        T(PreemptNotifications==2u&&LastPreemptCompleted==18u);
+#endif
     }else if(mode==1u){
         T(J250RenderKmdComplete(a,token,epoch,STATUS_IO_TIMEOUT)==STATUS_IO_TIMEOUT);
         T(FaultNotifications==1u&&CompletedNotifications==0u);
@@ -656,6 +678,16 @@ ULONG J250KmdTestRendering(ULONG mode)
         T(NT_SUCCESS(J250RenderKmdDequeue(a,&work)));
         T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
         T(CompletedNotifications==3u&&LastNotifiedFence==14u);
+        for(ULONG i=0;i<2;++i){
+            T(NT_SUCCESS(render_packet(ctx.hContext,i,&list)));
+            T(NT_SUCCESS(submit_packet(a,ctx.hContext,i,15u+i,TRUE)));
+        }
+        T(NT_SUCCESS(J250RenderKmdDequeue(a,&work)));
+        T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
+        T(CompletedNotifications==3u&&LastNotifiedFence==14u);
+        T(NT_SUCCESS(J250RenderKmdDequeue(a,&work)));
+        T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
+        T(CompletedNotifications==4u&&LastNotifiedFence==16u);
         T(NT_SUCCESS(render_packet(ctx.hContext,2u,&list)));
         T(NT_SUCCESS(cancel_packet(a,ctx.hContext,2u)));
     }

@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 
@@ -25,6 +26,7 @@ pe_spec.loader.exec_module(pe_image)
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--sdk", type=Path, required=True)
+    p.add_argument("--wdk", type=Path, help="Separate WDK 8.1 headers and kernel CRT")
     p.add_argument("--clang", required=True)
     p.add_argument("--lld", required=True)
     p.add_argument("--fxc", type=Path)
@@ -37,9 +39,10 @@ def main():
     sources = [ROOT / "runtime_smoke.c", ROOT / "runtime_smoke_d2d.cpp", ROOT.parent / "umd/src/j250_memory.c"]
     objects = []
     with tempfile.TemporaryDirectory(prefix="sdk-vfs-", dir=a.out) as temp:
-        options = build.flags(cc, a.sdk, build.overlay(a.sdk, Path(temp)))
+        headers = (a.wdk or a.sdk).resolve()
+        options = build.flags(cc, headers, build.overlay(headers, Path(temp)))
         options = [x for x in options if x != "-mfpu=none"]
-        options += ["-fno-stack-protector", "-isystem", str(a.sdk / "Include/km")]
+        options += ["-fno-stack-protector", "-isystem", str(headers / "Include/km")]
         for source in sources:
             flags = options
             if source.suffix == ".cpp":
@@ -58,8 +61,16 @@ def main():
     for stage, entry in [("vs", "SmokeVS"), ("ps", "SmokePS")]:
         output = a.out / ("runtime_smoke_" + stage + ".cso")
         if a.fxc:
-            subprocess.run([str(a.fxc.resolve()), "/nologo", "/T", stage + "_4_0_level_9_1",
-                            "/E", entry, "/Fo", str(output), str(ROOT / "runtime_smoke.hlsl")], check=True)
+            if os.name == "nt":
+                fxc_cmd = [str(a.fxc.resolve())]
+                out_arg = str(output)
+                in_arg = str(ROOT / "runtime_smoke.hlsl")
+            else:
+                fxc_cmd = ["wine", str(a.fxc.resolve())]
+                out_arg = subprocess.check_output(["winepath", "-w", str(output)], text=True).strip()
+                in_arg = subprocess.check_output(["winepath", "-w", str(ROOT / "runtime_smoke.hlsl")], text=True).strip()
+            subprocess.run([*fxc_cmd, "/nologo", "/T", stage + "_4_0_level_9_1",
+                            "/E", entry, "/Fo", out_arg, in_arg], check=True)
             if not output.is_file() or output.stat().st_size < 32:
                 raise RuntimeError("fxc did not produce a shader container: " + str(output))
             shader_paths.append(output)

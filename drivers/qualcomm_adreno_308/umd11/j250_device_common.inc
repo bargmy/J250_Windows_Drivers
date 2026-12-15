@@ -64,7 +64,13 @@
     f->pfnDynamicResourceUnmap=unmapTexture;
     f->pfnDynamicIABufferUnmap=f->pfnDynamicConstantBufferUnmap=unmapTexture;
     f->pfnCheckFormatSupport=checkFormat;
+    f->pfnCheckCounterInfo=checkCounterInfo;
+    f->pfnCheckCounter=checkCounter;
+#ifdef J250_TABLE_13
+    f->pfnCheckMultisampleQualityLevels=checkSamples13;
+#else
     f->pfnCheckMultisampleQualityLevels=checkSamples;
+#endif
     f->pfnCalcPrivateQuerySize=eventSize;
     f->pfnCreateQuery=eventCreate;f->pfnDestroyQuery=eventDestroy;
     f->pfnQueryBegin=eventBegin;f->pfnQueryEnd=eventEnd;f->pfnQueryGetData=eventData;

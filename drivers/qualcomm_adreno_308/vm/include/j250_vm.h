@@ -10,9 +10,16 @@
 
 #define J250_VM_PAGE 4096u
 #define J250_VM_BASE 0x40000000u
+#ifdef J250_WP81_RENDER
+/* WP 9651 DirectFlipMemoryRequirement defaults to 200 MiB. Each 2 MiB
+ * of GPU virtual aperture needs one L3 table; retain 32 spare tables. */
+#define J250_VM_BYTES 0x0d000000u
+#define J250_VM_TABLE_PAGES 136u
+#else
 #define J250_VM_BYTES 0x08000000u
-#define J250_VM_PAGES (J250_VM_BYTES/J250_VM_PAGE)
 #define J250_VM_TABLE_PAGES 96u
+#endif
+#define J250_VM_PAGES (J250_VM_BYTES/J250_VM_PAGE)
 #define J250_VM_TABLE_BYTES (J250_VM_TABLE_PAGES*J250_VM_PAGE)
 #define J250_VM_MAX_FIXED 8u
 #define J250_VM_READ 1u
@@ -94,6 +101,7 @@ int j250_vm_unmap_to_dummy(struct j250_vm *,uint32_t virtual_base,uint32_t count
  * leaving stale leaves that a later activate could republish. */
 int j250_vm_clear_dummies(struct j250_vm *);
 /* Intended software table state only; does not prove live DMA translations. */
+int j250_vm_check_rw(struct j250_vm *,uint32_t,const uint32_t *,uint32_t);
 int j250_vm_lookup(const struct j250_vm *, uint32_t virtual_address,
                    uint32_t *physical_address, uint32_t *access);
 #endif

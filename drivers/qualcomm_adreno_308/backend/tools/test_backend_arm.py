@@ -38,6 +38,7 @@ def main():
     results = []
 
     def execute(name, entry, argument=0, retained=False):
+        table_bytes=(136 if args.wp81_render else 96)*4096
         u = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         u.reg_write(UC_ARM_REG_C1_C0_2,0x00f00000)
         u.reg_write(UC_ARM_REG_FPEXC,0x40000000)
@@ -128,13 +129,13 @@ def main():
                 elif symbol=='MmAllocateContiguousMemorySpecifyCache':
                     # ARM ABI aligns each 64-bit PHYSICAL_ADDRESS to an even
                     # argument register pair; high/boundary/cache spill to SP.
-                    assert r[0]==384*1024 and (r[2]|(r[3]<<32))==4096
+                    assert r[0]==table_bytes and (r[2]|(r[3]<<32))==4096
                     assert word(sp)==0xffffffff and word(sp+4)==0
                     assert word(sp+8)==0 and word(sp+12)==0 and word(sp+16)==0
                     value=allocate(r[0],'contiguous')
                     state['contiguous'][value]=(r[0],0x90000000)
                 elif symbol=='MmFreeContiguousMemorySpecifyCache':
-                    assert r[1]==384*1024 and r[2]==0
+                    assert r[1]==table_bytes and r[2]==0
                     assert word(symbols['ModelRegisters']+0x8020)==0xd8800000,'Freed a table while MMU root still reaches it'
                     state['contiguous'].pop(r[0]);free(r[0],'contiguous')
                 elif symbol=='MmGetPhysicalAddress':
@@ -152,6 +153,13 @@ def main():
                         cpu.mem_write(value,b'\0'*n)
                         cpu.mem_write(value+4,struct.pack('<HH',n&0xffff,0))
                         put(value+16,r[0]);put(value+20,r[1])
+                elif symbol=='IoBuildPartialMdl':
+                    src,dst,addr,length=r[:4]
+                    offset=addr-word(src+16)
+                    assert offset>=0 and length>0 and offset+length<=word(src+20)
+                    assert not ((offset|length)&4095) and state['mdl'][src]['owned']
+                    assert word(dst+16)==addr and word(dst+20)==length
+                    cpu.mem_write(dst+28,bytes(cpu.mem_read(src+28+offset//1024,length//1024)))
                 elif symbol=='IoFreeMdl':
                     assert not state['mdl'][r[0]]['owned'],'Freed independently locked MDL without unlock'
                     state['mdl'].pop(r[0]);free(r[0],'mdl');addctl(MDL_FREE)

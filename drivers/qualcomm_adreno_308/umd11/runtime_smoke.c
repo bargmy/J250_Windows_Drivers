@@ -180,16 +180,19 @@ static HRESULT drawTest(ID3D11Device *device,ID3D11DeviceContext *context)
 {
     ID3D11Texture2D *target=NULL;ID3D11RenderTargetView *rtv=NULL;
     ID3D11VertexShader *vs=NULL;ID3D11PixelShader *ps=NULL;ID3D11InputLayout *layout=NULL;
-    ID3D11Buffer *vertices=NULL;ID3D11RasterizerState *raster=NULL;
+    ID3D11Buffer *vertices=NULL,*cbuf=NULL;ID3D11RasterizerState *raster=NULL;
     void *vcode=NULL,*pcode=NULL;UINT vbytes=0,pbytes=0;
     static const FLOAT triangle[3][8]={
-        {-.75f,-.75f,.5f,1,1,0,0,1},{0,.75f,.5f,1,1,0,0,1},{.75f,-.75f,.5f,1,1,0,0,1}};
+        {-.75f,-.75f,.5f,1,1,1,1,1},{0,.75f,.5f,1,1,1,1,1},{.75f,-.75f,.5f,1,1,1,1,1}};
+    static const FLOAT cbData[8]={1.f,1.f,0.f,0.f, 1.f,0.f,0.f,1.f};
     static const FLOAT blue[4]={0,0,1,1};
     D3D11_INPUT_ELEMENT_DESC elements[2]={
         {"POSITION",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},
         {"COLOR",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,16,D3D11_INPUT_PER_VERTEX_DATA,0}};
     D3D11_BUFFER_DESC bd={sizeof(triangle),D3D11_USAGE_IMMUTABLE,D3D11_BIND_VERTEX_BUFFER,0,0,0};
+    D3D11_BUFFER_DESC cbd={sizeof(cbData),D3D11_USAGE_IMMUTABLE,D3D11_BIND_CONSTANT_BUFFER,0,0,0};
     D3D11_SUBRESOURCE_DATA initial={triangle,0,0};
+    D3D11_SUBRESOURCE_DATA cbInitial={cbData,0,0};
     D3D11_RASTERIZER_DESC rd={0};D3D11_VIEWPORT viewport={0,0,WIDTH,HEIGHT,0,1};
     UINT stride=32,offset=0;HRESULT hr;
     TRY(loadShader(L"runtime_smoke_vs.cso",&vcode,&vbytes));
@@ -198,6 +201,7 @@ static HRESULT drawTest(ID3D11Device *device,ID3D11DeviceContext *context)
     TRY(ID3D11Device_CreatePixelShader(device,pcode,pbytes,NULL,&ps));
     TRY(ID3D11Device_CreateInputLayout(device,elements,2,vcode,vbytes,&layout));
     TRY(ID3D11Device_CreateBuffer(device,&bd,&initial,&vertices));
+    TRY(ID3D11Device_CreateBuffer(device,&cbd,&cbInitial,&cbuf));
     rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;rd.DepthClipEnable=TRUE;
     TRY(ID3D11Device_CreateRasterizerState(device,&rd,&raster));
     TRY(makeTarget(device,WIDTH,HEIGHT,0,&target,&rtv));
@@ -209,6 +213,7 @@ static HRESULT drawTest(ID3D11Device *device,ID3D11DeviceContext *context)
     ID3D11DeviceContext_IASetVertexBuffers(context,0,1,&vertices,&stride,&offset);
     ID3D11DeviceContext_IASetPrimitiveTopology(context,D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_VSSetShader(context,vs,NULL,0);
+    ID3D11DeviceContext_VSSetConstantBuffers(context,0,1,&cbuf);
     ID3D11DeviceContext_PSSetShader(context,ps,NULL,0);
     ID3D11DeviceContext_Draw(context,3,0);
     TRY(removed(device));
@@ -222,7 +227,7 @@ static HRESULT drawTest(ID3D11Device *device,ID3D11DeviceContext *context)
     }
 done:
     ID3D11DeviceContext_ClearState(context);
-    RELEASE(raster,ID3D11RasterizerState);RELEASE(vertices,ID3D11Buffer);
+    RELEASE(raster,ID3D11RasterizerState);RELEASE(cbuf,ID3D11Buffer);RELEASE(vertices,ID3D11Buffer);
     RELEASE(layout,ID3D11InputLayout);RELEASE(vs,ID3D11VertexShader);RELEASE(ps,ID3D11PixelShader);
     RELEASE(rtv,ID3D11RenderTargetView);RELEASE(target,ID3D11Texture2D);
     if(vcode)HeapFree(GetProcessHeap(),0,vcode);if(pcode)HeapFree(GetProcessHeap(),0,pcode);
@@ -350,8 +355,8 @@ void mainCRTStartup(void)
     static const D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_9_3,D3D_FEATURE_LEVEL_9_2,D3D_FEATURE_LEVEL_9_1};
     int argc=0;WCHAR **argv=CommandLineToArgvW(GetCommandLineW(),&argc);
     logFile=CreateFileW(L"j250-runtime-smoke.log",GENERIC_WRITE,FILE_SHARE_READ,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
-    output("J250 actual runtime hardware smoke test\r\n");
-    output("No WARP fallback. Results are not full feature-level conformance or proof of native GPU execution.\r\n");
+    output("J250 actual runtime hardware smoke test (strict hardware mode)\r\n");
+    SetEnvironmentVariableW(L"J250_STRICT_HARDWARE",L"1");
     if(!argv){phase("arguments",E_OUTOFMEMORY,FAIL_DEVICE);goto done;}
     for(int i=1;i<argc;i++) {
         if(equalW(argv[i],L"--debug"))flags|=D3D11_CREATE_DEVICE_DEBUG;

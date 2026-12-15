@@ -86,7 +86,12 @@ UINT J250IntegrationResources(UINT bgra){
     static D3DDDI_ADAPTERCALLBACKS ac;
     static D3DDDI_DEVICECALLBACKS cb;
     static D3D11DDI_CORELAYER_DEVICECALLBACKS layer;
+#ifdef J250_PHONE13
+    static D3DWDDM1_3DDI_DEVICEFUNCS f;
+    static DXGI1_3_DDI_BASE_FUNCTIONS dx13;
+#else
     static D3D11DDI_DEVICEFUNCS f;
+#endif
     static Device storage;
     static Texture tex[2];
     static View view;
@@ -95,20 +100,33 @@ UINT J250IntegrationResources(UINT bgra){
     D3D10DDI_HRENDERTARGETVIEW v={&view};
     D3D11DDIARG_CREATERESOURCE res={0};D3D10DDIARG_CREATERENDERTARGETVIEW rt={0};
     D3D10DDI_MIPINFO mip={16,16,1,16,16,1};
-    UINT n=0,i;UINT64 version[2]={0};
+    UINT n=0,i;UINT64 version[3]={0};
     FLOAT rgba[4]={1.25f,0.5f,-1.0f,0.25f};
     UINT color=bgra?0x40ff8000:0x400080ff;
     T(!ITKmdInitialize());ac.pfnQueryAdapterInfoCb=query;
     open.pAdapterFuncs_2=&af;open.pAdapterCallbacks=&ac;
     reject=1;T(FAILED(OpenAdapter10_2(&open)));reject=0;
     T(OpenAdapter10_2(&open)==S_OK);
+#ifdef J250_PHONE13
+    T(!af.pfnGetSupportedVersions(open.hAdapter,&n,NULL)&&n==3);
+    n=2;T(af.pfnGetSupportedVersions(open.hAdapter,&n,version)==DXGI_ERROR_MORE_DATA&&n==3&&!version[0]);
+    T(!af.pfnGetSupportedVersions(open.hAdapter,&n,version)&&n==3&&
+        version[0]==D3DWDDM1_3_DDI_SUPPORTED&&version[1]==D3D11_1_DDI_SUPPORTED&&version[2]==D3D11_0_DDI_SUPPORTED);
+#else
     T(!af.pfnGetSupportedVersions(open.hAdapter,&n,NULL)&&n==2);
     n=1;T(af.pfnGetSupportedVersions(open.hAdapter,&n,version)==DXGI_ERROR_MORE_DATA&&n==2&&!version[0]);
     T(!af.pfnGetSupportedVersions(open.hAdapter,&n,version)&&n==2&&
         version[0]==D3D11_1_DDI_SUPPORTED&&version[1]==D3D11_0_DDI_SUPPORTED);
+#endif
     cb.pfnCreateContextCb=context;cb.pfnDestroyContextCb=drop;
     cb.pfnAllocateCb=allocate;cb.pfnDeallocateCb=release;cb.pfnRenderCb=render;
-    layer.pfnSetErrorCb=setError;device.hDrvDevice=d;device.p11DeviceFuncs=&f;
+    layer.pfnSetErrorCb=setError;device.hDrvDevice=d;
+#ifdef J250_PHONE13
+    device.pWDDM1_3DeviceFuncs=&f;
+    device.DXGIBaseDDI.pDXGIDDIBaseFunctions4=&dx13;
+#else
+    device.p11DeviceFuncs=&f;
+#endif
     device.hRTDevice.handle=(HANDLE)1;device.pKTCallbacks=&cb;device.p11UMCallbacks=&layer;
 #ifndef PHONE_TEST
     DXGI1_1_DDI_BASE_FUNCTIONS dx={0};DXGI_DDI_BASE_CALLBACKS dxcb={0};
@@ -120,9 +138,28 @@ UINT J250IntegrationResources(UINT bgra){
     T(!ITKmdCreateDevice());
     device.Interface=D3D10_0_DDI_INTERFACE_VERSION;
     T(FAILED(af.pfnCreateDevice(open.hAdapter,&device)));
+#ifdef J250_PHONE13
+    device.Interface=D3DWDDM1_3_DDI_INTERFACE_VERSION;
+    device.Version=D3DWDDM1_3_DDI_BUILD_VERSION<<16;
+#else
     device.Interface=D3D11_0_DDI_INTERFACE_VERSION;
     device.Version=D3D11_0_DDI_BUILD_VERSION<<16;
+#endif
     T(!af.pfnCreateDevice(open.hAdapter,&device));
+#ifdef J250_PHONE13
+    UINT quality=0;
+    _Static_assert(offsetof(D3DWDDM1_3DDI_DEVICEFUNCS,pfnCheckCounterInfo)==0x184,"WP ARM counter slot");
+    D3D10DDI_COUNTER_INFO counters;
+    memset(&counters,0xff,sizeof(counters));
+    T(f.pfnCheckCounterInfo && f.pfnCheckCounter);
+    f.pfnCheckCounterInfo(d,&counters);
+    T(!counters.LastDeviceDependentCounter&&!counters.NumSimultaneousCounters&&!counters.NumDetectableParallelUnits);
+    T(dx13.pfnPresent1&&dx13.pfnPresent1(NULL)==E_INVALIDARG);
+    f.pfnCheckMultisampleQualityLevels(d,DXGI_FORMAT_B8G8R8A8_UNORM,1,0,&quality);
+    T(quality==1);
+    f.pfnCheckMultisampleQualityLevels(d,DXGI_FORMAT_B8G8R8A8_UNORM,1,1,&quality);
+    T(!quality);
+#endif
     res.pMipInfoList=&mip;res.MipLevels=res.ArraySize=res.SampleDesc.Count=1;
     res.BindFlags=D3D10_DDI_BIND_RENDER_TARGET;res.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;
     res.Format=bgra?DXGI_FORMAT_B8G8R8A8_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM;

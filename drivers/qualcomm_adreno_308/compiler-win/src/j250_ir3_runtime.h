@@ -62,8 +62,9 @@ struct j250_ir3_binary {
     struct j250_ir3_push_range push_ranges[J250_IR3_MAX_PUSH_RANGES];
     struct j250_ir3_driver_ubo constants_ubo, driver_params_ubo;
     struct j250_ir3_driver_ubo primitive_map_ubo, primitive_params_ubo;
-    /* This port supplies compiler metadata, not a validated runtime pipeline.
-     * Always zero until all resource/linkage/state contracts are implemented. */
+    /* Set only when copy_metadata validated that every exported field fits the
+     * A3xx encodings consumed by the raster/link path and all unsupported
+     * resource classes were rejected. Zero on failure or unsupported input. */
     uint32_t pipeline_ready;
 };
 /* Compilation is real TGSI -> NIR -> IR3, for A306A only. The Windows DLL

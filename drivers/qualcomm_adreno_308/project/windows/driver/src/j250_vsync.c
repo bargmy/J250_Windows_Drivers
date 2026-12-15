@@ -61,6 +61,14 @@ NTSTATUS APIENTRY J250ControlInterrupt(CONST HANDLE handle,DXGK_INTERRUPT_TYPE t
     return status;
 }
 
+#if defined(J250_WD_TRACE) && !defined(J250_WP81_TIMING)
+#include "j250_gpu_diagnostics.h"
+#define ISR_STAGE(n) do { if(d->Handoff) ((volatile J250_GPU_DIAGNOSTICS *) \
+    ((volatile UCHAR *)d->Handoff+J250_GPU_DIAG_OFFSET))->Reserved[11]= \
+    ((n)<<24)|(d->VsyncCount&0xffffffu); } while(0)
+#else
+#define ISR_STAGE(n) ((void)0)
+#endif
 BOOLEAN J250InterruptRoutine(PVOID context,ULONG message)
 {
     J250_DEVICE *d=context;
@@ -75,13 +83,21 @@ BOOLEAN J250InterruptRoutine(PVOID context,ULONG message)
 #if J250_ENABLE_RENDER_BACKEND
     n.InterruptType=DXGK_INTERRUPT_CRTC_VSYNC;
     n.CrtcVsync.VidPnTargetId=0;
+#ifdef J250_WP81_RENDER
+    /* WDDM tracks the selected segment address, not the panel copy target. */
+    n.CrtcVsync.PhysicalAddress.QuadPart=d->VsyncPrimaryAddress;
+#else
     n.CrtcVsync.PhysicalAddress.QuadPart=d->Snapshot.FramebufferAddress;
+#endif
 #else
     n.InterruptType=DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
     n.DisplayOnlyVsync.VidPnTargetId=0;
 #endif
+    ISR_STAGE(1);
     d->Dxgk.DxgkCbNotifyInterrupt(d->Dxgk.DeviceHandle,&n);
+    ISR_STAGE(2);
     (void)d->Dxgk.DxgkCbQueueDpc(d->Dxgk.DeviceHandle);
+    ISR_STAGE(3);
     return TRUE;
 }
 

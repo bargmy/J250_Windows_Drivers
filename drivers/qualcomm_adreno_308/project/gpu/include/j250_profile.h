@@ -1,0 +1,36 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+#ifdef J250_WP81_TIMING
+/* One writer: render worker. Child time is excluded from parent self time. */
+enum j250_stage {
+    JP_QUEUE, JP_DEQUEUE, JP_CAPTURE, JP_MUTEX, JP_VALIDATE, JP_SWITCH,
+    JP_PRECACHE, JP_POSTCACHE, JP_DECODE, JP_DRAW, JP_PREFLIGHT, JP_VERTICES,
+    JP_GMEM, JP_DIRECT, JP_RING, JP_FENCE, JP_RESET, JP_CLEAR, JP_COPY,
+    JP_BUFFER, JP_FLIP, JP_CPU_BLIT, JP_TRACE, JP_COMPLETE, JP_PROGRAM,
+    JP_UPLOAD, JP_WAIT_FLIP, JP_WAIT_CLEAR, JP_WAIT_COPY, JP_WAIT_BUFFER,
+    JP_WAIT_DIRECT, JP_WAIT_INIT, JP_ADAPTER, JP_RELEASE, JP_NOTIFY, JP_WAKE, JP_PAIR, JP_COUNT
+};
+struct jp_stat { uint32_t calls,self,total,peak; };
+struct jp_frame { uint32_t id,end,draws,self[JP_COUNT]; };
+struct jp_page {
+    uint32_t magic,seq,hz,frames;
+    struct jp_stat stats[JP_COUNT];
+    struct jp_frame ring[13];
+    uint32_t eligibility[6];
+};
+struct jp_state {
+    uint32_t eligibility[6];
+    struct jp_stat stats[JP_COUNT];
+    struct jp_frame frame;
+    uint32_t last,depth;
+    struct {uint32_t start,id;} stack[12];
+};
+void jp_start(struct jp_state *,uint32_t);
+void jp_stop(struct jp_state *);
+static inline void jp_cleanup(struct jp_state **p){jp_stop(*p);}
+#define JP_SCOPE(name,ctx,id) struct jp_state *name __attribute__((cleanup(jp_cleanup)))=(ctx); jp_start(name,id)
+#define JP_RUN(ctx,id,expr) do { JP_SCOPE(jp_local,ctx,id); expr; } while(0)
+#else
+#define JP_SCOPE(name,ctx,id) ((void)0)
+#define JP_RUN(ctx,id,expr) do { expr; } while(0)
+#endif

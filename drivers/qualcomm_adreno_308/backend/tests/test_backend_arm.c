@@ -18,6 +18,19 @@ volatile ULONG ModelBoundaryCalls;
 volatile int ModelBoundaryStatus=J250_GPU_HW_FAULT;
 volatile ULONG ModelBoundaryArguments[5];
 static ULONG Checks,CallbackErrors,LeaseHeld,ReleaseCount,Quiesces,Restarts,RawCalls;
+VOID J250BootValue(PCWSTR name,NTSTATUS status) {(void)name;(void)status;}
+VOID J250GpuReport(J250_DEVICE *d,ULONG stage,NTSTATUS status)
+{(void)d;(void)stage;(void)status;}
+/* This fixture exercises transfer and paging only. Never accept a draw here. */
+int j250_gpu_custom_draw(struct j250_gpu *gpu,const struct j250_a3xx_textured_draw *draw,
+                         int textured,uint32_t timeout)
+{
+    (void)gpu;(void)draw;(void)textured;(void)timeout;
+    ++CallbackErrors;return J250_GPU_INVALID;
+}
+int j250_gpu_custom_pair(struct j250_gpu *gpu,const struct j250_a3xx_textured_draw *draw,
+                         int textured,struct j250_a3xx_gmem_draw *next,uint32_t timeout)
+{ (void)next;return j250_gpu_custom_draw(gpu,draw,textured,timeout); }
 static ULONG FailQuiesce,FailRestart,FailRaw,FailDetach,FailSnapshot,FailAdapterDestroy;
 static ULONG FailConfigure,FailLeaseRelease,Completed,SnapshotCalls,Queued;
 static ULONGLONG ModelTime;
@@ -113,7 +126,8 @@ int j250_gpu_transfer_raw32(struct j250_gpu *g,const struct j250_gpu_copy *copy,
     ULONG done,bytes,row;
     ++RawCalls;
     if(g!=&ModelGpu||!copy||!timeout||g->state!=J250_GPU_READY||g->dma_quiesced||
-       g->submitted||!copy->height||copy->height>64U||(copy->height&7U)||copy->destination_bpp!=4U||!copy->width||copy->width>2047U)
+       g->submitted||!copy->height||copy->height>960U||(copy->height&7U)||copy->destination_bpp!=4U||!copy->width||copy->width>2047U||
+       copy->height*copy->width>540U*960U)
         return J250_GPU_INVALID;
     if(FailRaw){g->submitted=1U;g->state=J250_GPU_FAULT;return J250_GPU_TIMEOUT;}
     bytes=copy->width*4U;
@@ -246,6 +260,7 @@ static ULONG Allocate(ULONG index,ULONG count,ULONG token,ULONG virtualBase)
     OsMdl[index]->MappedSystemVa=CpuBytes[index];
     for(i=0U;i<count;++i)MmGetMdlPfnArray(OsMdl[index])[i]=Pages[index][i]/PAGE_SIZE;
     RtlZeroMemory(s,sizeof(*s));s->CoreHandle=token;s->GpuAddress=virtualBase;
+    s->WriteAccess=1;
     s->ByteLength=count*PAGE_SIZE;s->ResidentPageCount=count;s->PhysicalPages=Pages[index];s->AddressSpace=&Backend->Vm;
     s->Description.kind=J250_RENDER_BUFFER;s->Description.byte_length=s->ByteLength;
     return 0U;
@@ -319,6 +334,26 @@ ULONG J250BackendTestPins(VOID)
     T(ModelControl[CTL_LOCKS]==1U&&ModelControl[CTL_UNLOCKS]==0U);
     T(FindPin(Backend,101U,0U)->Mdl!=OsMdl[0]&&FindPin(Backend,101U,0U)->OwnLocked);
     IoFreeMdl(OsMdl[0]);OsMdl[0]=NULL;T(FindPin(Backend,101U,0U)->Mdl->MdlFlags&MDL_PAGES_LOCKED);
+    {
+        J250_KMD_ALLOCATION_SNAPSHOT *s=&Backend->Bindings[0];
+        Backend->BindingCount=1;s->CoreHandle=101;s->WriteAccess=TRUE;
+        s->ByteLength=3*PAGE_SIZE;s->Description.height=96;s->Subresource[0].row_pitch=128;
+        Job.command_count=2;Job.command[0].word[0]=J250_RENDER_CUSTOM_STATE;
+        Job.command[0].word[2]=101;Job.command[0].word[15]=32;
+        Job.command[1].word[0]=J250_RENDER_CUSTOM_DRAW;
+        Job.command[1].word[4]=33u<<16;Job.command[1].word[5]=63u<<16;
+        PMDL part=TargetSpan(Backend,&Job,&Job);
+        T(part&&MmGetMdlByteCount(part)==PAGE_SIZE);
+        T(MmGetMdlVirtualAddress(part)==CpuBytes[0]+PAGE_SIZE);
+        T(MmGetMdlPfnArray(part)[0]==MmGetMdlPfnArray(FindPin(Backend,101,0)->Mdl)[1]);
+        IoFreeMdl(part);
+        Job.command[1].word[5]=65u<<16;
+        T(!TargetSpan(Backend,&Job,NULL));
+        Job.command[1].word[5]=63u<<16;
+        Job.command_count=3;Job.command[2].word[0]=J250_RENDER_CUSTOM_TEXTURE;
+        Job.command[2].word[3]=101;T(!TargetSpan(Backend,&Job,NULL));
+        Backend->BindingCount=0;RtlZeroMemory(&Job,sizeof(Job));
+    }
     result=Unmap(0U,0xa2000000U);if(result)return result;
     T(ModelControl[CTL_LOCKS]==2U&&ModelControl[CTL_UNLOCKS]==1U&&Backend->DummyCount==1U);
     T(j250_vm_lookup(&Backend->Vm,J250_VM_BASE+PAGE_SIZE,&physical,&access)==J250_VM_OK&&physical==0xa2000000U);
@@ -348,10 +383,12 @@ ULONG J250BackendTestTransfers(VOID)
     result=Allocate(1U,18U,202U,J250_VM_BASE+0x20000U);if(result)return result;
     result=Map(0U);if(result)return result;result=Map(1U);if(result)return result;
     for(i=0U;i<sizeof(CpuBytes[0]);++i){CpuBytes[0][i]=(UCHAR)(i*37U+(i>>8));CpuBytes[1][i]=0x6dU;}
+    Snapshots[0].WriteAccess=0;
     MakeWork(1U,2U);c=Job.command[0].word;c[0]=J250_RENDER_COPY_BUFFER;c[2]=101U;c[3]=202U;c[6]=70003U;
     T(NT_SUCCESS(RunWork(Backend,&Work))&&RawCalls==2U&&Backend->GpuBytes==69984U&&Backend->CpuBytes==19U);
     for(i=0U;i<70003U;++i)T(CpuBytes[1][i]==CpuBytes[0][i]);
     T(CpuBytes[1][70003U]==0x6dU);
+    Snapshots[0].WriteAccess=1;
     /* Mixed commands require invalidating GPU writes before the CPU reads,
      * and cleaning CPU writes before the next GPU command consumes them. */
     MakeWork(3U,2U);c=Job.command[0].word;c[0]=J250_RENDER_FILL_BUFFER;c[2]=202U;c[3]=100U;c[4]=64U;c[5]=0x80402010U;
@@ -375,7 +412,7 @@ ULONG J250BackendTestTransfers(VOID)
         expected=j<2U&&i>=2U&&i<12U?(i&1U?0xbeU:0xefU):0xaaU;
         T(CpuBytes[1][64U+j*64U+i]==expected);
     }
-    /* 73 rows split into 64, 8 and one tail row. Different pitches,
+    /* 73 rows split into 72 and one tail row. Different pitches,
      * nonzero origins and sentinels catch writes outside either surface. */
     Snapshots[0].Description.format=Snapshots[1].Description.format=J250_RENDER_FORMAT_BGRA8;
     Snapshots[0].Subresource[0]=(struct j250_render_subresource){64U,9728U,128U,30U,76U};
@@ -385,7 +422,7 @@ ULONG J250BackendTestTransfers(VOID)
     c[2]=101U;c[4]=3;c[5]=2;c[6]=16;c[7]=73;c[8]=0x12345678;
     c=Job.command[1].word;c[0]=J250_RENDER_COPY_TEXTURE2D;c[2]=101U;c[3]=202U;
     c[6]=3;c[7]=2;c[8]=5;c[9]=1;c[10]=16;c[11]=73;
-    before=RawCalls;T(NT_SUCCESS(RunWork(Backend,&Work))&&RawCalls==before+6);
+    before=RawCalls;T(NT_SUCCESS(RunWork(Backend,&Work))&&RawCalls==before+4);
     for(i=0;i<10000U;i++){
         ULONG off=i-64U;
         T(CpuBytes[0][i]==(i>=64U&&off/128U>=2U&&off/128U<75U&&off%128U>=12U&&off%128U<76U?
