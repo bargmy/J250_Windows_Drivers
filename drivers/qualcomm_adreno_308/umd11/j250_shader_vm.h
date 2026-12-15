@@ -125,7 +125,7 @@ static inline int j250_program_trace(J250Program *p,const uint32_t *code,uint32_
 {
     if(opcode)*opcode=1023u;
     uint32_t temps=0, written[J250_VM_IO]={0}, written_depth=0, position=0, seen_temps=0, res_seen=0, samp_seen=0;
-    uint32_t stack[J250_VM_FLOW_DEPTH], depth=0;
+    uint32_t stack[J250_VM_FLOW_DEPTH], depth=0,unsized=0;
     memset(p,0,sizeof(*p));
     if(!code||words<3||words>J250_VM_WORDS||code[1]!=words||stage<1||stage>2||
        (code[0]>>16)!=(stage==1?1u:0u)||((code[0]&0xffffu)!=0x40u&&(code[0]&0xffffu)!=0x41u&&(code[0]&0xffffu)!=0x50u))return 0;
@@ -143,6 +143,16 @@ static inline int j250_program_trace(J250Program *p,const uint32_t *code,uint32_
                 if(p->outputs[r]&&(written[r]&p->outputs[r])!=p->outputs[r])return 0;
             }
             if(p->output_depth&&!written_depth)return 0;
+            /* Size zero is an unbounded declaration. Only immediate row
+             * operands reach here; size TGSI to the actual static span. */
+            if(unsized){
+                for(uint32_t c=0;c<J250_VM_CB;c++)if(unsized&(1u<<c))p->cb_rows[c]=0;
+                for(uint32_t k=0;k<p->count;k++)for(uint32_t j=0;j<6;j++){
+                    const J250Operand *o=&p->ins[k].a[j];
+                    if(o->type==8u&&(unsized&(1u<<o->index))&&p->cb_rows[o->index]<=o->row)
+                        p->cb_rows[o->index]=o->row+1;
+                }
+            }
             return 1;
         }
         if(op==53u){i+=len;continue;} /* CUSTOMDATA */
@@ -160,9 +170,11 @@ static inline int j250_program_trace(J250Program *p,const uint32_t *code,uint32_
             }else if(op==106u){if(len!=1||(t&0x00fff800u)&~0x10800u)return 0;}
             else if(op==104u){if(len!=2||seen_temps||*a>J250_VM_TEMPS||(t&0x00fff800u))return 0;temps=*a;seen_temps=1;}
             else if(op==89u){
-                if(len!=4||(t&0x00fff800u)||((a[0]>>12)&255u)!=8u||((a[0]>>20)&3u)!=2u||
-                   (a[0]&0xffc00000u)||a[1]>=J250_VM_CB||!a[2]||a[2]>4096u||p->cb_rows[a[1]])return 0;
-                p->cb_rows[a[1]]=a[2];
+                /* Bit 11 is the access-pattern hint, not a reserved bit. */
+                if(len!=4||(t&0x00fff000u)||((a[0]>>12)&255u)!=8u||((a[0]>>20)&3u)!=2u||
+                   (a[0]&0xffc00000u)||a[1]>=J250_VM_CB||a[2]>4096u||p->cb_rows[a[1]])return 0;
+                if(!a[2])unsized|=1u<<a[1];
+                p->cb_rows[a[1]]=a[2]?a[2]:4096u;
             }else if(op==91u){
                 /* DCL_INDEX_RANGE: allow safely without failing */
                 if(len<3)return 0;

@@ -79,6 +79,12 @@ int main(void)
     j250_execute(&vs,in,cb,out);assert(!memcmp(in,out,sizeof(in)));
     j250_execute(&ps,in,cb,out);assert(!memcmp(in[1],out[0],16));
     uint32_t program[sizeof(transform)/4];memcpy(program,transform,sizeof(program));program[1]=sizeof(program)/4;
+    program[3]|=0x800u;program[6]=0;
+    assert(j250_program(&vs,program,program[1],1)&&vs.cb_rows[0]==4);
+    program[6]=3;assert(!j250_program(&vs,program,program[1],1));
+    program[6]=4;assert(j250_program(&vs,program,program[1],1));
+    program[3]|=0x1000u;assert(!j250_program(&vs,program,program[1],1));
+    program[3]=transform[3];
     assert(j250_program(&vs,program,program[1],1));
     float matrix[4][4]={{2,0,0,1},{0,3,0,0},{0,0,4,0},{0,0,0,1}};
     cb[0].data=matrix;cb[0].bytes=sizeof(matrix);
