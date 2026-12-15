@@ -641,6 +641,20 @@ ULONG J250KmdTestRendering(ULONG mode)
         T(CompletedNotifications==5u&&LastNotifiedFence==18u);
         T(J250RenderKmdDequeue(a,&work)==STATUS_NO_MORE_ENTRIES);
         T(PreemptNotifications==2u&&LastPreemptCompleted==18u);
+        for(ULONG i=0;i<3;++i){
+            T(NT_SUCCESS(render_packet(ctx.hContext,i,&list)));
+            ModelTileDraw(a,RenderPrivate[i][2]);
+            T(NT_SUCCESS(submit_packet(a,ctx.hContext,i,19u+i,TRUE)));
+        }
+        T(NT_SUCCESS(J250RenderKmdDequeue(a,&work))&&work.SecondJob);
+        T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
+        T(CompletedNotifications==5u);
+        /* QueryCurrentFence itself delivers any pending notification. */
+        T(NT_SUCCESS(J250RenderKmdDequeue(a,&work))&&!work.SecondJob);
+        T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
+        T(CompletedNotifications==6u&&LastNotifiedFence==21u);
+        T(NT_SUCCESS(J250RenderQueryCurrentFence(a,&current))&&current.CurrentFence==21u);
+        T(CompletedNotifications==6u);
 #endif
     }else if(mode==1u){
         T(J250RenderKmdComplete(a,token,epoch,STATUS_IO_TIMEOUT)==STATUS_IO_TIMEOUT);

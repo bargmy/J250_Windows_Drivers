@@ -2063,7 +2063,7 @@ static void APIENTRY clearDepthView(D3D10DDI_HDEVICE h,D3D10DDI_HDEPTHSTENCILVIE
     if(t->allocation&&d->cb->pfnRenderCb){
         UINT val=(t->format==DXGI_FORMAT_D16_UNORM)?j250_depth16(depth):
                  j250_depth_clear(0u,t->format==DXGI_FORMAT_D24_UNORM_S8_UINT,flags,depth,stencil);
-        submitRect(d,t,NULL,0,0,0,0,t->width,t->height,val);
+        send(d,t,NULL,val);
         return;
     }
     if(d->strictHardware){d->softwareDrawsRejected++;fail(d,E_NOTIMPL);return;}

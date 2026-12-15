@@ -13,6 +13,7 @@ struct model {
     uint32_t regs[0x8000],fence,read_pointer;
     uint32_t submissions,draws,restores,resolves,bypass_blends;
     uint32_t fault_after,lose_fence_after,busy_after;
+    uint32_t stale_busy;
     uint64_t now,tile_time;
 };
 static struct model m;
@@ -22,6 +23,9 @@ static uint32_t read32(void *context,uint32_t offset)
     struct model *p=context;uint32_t reg=offset/4u;
     assert(!(offset&3u) && reg<0x8000);
     if(reg==0x1c4)return p->read_pointer;
+    if(reg==0x030 && p->stale_busy){
+        p->stale_busy=0;p->now+=10001;return 2;
+    }
     if(reg==0x030 && p->busy_after && p->submissions>=p->busy_after)return 2;
     return p->regs[reg];
 }
@@ -142,8 +146,15 @@ int main(void)
         op.source_gpu=0x20000000;op.destination_gpu=0x20010000;
         op.source_pitch=2176;op.destination_pitch=2160;
         op.width=512;op.height=8;op.destination_bpp=4;
+        /* Preempted after sampling busy: recheck without a polling delay. */
+        m.stale_busy=1;
         assert(j250_gpu_transfer_raw32(&m.gpu,&op,0,0,10000)==J250_GPU_OK);
+        assert(!m.stale_busy&&m.gpu.completed_fence==m.fence);
         assert(m.regs[0x220b]==128&&m.regs[0x22e3]==m.gpu.config.shader_gpu+1536);
+        op.width=540;
+        assert(j250_gpu_transfer_raw32(&m.gpu,&op,0,0,10000)==J250_GPU_OK);
+        assert(m.regs[0x220b]==135&&m.regs[0x22e3]==m.gpu.config.shader_gpu+1536);
+        assert(m.regs[0x220a]==(2u|(15u<<2)|(8u<<12)|(1u<<22)));
         op.source_gpu+=2048;op.destination_gpu+=2048;op.width=28;
         assert(j250_gpu_transfer_raw32(&m.gpu,&op,0,0,10000)==J250_GPU_OK);
         assert(m.regs[0x220b]==28&&m.regs[0x22e3]==m.gpu.config.shader_gpu);

@@ -8,17 +8,22 @@ enum j250_stage {
     JP_GMEM, JP_DIRECT, JP_RING, JP_FENCE, JP_RESET, JP_CLEAR, JP_COPY,
     JP_BUFFER, JP_FLIP, JP_CPU_BLIT, JP_TRACE, JP_COMPLETE, JP_PROGRAM,
     JP_UPLOAD, JP_WAIT_FLIP, JP_WAIT_CLEAR, JP_WAIT_COPY, JP_WAIT_BUFFER,
-    JP_WAIT_DIRECT, JP_WAIT_INIT, JP_ADAPTER, JP_RELEASE, JP_NOTIFY, JP_WAKE, JP_PAIR, JP_COUNT
+    JP_WAIT_DIRECT, JP_WAIT_INIT, JP_ADAPTER, JP_RELEASE, JP_NOTIFY, JP_WAKE, JP_PAIR,
+    JP_TILE_RING, JP_TILE_TS, JP_TILE_BUSY, JP_FLIP_RING, JP_FLIP_TS, JP_FLIP_BUSY,
+    JP_INTERRUPT, JP_DPC, JP_SPAN, JP_READ_FLUSH, JP_WRITE_FLUSH,
+    JP_SYNC_ENTER, JP_SYNC_RETURN, JP_COUNT
 };
 struct jp_stat { uint32_t calls,self,total,peak; };
 struct jp_frame { uint32_t id,end,draws,self[JP_COUNT]; };
 struct jp_page {
     uint32_t magic,seq,hz,frames;
     struct jp_stat stats[JP_COUNT];
-    struct jp_frame ring[13];
+    struct jp_frame ring[9];
     uint32_t eligibility[6];
+    uint32_t failure[6];
 };
 struct jp_state {
+    uint32_t ring_start;
     uint32_t eligibility[6];
     struct jp_stat stats[JP_COUNT];
     struct jp_frame frame;

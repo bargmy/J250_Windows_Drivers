@@ -1,4 +1,5 @@
 /build/
+/wp81/deep/
 __pycache__/
 *.pyc
 *.obj

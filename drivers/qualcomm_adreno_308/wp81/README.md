@@ -1,7 +1,7 @@
 # J250F Adreno 308 – Windows Phone 8.1 ARM32
 
 The rendering port targets WDDM 1.3 and a native 540x960 BGRX display.
-The tested source configuration is `tightpair` (kernel) and `joinblocks`
+The tested source configuration is `recheck` (kernel) and `wordcopy`
 (D3D11). It needs matching J250F UEFI GPU initialization, native UI assets
 and native touch coordinates. The renderer is experimental: Start and apps
 render on hardware, but stalls and incomplete Direct3D support remain.
@@ -32,5 +32,16 @@ credentials and deployment images are not part of this source tree.
 The GPU executes translated shaders and tiled blending. Compatible queued
 draws share one GMEM restore and resolve; live scanout, depth, feedback and
 incompatible draws remain separate. The native panel buffer is still copied.
-One 338-interval trace measured 18.82 worker presentations/s, median 45.5 ms,
-p95 82.3 ms. This is not a panel refresh measurement or a stability guarantee.
+One 280-interval trace measured 18.68 worker presentations/s, median 47.6 ms,
+p95 92.6 ms. This is not a panel refresh measurement or a stability guarantee.
+
+## JFP6 diagnostics
+
+Put the matching UEFI checkout's `scripts` directory on `PYTHONPATH` for
+`j250f_pyusb` and install PyUSB. With CPU1MON connected and the display awake,
+run `python wp81/deep_profile.py 15` and then `python wp81/gpu_status.py --errsite`.
+The profiler writes local HTML and CSV reports under `wp81/deep/`.
+The 50 stages measure worker wall time, including preemption. `tile.rptr`
+tracks time until observed command consumption, not shader execution time.
+`sync.return` starts after the interrupt and DPC queue callbacks and ends
+when DxgkCbSynchronizeExecution returns. It does not identify a preempting thread.

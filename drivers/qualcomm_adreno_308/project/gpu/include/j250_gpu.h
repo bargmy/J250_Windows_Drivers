@@ -73,6 +73,7 @@ struct j250_gpu {
     struct j250_gpu_config config;
     enum j250_gpu_state state;
     uint32_t write_pointer, next_fence, completed_fence;
+    uint32_t fixed_programs;
     /* READY+submitted0 means exact fence/RPTR/idle completion. dma_quiesced
      * specifically means hardware ME and all VBIF clients remain halted. */
     uint32_t submitted, dma_quiesced, irq_status, platform_status, rbbm_status;

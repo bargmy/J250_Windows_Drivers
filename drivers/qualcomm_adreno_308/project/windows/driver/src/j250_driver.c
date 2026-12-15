@@ -234,6 +234,10 @@ VOID J250Unmap(J250_DEVICE *d)
 #if J250_ENABLE_RENDER_BACKEND
 VOID J250BootValue(PCWSTR name,NTSTATUS result)
 {
+#if defined(J250_WP81_RENDER) && !defined(J250_BOOT_REGISTRY_TRACE)
+    UNREFERENCED_PARAMETER(name);
+    UNREFERENCED_PARAMETER(result);
+#else
     OBJECT_ATTRIBUTES attr;
     HANDLE key;
     UNICODE_STRING value,path;
@@ -249,6 +253,7 @@ VOID J250BootValue(PCWSTR name,NTSTATUS result)
         (void)ZwSetValueKey(key,&value,0,REG_DWORD,&result,sizeof(result));
         ZwClose(key);
     }
+#endif
 }
 static NTSTATUS StartDisplay(PVOID,PDXGK_START_INFO,PDXGKRNL_INTERFACE,PULONG,PULONG);
 NTSTATUS J250StartDevice(PVOID ctx,PDXGK_START_INFO info,PDXGKRNL_INTERFACE iface,PULONG n,PULONG m)

@@ -239,7 +239,7 @@ static int build_job(const struct j250_gpu *g,const struct j250_gpu_copy *c,
        overlaps(c->source_gpu,source_span,c->destination_gpu,destination_span))) return J250_GPU_INVALID;
     /* Each lane moves four complete pixels; bounds above remain in bytes.
      * Only use exact groups and preserve the scalar alpha-OR path. */
-    int vector=!fill&&!alpha_or&&c->destination_bpp==4u&&!(c->width&63u)&&
+    int vector=!fill&&!alpha_or&&c->destination_bpp==4u&&(!(c->width&63u)||c->width==540u)&&
         !((c->source_gpu|c->destination_gpu|c->source_pitch|c->destination_pitch)&15u);
     if(vector){
         shader=j250_shader_raw128;shader_words=COUNT(j250_shader_raw128);shader_offset=1536;
@@ -254,10 +254,11 @@ static int build_job(const struct j250_gpu *g,const struct j250_gpu_copy *c,
     }
     units=(uint32_t)(shader_words/8u);
     xgroups=(c->destination_bpp==3||vector) ? c->width/4u:c->width;
-    /* Power-of-two divisors avoid extra invocations/bounds branches. Stay
+    /* Nine groups of 15 vector lanes cover exactly 540 pixels. Stay
      * within the reference program's 16x8 workgroup envelope. Using Y lanes
      * is especially useful for packed24: 135 four-pixel groups has odd X. */
     while(local<16u && xgroups%(local*2u)==0) local*=2u;
+    if(vector&&xgroups==135u)local=15u;
     while(local_y<8u && c->height%(local_y*2u)==0) local_y*=2u;
     s.p=words;s.n=0;s.capacity=capacity;s.full=0;
     protection(&s,0); /* Only this private, validated kernel stream is privileged. */
@@ -325,6 +326,15 @@ int j250_gpu_build_fill(const struct j250_gpu *g,const struct j250_gpu_fill *f,
 static int wait_complete(struct j250_gpu *g,uint32_t fence,uint32_t timeout_us)
 {
     uint64_t start=g->io.now_us(g->io.context); uint32_t attempts=timeout_us/5u+64u;
+#ifdef J250_WP81_TIMING
+    /* Charge intervals between observations, not each poll. RPTR is command
+     * consumption, not proof of shader completion. Keep all three checks. */
+    struct jp_state *p=g->profile;
+    unsigned parent=p&&p->depth&&p->depth<=12?p->stack[p->depth-1].id:JP_COUNT;
+    unsigned base=parent==JP_WAIT_FLIP?JP_FLIP_RING:JP_TILE_RING,phase=0;
+    if(parent!=JP_WAIT_FLIP&&parent!=JP_FENCE)p=NULL;
+    JP_SCOPE(progress,p,base);
+#endif
     do {
         uint32_t rptr;
         if(has_fault(g)) return fail(g,J250_GPU_HW_FAULT);
@@ -332,13 +342,24 @@ static int wait_complete(struct j250_gpu *g,uint32_t fence,uint32_t timeout_us)
         if(rptr>=g->config.ring_dwords) return fail(g,J250_GPU_HW_FAULT);
         barrier(g);
         g->rbbm_status=rd(g,STATUS);
-        if(*g->config.fence_cpu==fence && rptr==g->write_pointer && !(g->rbbm_status&BUSY_MASK)) {
+        uint32_t seen=*g->config.fence_cpu;
+        if(seen==fence && rptr==g->write_pointer && !(g->rbbm_status&BUSY_MASK)) {
             barrier(g);
             if(has_fault(g)) return fail(g,J250_GPU_HW_FAULT);
             g->completed_fence=fence;g->submitted=0;g->state=J250_GPU_READY;g->last_error=0;
             return J250_GPU_OK;
         }
-        if(g->io.now_us(g->io.context)-start>=timeout_us) break;
+#ifdef J250_WP81_TIMING
+        unsigned observed=rptr!=g->write_pointer?0u:seen!=fence?1u:2u;
+        if(p&&observed!=phase){jp_stop(p);phase=observed;jp_start(p,base+phase);}
+#endif
+        /* Preemption can make the register samples stale before the time
+         * check. Recheck once without sleeping or resetting the deadline. */
+        if(g->io.now_us(g->io.context)-start>=timeout_us){
+            if(attempts==1u)break;
+            attempts=2u;
+            continue;
+        }
         g->io.delay_us(g->io.context,5);
     } while(--attempts);
     return fail(g,J250_GPU_TIMEOUT);
@@ -361,6 +382,9 @@ static int submit(struct j250_gpu *g,const uint32_t *cmd,size_t count,uint32_t t
         for(i=at+1u;i<g->config.ring_dwords;i++) g->config.ring_cpu[i]=0;
         at=0;
     }
+#ifdef J250_WP81_TIMING
+    if(g->profile)g->profile->ring_start=at;
+#endif
     for(i=0;i<count;i++) g->config.ring_cpu[at++]=cmd[i];
     fence=g->next_fence+1u;if(!fence)fence=1;
     g->next_fence=fence;
@@ -449,6 +473,9 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
     tile->measure_all=0;
     if(result!=J250_A3XX_RASTER_OK)return J250_GPU_INVALID;
     uint32_t batch=J250_GPU_TILE_BATCH;
+#ifdef J250_WP81_RENDER
+    if(batch>2u)batch=2u;
+#endif
     while(batch>1u&&batch*(count+10u)>J250_GPU_RASTER_STAGING_DWORDS+10u)--batch;
     if(count>J250_GPU_RASTER_STAGING_DWORDS)return J250_GPU_RING_FULL;
     for(y=y0;y<scene->draw.height;y+=th)
@@ -463,7 +490,7 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
         if(count+10u>=g->config.ring_dwords-2u)return J250_GPU_RING_FULL;
     }
     if(!remaining)return J250_GPU_OK;
-    {
+    if(!g->fixed_programs){
     JP_SCOPE(programTime,g->profile,JP_PROGRAM);
     program=j250_a3xx_textured_vertex_program(&bytes);
     copy_program(g->config.shader_cpu+0x1200u/4u,program,bytes/4u);
@@ -473,6 +500,7 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
     copy_program(g->config.shader_cpu+0x1400u/4u,program,bytes/4u);
     program=j250_a3xx_fragment_program(&bytes);
     copy_program(g->config.shader_cpu+0x1500u/4u,program,bytes/4u);
+    g->fixed_programs=1;
     }
     start=g->io.now_us(g->io.context);
 #if defined(J250_WP81_RENDER) && !defined(J250_TEST_CONTIGUOUS_TILES)
@@ -741,6 +769,7 @@ int j250_gpu_start(struct j250_gpu *g,const struct j250_gpu_ops *ops,
         wr(g,PFP_DATA,le32((const unsigned char *)g->config.pfp_firmware+i));
     barrier(g);
     for(i=0;i<g->config.ring_dwords;i++)g->config.ring_cpu[i]=0;
+    g->fixed_programs=0;
     for(i=0;i<J250_GPU_SHADER_BYTES/4u;i++)g->config.shader_cpu[i]=0;
     copy_program(g->config.shader_cpu,j250_shader_copy32,COUNT(j250_shader_copy32));
     copy_program(g->config.shader_cpu+128,j250_shader_triangle32,COUNT(j250_shader_triangle32));

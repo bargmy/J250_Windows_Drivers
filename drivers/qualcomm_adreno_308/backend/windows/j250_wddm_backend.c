@@ -112,9 +112,9 @@ static void jp_publish(J250_WDDM_BACKEND *b)
     p->frame.draws=b->Display->NativeDrawSuccess;
     out->seq=p->frame.id*2-1;
     J250MemoryBarrier();
-    out->magic=0x3450464a;out->hz=hz.LowPart;out->frames=p->frame.id;
+    out->magic=0x3650464a;out->hz=hz.LowPart;out->frames=p->frame.id;
     for(unsigned i=0;i<JP_COUNT;i++)out->stats[i]=p->stats[i];
-    out->ring[p->frame.id%13]=p->frame;
+    out->ring[p->frame.id%9]=p->frame;
     for(unsigned i=0;i<6;i++)out->eligibility[i]=p->eligibility[i];
     J250MemoryBarrier();
     out->seq=p->frame.id*2;
@@ -448,15 +448,7 @@ static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULO
             op.destination_gpu=d->Snapshot.FramebufferAddress;
             op.destination_pitch=d->Snapshot.Pitch;
             op.width=w;op.height=h;op.destination_bpp=4;
-            /* 512 pixels in vector groups, then an exact scalar fringe. */
-            if(w==540U)op.width=512U;
             JP_RUN(b->Lease.Core->profile,JP_FLIP,status=GpuStatus(j250_gpu_transfer_raw32(b->Lease.Core,&op,0,0,GPU_WAIT_US)));
-            if(NT_SUCCESS(status)&&op.width<w){
-                op.source_gpu+=op.width*4u;
-                op.destination_gpu+=op.width*4u;
-                op.width=w-op.width;
-                JP_RUN(b->Lease.Core->profile,JP_FLIP,status=GpuStatus(j250_gpu_transfer_raw32(b->Lease.Core,&op,0,0,GPU_WAIT_US)));
-            }
             if(!NT_SUCCESS(status))return status;
         }else
 #else
@@ -937,8 +929,9 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
         goto done;
     }
 #endif
-    JP_RUN(&b->profile,JP_PRECACHE,span=TargetSpan(b,work->Job,work->SecondJob));
-    JP_RUN(&b->profile,JP_PRECACHE,for(i=0;i<b->BindingCount;++i)
+    JP_RUN(&b->profile,JP_SPAN,span=TargetSpan(b,work->Job,work->SecondJob));
+    for(i=0;i<b->BindingCount;++i)
+        JP_RUN(&b->profile,b->Bindings[i].WriteAccess?JP_WRITE_FLUSH:JP_READ_FLUSH,
         KeFlushIoBuffers(span&&b->Bindings[i].CoreHandle==work->Job->command[0].word[2]?
             span:FindPin(b,b->Bindings[i].CoreHandle,0U)->Mdl,FALSE,TRUE));
     J250MemoryBarrier();
@@ -1287,6 +1280,18 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
 #ifdef J250_WD_TRACE
                     ULONG readPointer=core->io.read32(core->io.context,0x710U);
                     ULONG writtenFence=*core->config.fence_cpu;
+#ifdef J250_WP81_TIMING
+                    if(!NT_SUCCESS(status)&&b->Display->Handoff){
+                        volatile struct jp_page *page=(volatile struct jp_page *)
+                            ((volatile UCHAR *)b->Display->Handoff+0x500);
+                        page->failure[0]=b->profile.ring_start;
+                        page->failure[1]=core->write_pointer;
+                        page->failure[2]=readPointer;
+                        page->failure[3]=writtenFence;
+                        page->failure[4]=core->rbbm_status;
+                        page->failure[5]=core->next_fence;
+                    }
+#endif
 #endif
                     if(NT_SUCCESS(status)&&work->ContextId&&core->state==J250_GPU_READY&&
                        !core->submitted&&!core->dma_quiesced){

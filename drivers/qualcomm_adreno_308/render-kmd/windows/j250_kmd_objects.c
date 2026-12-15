@@ -1559,6 +1559,9 @@ NTSTATUS APIENTRY J250RenderCancelCommand(CONST HANDLE handle,CONST DXGKARG_CANC
 typedef struct J250_KMD_NOTIFICATION {
     J250_RENDER_KMD_ADAPTER *Adapter;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Data;
+#ifdef J250_WP81_TIMING
+    struct jp_state *profile;
+#endif
 } J250_KMD_NOTIFICATION;
 static BOOLEAN NTAPI notification_synchronized(PVOID context)
 {
@@ -1572,11 +1575,19 @@ static BOOLEAN NTAPI notification_synchronized(PVOID context)
         if(a->HaveReported&&(!difference||difference>0x7fffffffu))return TRUE;
         a->LastReported=fence;a->HaveReported=TRUE;
     }
+#ifdef J250_WP81_TIMING
+    JP_RUN(n->profile,JP_INTERRUPT,a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle,&n->Data));
+    JP_RUN(n->profile,JP_DPC,(void)a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle));
+    /* Synchronous callback: switch the caller's scope to the return leg. */
+    jp_stop(n->profile);
+    jp_start(n->profile,JP_SYNC_RETURN);
+#else
     a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle,&n->Data);
     (void)a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+#endif
     return TRUE;
 }
-static NTSTATUS notify_scheduler(J250_RENDER_KMD_ADAPTER *a,DXGK_INTERRUPT_TYPE type,
+static NTSTATUS notify_source(BOOLEAN worker,J250_RENDER_KMD_ADAPTER *a,DXGK_INTERRUPT_TYPE type,
                                  ULONG fence,NTSTATUS fault,ULONG completed)
 {
     J250_KMD_NOTIFICATION n;
@@ -1584,6 +1595,11 @@ static NTSTATUS notify_scheduler(J250_RENDER_KMD_ADAPTER *a,DXGK_INTERRUPT_TYPE 
     NTSTATUS status;
     KIRQL old;
     RtlZeroMemory(&n,sizeof(n));n.Adapter=a;n.Data.InterruptType=type;
+#ifdef J250_WP81_TIMING
+    if(worker)n.profile=a->RenderOps.Profile;
+#else
+    UNREFERENCED_PARAMETER(worker);
+#endif
     if(type==DXGK_INTERRUPT_DMA_COMPLETED)n.Data.DmaCompleted.SubmissionFenceId=fence;
     else if(type==DXGK_INTERRUPT_DMA_PREEMPTED){
         n.Data.DmaPreempted.PreemptionFenceId=fence;
@@ -1591,8 +1607,14 @@ static NTSTATUS notify_scheduler(J250_RENDER_KMD_ADAPTER *a,DXGK_INTERRUPT_TYPE 
     }else if(type==DXGK_INTERRUPT_DMA_FAULTED){
         n.Data.DmaFaulted.FaultedFenceId=fence;n.Data.DmaFaulted.Status=fault;
     }else return STATUS_INVALID_PARAMETER;
+#ifdef J250_WP81_TIMING
+    jp_start(n.profile,JP_SYNC_ENTER);
+#endif
     status=a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle,
         notification_synchronized,&n,0u,&called);
+#ifdef J250_WP81_TIMING
+    jp_stop(n.profile);
+#endif
     if(!NT_SUCCESS(status)||!called){
         KeAcquireSpinLock(&a->RenderLock,&old);
         if(a->RenderState!=RENDER_RESETTING&&a->RenderState!=RENDER_STOPPED)
@@ -1603,6 +1625,7 @@ static NTSTATUS notify_scheduler(J250_RENDER_KMD_ADAPTER *a,DXGK_INTERRUPT_TYPE 
     return STATUS_SUCCESS;
 }
 
+#define notify_scheduler(...) notify_source(FALSE,__VA_ARGS__)
 #if defined(J250_WP81_RENDER) || defined(J250_TEST_TILE_PAIR)
 /* Only pair two complete single-draw packets already owned by this queue.
  * The only write is the color target. The backend checks live scanout
@@ -1779,9 +1802,10 @@ NTSTATUS J250RenderKmdComplete(J250_RENDER_KMD_ADAPTER *a,ULONG token,ULONG epoc
         for(i=0;i<q->BindingCount;++i)--q->Payload->Binding[i].Open->Allocation->Executing;
     }
     a->LastCompleted=fence;a->HaveCompleted=TRUE;a->ActivePacket=NULL;
-    /* A cumulative DMA fence can cover two adjacent draws. Never wait for
+    /* A cumulative DMA fence can cover two adjacent worker jobs, including
+     * shared passes. Never wait for
      * a future submission or defer a flip, barrier, null job or preemption. */
-    if(!q&&!a->PairPending&&!p->Present&&!p->NullRendering&&!p->ContextSwitch&&
+    if(!a->PairPending&&!p->Present&&!p->NullRendering&&!p->ContextSwitch&&
        !a->PreemptPending&&!IsListEmpty(&a->RenderQueue)){
         J250_KMD_RENDER_PACKET *next=CONTAINING_RECORD(a->RenderQueue.Flink,J250_KMD_RENDER_PACKET,QueueLink);
         pair=next->Context==p->Context&&next->Epoch==p->Epoch&&next->Fence==fence+1u&&
@@ -1802,7 +1826,7 @@ NTSTATUS J250RenderKmdComplete(J250_RENDER_KMD_ADAPTER *a,ULONG token,ULONG epoc
 #ifdef J250_WP81_TIMING
     JP_SCOPE(notify,a->RenderOps.Profile,JP_NOTIFY);
 #endif
-    return notify_scheduler(a,DXGK_INTERRUPT_DMA_COMPLETED,fence,STATUS_SUCCESS,fence);
+    return notify_source(TRUE,a,DXGK_INTERRUPT_DMA_COMPLETED,fence,STATUS_SUCCESS,fence);
 }
 
 NTSTATUS APIENTRY J250RenderPreemptCommand(CONST HANDLE handle,CONST DXGKARG_PREEMPTCOMMAND *args)
