@@ -480,11 +480,14 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
 #endif
     if(FAILED(hr)){
 #if defined(J250_WP81_TRACE) && defined(J250_TRACE_FRAME)
-        /* Identify allocation failures by exact low HRESULT bits. */
+        /* Identify the resource behind a retry loop, even when dxgi returns
+         * only E_FAIL. Zero dimensions denote values above 2047. */
         if(!d->firstErrorLine){
             d->firstErrorLine=__LINE__;
             traceBit(d->traceHandle,30);
-            for(UINT bit=0;bit<16;bit++)if(((UINT)hr>>bit)&1u)traceBit(d->traceHandle,bit);
+            UINT key=(desc.width<2048?desc.width:0u)|((desc.height<2048?desc.height:0u)<<11)|
+                     (((UINT)a->Format&127u)<<22)|((a->MiscFlags&D3D10_DDI_RESOURCE_MISC_SHARED)?1u<<29:0);
+            for(UINT bit=0;bit<30;bit++)if(key&(1u<<bit))traceBit(d->traceHandle,bit);
         }
         d->error(d->layer,hr);
 #else
@@ -734,10 +737,20 @@ static void createShader(Device *d,Shader *s,const UINT *code,UINT stage)
         while(j<program[1]&&code[j]==program[j])j++;
         if(j==program[1]){s->textured=1;s->position=s->color=0xe4;}
     }
-    if(!s->textured&&!lowerMoves(s,code,stage)){
-        if(!j250_program(&s->program,code,code[1],stage)){fail(d,E_NOTIMPL);return;}
-        s->programmable=1;
-        if(stage==2)s->nativePlan=j250_comp_plan(&s->program,&s->plan);
+    BOOL simple=s->textured||lowerMoves(s,code,stage);
+    /* A simple colour PS can be paired with an arbitrary native VS.
+     * Keep its fast path, but compile it too so a mixed pair can use IR3. */
+    if(!simple
+#ifdef J250_WP81
+       ||(stage==2&&!s->textured)
+#endif
+    ){
+        if(!j250_program(&s->program,code,code[1],stage)){
+            if(simple){s->owner=d;s->stage=stage;return;}
+            fail(d,E_NOTIMPL);return;
+        }
+        s->programmable=!simple;
+        if(stage==2&&!simple)s->nativePlan=j250_comp_plan(&s->program,&s->plan);
         {
             size_t tgsiLen=0;
             s->tgsiReady=(UINT)j250_sm4_to_tgsi(&s->program,d->tgsiBuf,sizeof(d->tgsiBuf),&tgsiLen);
@@ -913,6 +926,8 @@ static void mapIaToA3xxVfd(UINT fmt,UINT *vfmt,UINT *shift,UINT *swap,UINT *isIn
     case J250_IA_HALF4:*vfmt=7u;*shift=8u;break;    /* VFMT_16_16_16_16_FLOAT */
     case J250_IA_UNORM16_2:*vfmt=29u;*shift=4u;break;/* VFMT_16_16_UNORM */
     case J250_IA_SNORM16_2:*vfmt=25u;*shift=4u;break;/* VFMT_16_16_SNORM */
+    case J250_IA_SINT16_2:*vfmt=17u;*shift=4u;*isInt=1u;break;
+    case J250_IA_UINT16_2:*vfmt=21u;*shift=4u;*isInt=1u;break;
     case J250_IA_BGRA8_UNORM:*vfmt=47u;*shift=4u;*swap=1u;break; /* WXYZ */
     default:*vfmt=3u;*shift=16u;break;
     }
@@ -1501,6 +1516,16 @@ static void softwareDraw(Device *d,Texture *t,Texture *input,J250TriangleStream 
         if(input)releaseMap(d,input);
 #ifdef J250_WP81_TRACE
         if(!d->vs->ir3Ready){fail(d,hr);return;}
+        if(!d->ps->programmable){fail(d,hr);return;}
+        if(!d->ps->tgsiReady){
+            for(UINT i=0;i<d->ps->program.count;i++){
+                UINT op=d->ps->program.ins[i].op;
+                if(op!=0&&op!=54&&op!=56&&op!=50&&op!=62&&op!=69){
+                    failAt(d,hr,2560u|(op&511u));return;
+                }
+            }
+            fail(d,hr);return;
+        }
         if(!d->ps->ir3Ready){fail(d,hr);return;}
         if(!d->layout||!d->layout->mask){fail(d,hr);return;}
         if(FAILED(d->failure)){fail(d,hr);return;}
@@ -1677,6 +1702,11 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
         if(submitCustomIr3Draw(d,t,input,count,start,base,indexed,strip,instances,first,left,top,right,bottom,NULL,TRUE)){
             t->history=t->cleared=0;return;
         }
+    }
+    /* A8 sampling is supported by IR3 above. The legacy vertex and
+     * software draw paths both address pixels as packed 32-bit colors. */
+    if(t->format==DXGI_FORMAT_A8_UNORM||(input&&input->format==DXGI_FORMAT_A8_UNORM)){
+        fail(d,E_NOTIMPL);return;
     }
     if(d->strictHardware){
         d->softwareDrawsRejected++;
@@ -2009,10 +2039,18 @@ static void APIENTRY createLayout(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATEELE
         case DXGI_FORMAT_R16G16B16A16_FLOAT:fmt=J250_IA_HALF4;break;
         case DXGI_FORMAT_R16G16_UNORM:fmt=J250_IA_UNORM16_2;break;
         case DXGI_FORMAT_R16G16_SNORM:fmt=J250_IA_SNORM16_2;break;
+        case DXGI_FORMAT_R16G16_SINT:fmt=J250_IA_SINT16_2;break;
+        case DXGI_FORMAT_R16G16_UINT:fmt=J250_IA_UINT16_2;break;
         case DXGI_FORMAT_B8G8R8A8_UNORM:fmt=J250_IA_BGRA8_UNORM;break;
         default:break;
         }
         UINT per=e->InputSlotClass==D3D10_DDI_INPUT_PER_INSTANCE_DATA;
+#if defined(J250_TRACE_FRAME) && defined(J250_WP81_TRACE)
+        if(!fmt){failAt(d,E_INVALIDARG,3072u|((UINT)e->Format&1023u));return;}
+        if(r>=J250_IA_REGS){fail(d,E_INVALIDARG);return;}
+        if(l->mask&(1U<<r)){fail(d,E_INVALIDARG);return;}
+        if(e->InputSlot>=J250_IA_SLOTS){fail(d,E_INVALIDARG);return;}
+#endif
         if(r>=J250_IA_REGS||(l->mask&(1U<<r))||e->InputSlot>=J250_IA_SLOTS||!fmt||
            (!per&&(e->InputSlotClass!=D3D10_DDI_INPUT_PER_VERTEX_DATA||e->InstanceDataStepRate))||
            e->AlignedByteOffset>2048u-j250_input_size(fmt)){fail(d,E_INVALIDARG);return;}

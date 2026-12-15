@@ -23,6 +23,18 @@ int main(void)
     col.format=J250_IA_SNORM8;assert(j250_input_fetch(&c,&col,0,0,4,out)&&out[1]==-1.f);
     col.format=J250_IA_UINT8;uint32_t bits[4];assert(j250_input_fetch(&c,&col,0,0,4,out));memcpy(bits,out,16);assert(bits[0]==64&&bits[3]==255);
     col.format=J250_IA_SINT8;assert(j250_input_fetch(&c,&col,0,0,4,out));memcpy(bits,out,16);assert(bits[1]==(uint32_t)-128&&bits[3]==UINT32_MAX);
+    unsigned char packed[]={0,0,128,255,127,255,255,0,0};
+    J250InputBuffer pairs={packed,sizeof(packed),4,1};
+    J250InputElement xy={0,0,J250_IA_SINT16_2,0,0};
+    assert(j250_input_capacity(&pairs,&xy)==2);
+    assert(j250_input_fetch(&pairs,&xy,0,0,0,out));memcpy(bits,out,16);
+    assert(bits[0]==0xffff8000u&&bits[1]==32767&&bits[2]==0&&bits[3]==1);
+    assert(j250_input_fetch(&pairs,&xy,1,0,0,out));memcpy(bits,out,16);
+    assert(bits[0]==UINT32_MAX&&bits[1]==0);
+    xy.format=J250_IA_UINT16_2;
+    assert(j250_input_fetch(&pairs,&xy,1,0,0,out));memcpy(bits,out,16);
+    assert(bits[0]==65535&&bits[1]==0);
+    pairs.bytes--;assert(!j250_input_fetch(&pairs,&xy,1,0,0,out));
     v.offset=12;assert(j250_input_capacity(&v,&pos)==3);v.stride=0;assert(j250_input_capacity(&v,&pos)==UINT32_MAX);
     assert(j250_input_fetch(&v,&pos,UINT32_MAX,0,0,out)&&out[0]==4);
     v.stride=UINT32_MAX;assert(!j250_input_fetch(&v,&pos,UINT32_MAX,0,0,out));

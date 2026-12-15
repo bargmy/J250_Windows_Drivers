@@ -153,7 +153,12 @@ static NTSTATUS APIENTRY DisplayQuerySegments(CONST HANDLE handle, CONST DXGKARG
             volatile J250_GPU_DIAGNOSTICS *r=(volatile J250_GPU_DIAGNOSTICS *)
                 ((volatile UCHAR *)d->Handoff+J250_GPU_DIAG_OFFSET);
             RtlZeroMemory(args->pOutputData,args->OutputDataSize);
-            InterlockedOr((volatile LONG *)&r->Reserved[22],(LONG)(1U<<step));
+            /* FRAME emits a start marker before each device's first error.
+             * Keep the latest record instead of ORing unrelated processes. */
+            if(step>=30){
+                InterlockedExchange((volatile LONG *)&r->Reserved[22],(LONG)(1U<<step));
+                InterlockedIncrement((volatile LONG *)&r->Reserved[24]);
+            }else InterlockedOr((volatile LONG *)&r->Reserved[22],(LONG)(1U<<step));
             return STATUS_SUCCESS;
         }
         NTSTATUS status=J250RenderQuerySegments(a,args);

@@ -21,6 +21,8 @@
 #define J250_IA_UNORM16_2 11u
 #define J250_IA_SNORM16_2 12u
 #define J250_IA_BGRA8_UNORM 13u
+#define J250_IA_SINT16_2 14u
+#define J250_IA_UINT16_2 15u
 typedef struct { uint32_t slot,offset,format,per_instance,step; } J250InputElement;
 typedef struct { const unsigned char *data; uint32_t bytes,stride,offset; } J250InputBuffer;
 static inline uint32_t j250_divu(uint32_t a,uint32_t b)
@@ -32,7 +34,7 @@ static inline uint32_t j250_divu(uint32_t a,uint32_t b)
     return q;
 }
 static inline uint32_t j250_input_size(uint32_t fmt)
-{return (fmt>=1u&&fmt<=4u)?fmt*4u:((fmt>=5u&&fmt<=9u)||(fmt>=11u&&fmt<=13u))?4u:fmt==10u?8u:0u;}
+{return (fmt>=1u&&fmt<=4u)?fmt*4u:((fmt>=5u&&fmt<=9u)||(fmt>=11u&&fmt<=15u))?4u:fmt==10u?8u:0u;}
 /* Number of readable vertices from a per-vertex attribute. Stride zero
  * repeats a single element; the caller still bounds index arithmetic. */
 static inline uint32_t j250_input_capacity(const J250InputBuffer *b,const J250InputElement *e)
@@ -78,6 +80,15 @@ static inline int j250_input_fetch(const J250InputBuffer *b,const J250InputEleme
     if(!p)return 0;
     out[0]=out[1]=out[2]=0.f;out[3]=1.f;
     if(e->format<=4u){memcpy(out,p,e->format*4u);return 1;}
+    if(e->format==J250_IA_SINT16_2||e->format==J250_IA_UINT16_2){
+        uint16_t pair[2];uint32_t lanes[4]={0,0,0,1};
+        memcpy(pair,p,sizeof(pair));
+        for(unsigned j=0;j<2;j++){
+            lanes[j]=pair[j];
+            if(e->format==J250_IA_SINT16_2&&(pair[j]&0x8000u))lanes[j]|=0xffff0000u;
+        }
+        memcpy(out,lanes,sizeof(lanes));return 1;
+    }
     for(uint32_t j=0;j<4;j++){
         int v=p[j];if(e->format>=J250_IA_SINT8&&v>=128)v-=256;
         if(e->format==J250_IA_UNORM8)out[j]=(float)v/255.f;
