@@ -72,7 +72,7 @@ static const struct a3xx_fmt_info *fmt_info(uint32_t layout)
         /* 5: RGBA8_SRGB */
         { RB_R8G8B8A8_UNORM, TFMT_8_8_8_8_UNORM, WZYX, A3XX_TEX_X, A3XX_TEX_Y, A3XX_TEX_Z, A3XX_TEX_W, 1, 4, 0, 15, 1 },
         /* 6: A8 */
-        { RB_A8_UNORM, TFMT_A8_UNORM, WZYX, A3XX_TEX_ZERO, A3XX_TEX_ZERO, A3XX_TEX_ZERO, A3XX_TEX_X, 0, 1, 0, 8, 1 },
+        { RB_A8_UNORM, TFMT_8_UNORM, WZYX, A3XX_TEX_ZERO, A3XX_TEX_ZERO, A3XX_TEX_ZERO, A3XX_TEX_X, 0, 1, 0, 8, 1 },
         /* 7: B5G6R5 */
         { RB_R5G6B5_UNORM, TFMT_5_6_5_UNORM, WXYZ, A3XX_TEX_Z, A3XX_TEX_Y, A3XX_TEX_X, A3XX_TEX_ONE, 0, 2, 0, 7, 1 },
         /* 8: B5G5R5A1 */

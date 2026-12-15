@@ -121,8 +121,9 @@ static inline int j250_flow_op(uint32_t op)
 static inline int j250_tex_op(uint32_t op)
 {return op==45u||(op>=69u&&op<=74u);}
 /* SM4/SM5 tokenized shader parser and validator. */
-static inline int j250_program(J250Program *p,const uint32_t *code,uint32_t words,uint32_t stage)
+static inline int j250_program_trace(J250Program *p,const uint32_t *code,uint32_t words,uint32_t stage,uint32_t *opcode)
 {
+    if(opcode)*opcode=1023u;
     uint32_t temps=0, written[J250_VM_IO]={0}, written_depth=0, position=0, seen_temps=0, res_seen=0, samp_seen=0;
     uint32_t stack[J250_VM_FLOW_DEPTH], depth=0;
     memset(p,0,sizeof(*p));
@@ -131,6 +132,7 @@ static inline int j250_program(J250Program *p,const uint32_t *code,uint32_t word
     p->stage=stage;
     for(uint32_t i=2;i<words;){
         uint32_t t=code[i], op=t&2047u, len=(t>>24)&127u;
+        if(opcode)*opcode=op<1023u?op:1022u;
         if(!len||len>words-i||((t&0x80000000u)&&!j250_tex_op(op)))return 0;
         const uint32_t *a=code+i+1,*end=code+i+len;
         if(op==62u&&i+len==words){
@@ -295,6 +297,8 @@ static inline int j250_program(J250Program *p,const uint32_t *code,uint32_t word
     }
     return 0;
 }
+static inline int j250_program(J250Program *p,const uint32_t *code,uint32_t words,uint32_t stage)
+{return j250_program_trace(p,code,words,stage,NULL);}
 static inline void j250_read_operand(const J250Operand *a,const float tmp[J250_VM_TEMPS][4],const float in[3][4],const J250Constants *cb,float out[4])
 {
     uint32_t bits[4]={0,0,0,0};

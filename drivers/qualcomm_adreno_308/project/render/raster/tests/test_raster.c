@@ -176,6 +176,11 @@ static void textured(void)
         assert((parsed.regs[0x20c5]&0xc00u)==(target==1?0u:0x400u));
         assert((parsed.regs[0x20c4]&0x0f000000u)==((target==2?7u:15u)<<24));
     }
+    t.draw.color_layout=0;t.texture_layout=J250_A3XX_A8;
+    assert(!j250_a3xx_build_textured_draw(&t,words,J250_A3XX_TEXTURED_WORDS,&n));
+    decode(words,n,&parsed);
+    /* A8: R8_UNORM fetch with (0,0,0,X) swizzle. */
+    assert(parsed.texture[0]==((1u<<30)|(48u<<22)|(4u<<4)|(4u<<7)|(4u<<10)));
     t.draw.color_layout=t.texture_layout=0;
     bad=t;bad.texture_layout=14;rejects_texture(bad,J250_A3XX_RASTER_INVALID);
     bad=t;bad.draw.color_layout=J250_A3XX_BC1;rejects_texture(bad,J250_A3XX_RASTER_INVALID);

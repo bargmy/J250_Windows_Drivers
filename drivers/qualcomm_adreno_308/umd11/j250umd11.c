@@ -613,6 +613,8 @@ static void APIENTRY clear(D3D10DDI_HDEVICE h,D3D10DDI_HRENDERTARGETVIEW view,FL
     if(!v || !v->resource || v->resource->owner!=d || v->resource->mapped || v->resource->offered || !c){fail(d,E_INVALIDARG);return;}
     UINT first=v->resource->format==DXGI_FORMAT_R8G8B8A8_UNORM?0:2;
     UINT color=unorm(c[first])|(unorm(c[1])<<8)|(unorm(c[2-first])<<16)|((v->resource->format==DXGI_FORMAT_B8G8R8X8_UNORM?255u:unorm(c[3]))<<24);
+    /* The transfer command consumes the low byte for one-byte pixels. */
+    if(v->resource->format==DXGI_FORMAT_A8_UNORM)color>>=24;
     send(d,v->resource,NULL,color);
     if(SUCCEEDED(d->failure)){v->resource->background=color;v->resource->cleared=1;v->resource->history=0;}
 }
@@ -744,9 +746,14 @@ static void createShader(Device *d,Shader *s,const UINT *code,UINT stage)
        ||stage==2
 #endif
     ){
-        if(!j250_program(&s->program,code,code[1],stage)){
+        uint32_t opcode;
+        if(!j250_program_trace(&s->program,code,code[1],stage,&opcode)){
             if(simple){s->owner=d;s->stage=stage;return;}
+#ifdef J250_WP81_TRACE
+            failAt(d,E_NOTIMPL,6144u|((stage-1u)<<10)|opcode);return;
+#else
             fail(d,E_NOTIMPL);return;
+#endif
         }
         s->programmable=!simple;
         if(stage==2&&!simple)s->nativePlan=j250_comp_plan(&s->program,&s->plan);

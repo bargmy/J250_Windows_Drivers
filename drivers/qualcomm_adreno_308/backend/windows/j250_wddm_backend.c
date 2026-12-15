@@ -760,6 +760,10 @@ static NTSTATUS ExecuteCommand(J250_WDDM_BACKEND *b,const struct j250_render_com
        dx>ds->width||width>ds->width-dx||dy>ds->height||height>ds->height-dy||
        (!fill&&(sx>ss->width||width>ss->width-sx||sy>ss->height||height>ss->height-sy)))
         return STATUS_INVALID_PARAMETER;
+    /* Narrow clears already require CPU access. Quiesce once per rectangle. */
+    if(fill&&bpp<4U)
+        return CpuRows(b,NULL,0,dst,ds->offset+dy*ds->row_pitch+dx*bpp,
+                       width*bpp,fill,value,bpp,height,0,ds->row_pitch);
     /* Issue rectangular raw32 operations for distinct surfaces. Preserve
      * complete eight-lane Y groups without extending either clip. Limit
      * work per submission for cancellation and the existing timeout. */
