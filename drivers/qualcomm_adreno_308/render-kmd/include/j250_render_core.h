@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include "j250_render_wire.h"
 
-#define J250_RENDER_MAX_RESOURCES 128u
+#define J250_RENDER_MAX_RESOURCES 512u
 #define J250_RENDER_QUEUE_DEPTH 16u
 #define J250_RENDER_MAX_JOB_REFS 128u
 #define J250_RENDER_PAGE_BYTES 4096u

@@ -140,9 +140,10 @@ struct j250_a3xx_gmem_draw {
      * Fill with build_gmem_vertices before submitting the matching tile. */
     uint32_t auxiliary_vertex_address;
     /* Optional second validated draw sharing only this GMEM color target. */
-    const struct j250_a3xx_gmem_draw *second;
+    struct j250_a3xx_gmem_draw *second;
     uint32_t window_left,window_top,window_right,window_bottom;
     uint32_t measure_all;
+    uint32_t same_submission;
     const struct j250_a3xx_gmem_draw *sole_window;
 };
 /* One bounded restore -> scene -> resolve operation. It always restores the

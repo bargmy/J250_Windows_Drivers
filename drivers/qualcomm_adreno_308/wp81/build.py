@@ -46,7 +46,7 @@ def build(a):
         '--wp81', '--analyze', '--out', out/'display')
     run('backend/tools/build_backend.py', *kit, '--reference', a.rom,
         '--miniport', '--wp81-render',
-        *(['--wd-trace','--test-contiguous-tiles'] if a.accelerated else []), '--out', out/'render')
+        *(['--wd-trace','--test-contiguous-tiles','--compact'] if a.accelerated else []), '--out', out/'render')
     user = [*kit, '--wp81-lib', out/'kernelbase.lib']
     run('umd/tools/build_umd.py', *user, '--out', out/'legacy')
     run('umd11/tools/build_umd11.py', *user, '--sdk', a.sdk, '--fixtures',

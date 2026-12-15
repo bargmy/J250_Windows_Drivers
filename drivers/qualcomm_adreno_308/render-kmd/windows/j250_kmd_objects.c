@@ -52,10 +52,11 @@ struct J250_RENDER_KMD_ADAPTER {
     /* LastReported is serialized by DxgkCbSynchronizeExecution. Adapter reset
      * changes it only after joining the worker under OS level-3 exclusion. */
     ULONG LastReported;
-    BOOLEAN PairPending;
+    ULONG PendingNotifies;
     BOOLEAN HaveSubmitted, HaveCompleted, HaveReported, HaveIssued, PreemptPending;
     ULONG PreemptionFence, PacketGeneration[RENDER_PACKET_LIMIT];
-    J250_KMD_RENDER_PACKET *Packet[RENDER_PACKET_LIMIT], *ActivePacket,*ActiveSecond;
+    J250_KMD_RENDER_PACKET *Packet[RENDER_PACKET_LIMIT], *ActivePacket,*Extra[J250_EXTRA_DRAWS];
+    ULONG ExtraCount;
     J250_KMD_RENDER_PACKET *SystemPackets;
     LIST_ENTRY RenderQueue;
 };
@@ -1099,7 +1100,7 @@ static NTSTATUS prepare_packet(CONST HANDLE handle,DXGKARG_RENDER *args,BOOLEAN 
     KeReleaseSpinLock(&a->RenderLock,old);
     /* Own the entire supplied DMA span: one accepted user batch maps to one
      * immutable packet, so scheduler splitting cannot orphan a partial job. */
-    RtlZeroMemory(args->pDmaBuffer,p->DmaBytes);
+    RtlZeroMemory(args->pDmaBuffer,RENDER_DMA_HEADER_BYTES+p->BindingCount*4u);
     dma=args->pDmaBuffer;dma[0]=RENDER_DMA_MAGIC;dma[1]=p->Token;
     dma[2]=p->Epoch;dma[3]=p->BindingCount;
     for(i=0;i<p->BindingCount;++i){
@@ -1109,7 +1110,7 @@ static NTSTATUS prepare_packet(CONST HANDLE handle,DXGKARG_RENDER *args,BOOLEAN 
         patch->PatchOffset=RENDER_DMA_HEADER_BYTES+i*4u;patch->SplitOffset=0u;
         dma[4u+i]=p->Payload->Binding[i].GpuAddress;
     }
-    RtlZeroMemory(args->pDmaBufferPrivateData,p->PrivateBytes);
+    RtlZeroMemory(args->pDmaBufferPrivateData,sizeof(*privateData));
     privateData=args->pDmaBufferPrivateData;
     privateData->Magic=RENDER_PRIVATE_MAGIC;privateData->Version=J250_RENDER_USER_ABI_VERSION;
     privateData->Token=p->Token;privateData->Epoch=p->Epoch;privateData->DmaBytes=p->DmaBytes;
@@ -1670,7 +1671,7 @@ NTSTATUS J250RenderKmdDequeue(J250_RENDER_KMD_ADAPTER *a,J250_KMD_RENDER_WORK *w
     if(a->PreemptPending){
         preemption=a->PreemptionFence;completed=a->LastCompleted;
         /* Preemption reports LastCompletedFenceId itself. */
-        a->PairPending=FALSE;
+        a->PendingNotifies=0u;
         while(!IsListEmpty(&a->RenderQueue)){
             p=CONTAINING_RECORD(RemoveHeadList(&a->RenderQueue),J250_KMD_RENDER_PACKET,QueueLink);
             if(p->ContextSwitch){
@@ -1704,20 +1705,20 @@ NTSTATUS J250RenderKmdDequeue(J250_RENDER_KMD_ADAPTER *a,J250_KMD_RENDER_WORK *w
             if(p->Payload->Binding[0].Open->Allocation->Primary)work->TileFlags|=2u;
             if(tile_candidate(p))work->TileFlags|=4u;
         }
-        if(!IsListEmpty(&a->RenderQueue)&&(work->TileFlags&4u)){
+        while(work->ExtraCount<J250_EXTRA_DRAWS&&!IsListEmpty(&a->RenderQueue)&&(work->TileFlags&4u)){
             work->TileFlags|=8u;
             J250_KMD_RENDER_PACKET *q=CONTAINING_RECORD(a->RenderQueue.Flink,J250_KMD_RENDER_PACKET,QueueLink);
             const struct j250_render_job *j=work->Job,*k=tile_candidate(q);
             if(k)work->TileFlags|=16u;
             if(k&&j->command[0].word[2]==k->command[0].word[2])work->TileFlags|=32u;
-            if(k&&q->Context==p->Context&&q->Epoch==p->Epoch&&q->Fence==p->Fence+1u&&
+            if(k&&q->Context==p->Context&&q->Epoch==p->Epoch&&q->Fence==p->Fence+1u+work->ExtraCount&&
                j->command[0].word[2]==k->command[0].word[2]&&
                overlapping_draws(j,k)){
                 RemoveEntryList(&q->QueueLink);
-                q->State=PACKET_ACTIVE;a->ActiveSecond=q;
+                q->State=PACKET_ACTIVE;a->Extra[a->ExtraCount++]=q;
                 for(i=0;i<q->BindingCount;++i)++q->Payload->Binding[i].Open->Allocation->Executing;
-                work->SecondToken=q->Token;work->SecondJob=k;
-            }
+                work->ExtraToken[work->ExtraCount]=q->Token;work->ExtraJob[work->ExtraCount++]=k;
+            }else break;
         }
 #endif
     }
@@ -1735,7 +1736,9 @@ NTSTATUS J250RenderKmdGetAllocationSnapshot(J250_RENDER_KMD_ADAPTER *a,ULONG pac
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL||!adapter_valid(a)||!out)return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(out,sizeof(*out));lock_adapter(a);KeAcquireSpinLock(&a->RenderLock,&old);
     p=packet_lookup_locked(a,packetToken);
-    if(!p||(p!=a->ActivePacket&&p!=a->ActiveSecond)||p->State!=PACKET_ACTIVE||a->RenderState!=RENDER_RUNNING){
+    BOOLEAN owned=p==a->ActivePacket;
+    for(ULONG n=0;n<a->ExtraCount;n++)if(p==a->Extra[n])owned=TRUE;
+    if(!p||!owned||p->State!=PACKET_ACTIVE||a->RenderState!=RENDER_RUNNING){
         KeReleaseSpinLock(&a->RenderLock,old);unlock_adapter(a);return STATUS_DEVICE_NOT_READY;
     }
     KeReleaseSpinLock(&a->RenderLock,old);
@@ -1763,7 +1766,7 @@ NTSTATUS J250RenderKmdGetAllocationSnapshot(J250_RENDER_KMD_ADAPTER *a,ULONG pac
 NTSTATUS J250RenderKmdComplete(J250_RENDER_KMD_ADAPTER *a,ULONG token,ULONG epoch,NTSTATUS backendResult)
 {
     J250_KMD_RENDER_PACKET *p;
-    BOOLEAN pair=FALSE;
+    BOOLEAN defer=FALSE;
     KIRQL old;
     ULONG i,fence;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL||!adapter_valid(a))return STATUS_INVALID_PARAMETER;
@@ -1785,8 +1788,8 @@ NTSTATUS J250RenderKmdComplete(J250_RENDER_KMD_ADAPTER *a,ULONG token,ULONG epoc
     }
     fence=p->Fence;
     if(!NT_SUCCESS(backendResult)){
-        BOOLEAN pending=a->PairPending;
-        a->PairPending=FALSE;
+        BOOLEAN pending=a->PendingNotifies!=0u;
+        a->PendingNotifies=0u;
         a->RenderState=RENDER_FAULTED;
         KeReleaseSpinLock(&a->RenderLock,old);unlock_adapter(a);
         if(pending)(void)notify_scheduler(a,DXGK_INTERRUPT_DMA_COMPLETED,a->LastCompleted,STATUS_SUCCESS,a->LastCompleted);
@@ -1795,34 +1798,36 @@ NTSTATUS J250RenderKmdComplete(J250_RENDER_KMD_ADAPTER *a,ULONG token,ULONG epoc
     }
     /* This value is advanced only for an actual successful backend result.
      * Aborted/preempted/reset work never takes this path. */
-    J250_KMD_RENDER_PACKET *q=a->ActiveSecond;
-    if(q){
-        fence=q->Fence;a->ActiveSecond=NULL;
+    ULONG extras=a->ExtraCount;
+    a->ExtraCount=0;
+    for(ULONG n=0;n<extras;n++){
+        J250_KMD_RENDER_PACKET *q=a->Extra[n];
+        fence=q->Fence;
         a->Packet[(q->Token&RENDER_TOKEN_INDEX_MASK)-1u]=NULL;--a->PacketCount;
         for(i=0;i<q->BindingCount;++i)--q->Payload->Binding[i].Open->Allocation->Executing;
     }
     a->LastCompleted=fence;a->HaveCompleted=TRUE;a->ActivePacket=NULL;
     /* A cumulative DMA fence can cover two adjacent worker jobs, including
-     * shared passes. Never wait for
+     * queued draw bursts. Never wait for
      * a future submission or defer a flip, barrier, null job or preemption. */
-    if(!a->PairPending&&!p->Present&&!p->NullRendering&&!p->ContextSwitch&&
+    if(a->PendingNotifies<7u&&!p->Present&&!p->NullRendering&&!p->ContextSwitch&&
        !a->PreemptPending&&!IsListEmpty(&a->RenderQueue)){
         J250_KMD_RENDER_PACKET *next=CONTAINING_RECORD(a->RenderQueue.Flink,J250_KMD_RENDER_PACKET,QueueLink);
-        pair=next->Context==p->Context&&next->Epoch==p->Epoch&&next->Fence==fence+1u&&
+        defer=next->Context==p->Context&&next->Epoch==p->Epoch&&next->Fence==fence+1u&&
              !next->Present&&!next->NullRendering&&!next->ContextSwitch;
     }
-    a->PairPending=pair;
+    a->PendingNotifies=defer?(a->PendingNotifies+1u):0u;
     a->Packet[(p->Token&RENDER_TOKEN_INDEX_MASK)-1u]=NULL;--a->PacketCount;
     for(i=0;i<p->BindingCount;++i)--p->Payload->Binding[i].Open->Allocation->Executing;
     KeReleaseSpinLock(&a->RenderLock,old);
-    if(q)packet_release_passive(a,q);
+    for(ULONG n=0;n<extras;n++)packet_release_passive(a,a->Extra[n]);
 #ifdef J250_WP81_TIMING
     JP_RUN(a->RenderOps.Profile,JP_RELEASE,packet_release_passive(a,p));
     unlock_adapter(a);
 #else
     packet_release_passive(a,p);unlock_adapter(a);
 #endif
-    if(pair)return STATUS_SUCCESS;
+    if(defer)return STATUS_SUCCESS;
 #ifdef J250_WP81_TIMING
     JP_SCOPE(notify,a->RenderOps.Profile,JP_NOTIFY);
 #endif
@@ -1894,7 +1899,7 @@ NTSTATUS APIENTRY J250RenderResetFromTimeout(CONST HANDLE handle)
             for(j=0;j<p->BindingCount;++j)--p->Payload->Binding[j].Open->Allocation->Executing;
         retired[count++]=p;a->Packet[i]=NULL;
     }
-    a->PacketCount=0u;a->ActivePacket=a->ActiveSecond=NULL;InitializeListHead(&a->RenderQueue);
+    a->PacketCount=0u;a->ActivePacket=NULL;a->ExtraCount=0;InitializeListHead(&a->RenderQueue);
     /* WDDM adapter-wide TDR retires the last submitted fence even though its
      * commands were aborted. This is the documented reset fence convention,
      * not GPU execution: no DMA_COMPLETED interrupt is emitted for that work.
@@ -1905,7 +1910,7 @@ NTSTATUS APIENTRY J250RenderResetFromTimeout(CONST HANDLE handle)
     if(a->HaveIssued){a->LastCompleted=a->LastIssued;a->HaveCompleted=TRUE;
         a->LastReported=a->LastCompleted;a->HaveReported=TRUE;}
     a->LastSubmitted=a->LastCompleted;a->HaveSubmitted=a->HaveCompleted;a->PreemptPending=FALSE;
-    a->PairPending=FALSE;
+    a->PendingNotifies=0u;
     if(a->RenderEpoch!=MAXULONG)++a->RenderEpoch;
     a->RenderState=RENDER_STOPPED;KeReleaseSpinLock(&a->RenderLock,old);
     for(i=0;i<count;++i)packet_release_passive(a,retired[i]);

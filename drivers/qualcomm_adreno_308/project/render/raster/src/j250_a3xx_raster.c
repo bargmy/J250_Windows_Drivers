@@ -15,9 +15,9 @@ extern uint16_t _mesa_float_to_half(float);
 #include "a3xx.xml.h"
 #include "j250_a3xx_programs.h"
 
-struct stream { uint32_t *words; size_t n; };
+struct stream { uint32_t *words; size_t n, capacity; };
 static void word(struct stream *s,uint32_t value)
-{ if(s->words)s->words[s->n]=value; ++s->n; }
+{ if(s->words&&s->n<s->capacity)s->words[s->n]=value; ++s->n; }
 static void packet(struct stream *s,uint32_t op,uint32_t count)
 { word(s,0xc0000000u|((count-1u)<<16)|(op<<8)); }
 static void reg(struct stream *s,uint32_t index,uint32_t value)
@@ -791,7 +791,7 @@ int j250_a3xx_build_draw(const struct j250_a3xx_draw *d,uint32_t *out,size_t cap
     result=validate(d,NULL,0);if(result)return result;
     build(&s,d,NULL);
     if(s.n>J250_A3XX_RASTER_WORDS || capacity<s.n)return J250_A3XX_RASTER_CAPACITY;
-    s.words=out;s.n=0;build(&s,d,NULL);*written=s.n;
+    s.words=out;s.capacity=capacity;s.n=0;build(&s,d,NULL);*written=s.n;
     return J250_A3XX_RASTER_OK;
 }
 const uint32_t *j250_a3xx_vertex_program(size_t *bytes)
@@ -806,7 +806,7 @@ int j250_a3xx_build_textured_draw(const struct j250_a3xx_textured_draw *d,uint32
     result=validate(&d->draw,d,0);if(result)return result;
     build(&s,&d->draw,d);
     if(s.n>J250_A3XX_TEXTURED_WORDS || capacity<s.n)return J250_A3XX_RASTER_CAPACITY;
-    s.words=out;s.n=0;build(&s,&d->draw,d);*written=s.n;
+    s.words=out;s.capacity=capacity;s.n=0;build(&s,&d->draw,d);*written=s.n;
     return J250_A3XX_RASTER_OK;
 }
 const uint32_t *j250_a3xx_textured_vertex_program(size_t *bytes)
@@ -872,9 +872,10 @@ static int validate_gmem(const struct j250_a3xx_gmem_draw *g)
 {
     int result=validate_tile(g);
     if(result||!g->second)return result;
-    const struct j250_a3xx_gmem_draw *next=g->second;
+    if(g->second->second&&g->second->second->second)return J250_A3XX_RASTER_INVALID;
+    for(const struct j250_a3xx_gmem_draw *next=g->second;next;next=next->second){
     const struct j250_a3xx_draw *a=&g->scene.draw,*b=&next->scene.draw;
-    if(next->second||a->depth.format||b->depth.format||a->mrt_count>1||b->mrt_count>1||
+    if(a->depth.format||b->depth.format||a->mrt_count>1||b->mrt_count>1||
        a->target_address!=b->target_address||a->target_bytes!=b->target_bytes||
        a->width!=b->width||a->height!=b->height||a->pitch!=b->pitch||
        a->color_layout!=b->color_layout||a->clip!=b->clip||
@@ -884,7 +885,9 @@ static int validate_gmem(const struct j250_a3xx_gmem_draw *g)
        next->restore_vs_address!=g->restore_vs_address||next->restore_fs_address!=g->restore_fs_address||
        next->resolve_vs_address!=g->resolve_vs_address||next->resolve_fs_address!=g->resolve_fs_address)
         return J250_A3XX_RASTER_INVALID;
-    return validate_tile(next);
+    result=validate_tile(next);if(result)return result;
+    }
+    return J250_A3XX_RASTER_OK;
 }
 
 /* Correctly rounded n/d for 0<=n<=d<=4096. Integer-only long division avoids
@@ -982,7 +985,12 @@ static void draw_primitive(struct stream *s,uint32_t primitive,uint32_t count)
 static void draw_finish(struct stream *s)
 {
     packet(s,CP_EVENT_WRITE,1);word(s,HLSQ_FLUSH);wait_idle(s);
+#ifndef J250_TEST_CONTIGUOUS_TILES
+    /* Standalone streams publish their own color writes. Contiguous tiles
+     * keep intermediate color in GMEM; raster_gmem_submit and submit append
+     * CACHE_FLUSH_TS plus an idle wait after every resolve. */
     packet(s,CP_EVENT_WRITE,1);word(s,CACHE_FLUSH);wait_idle(s);
+#endif
 }
 static void tile_surface(struct stream *s,const struct j250_a3xx_draw *d,int restore_alpha,uint32_t tw)
 {
@@ -1029,7 +1037,15 @@ static void build_gmem(struct stream *s,const struct j250_a3xx_gmem_draw *g)
     restore_texture.texture_width=d->width;restore_texture.texture_height=d->height;
     restore_texture.texture_pitch=d->pitch;restore_texture.texture_layout=d->color_layout;
 
-    restore(s,d,1);render_state(s,r);
+    /* A contiguous batch has one context and disjoint destination tiles.
+     * The previous resolve ended with CACHE_FLUSH_TS and WAIT_FOR_IDLE.
+     * Keep fixed state and cached read-only inputs until the next doorbell. */
+#ifdef J250_TEST_CONTIGUOUS_TILES
+    if(g->same_submission)protected_mode(s,0);
+    else
+#endif
+        restore(s,d,1);
+    render_state(s,r);
     reg(s,REG_A3XX_VSC_BIN_SIZE,A3XX_VSC_BIN_SIZE_WIDTH(tw)|
         A3XX_VSC_BIN_SIZE_HEIGHT(th));
     /* Restore destination through the exact existing texture shader. BGRX
@@ -1130,7 +1146,7 @@ int j250_a3xx_measure_gmem_draw(const struct j250_a3xx_gmem_draw *g,size_t *writ
     *written=0;
     result=validate_gmem(g);if(result)return result;
     build_gmem(&s,g);
-    if(s.n>(g->second?2u:1u)*J250_A3XX_GMEM_WORDS)return J250_A3XX_RASTER_CAPACITY;
+    if(s.n>(g->second?(g->second->second?3u:2u):1u)*J250_A3XX_GMEM_WORDS)return J250_A3XX_RASTER_CAPACITY;
     *written=s.n;
     return J250_A3XX_RASTER_OK;
 }
@@ -1138,12 +1154,20 @@ int j250_a3xx_measure_gmem_draw(const struct j250_a3xx_gmem_draw *g,size_t *writ
 int j250_a3xx_build_gmem_draw(const struct j250_a3xx_gmem_draw *g,
                             uint32_t *out,size_t capacity,size_t *written)
 {
-    struct stream s={0};int result;
+    struct stream s={out,0,capacity};int result;
     if(written)*written=0;
     if(!out || !written)return J250_A3XX_RASTER_INVALID;
-    result=j250_a3xx_measure_gmem_draw(g,&s.n);if(result)return result;
-    if(capacity<s.n)return J250_A3XX_RASTER_CAPACITY;
-    s.words=out;s.n=0;build_gmem(&s,g);*written=s.n;
+    result=validate_gmem(g);if(result)return result;
+    /* Preserve the no-write-on-short-buffer contract for small callers. */
+    size_t bound=(g->second?(g->second->second?3u:2u):1u)*J250_A3XX_GMEM_WORDS;
+    if(capacity<bound){
+        struct stream sizing={0};
+        build_gmem(&sizing,g);
+        if(sizing.n>capacity)return J250_A3XX_RASTER_CAPACITY;
+    }
+    build_gmem(&s,g);
+    if(s.n>bound||capacity<s.n)return J250_A3XX_RASTER_CAPACITY;
+    *written=s.n;
     return J250_A3XX_RASTER_OK;
 }
 #undef PIPE

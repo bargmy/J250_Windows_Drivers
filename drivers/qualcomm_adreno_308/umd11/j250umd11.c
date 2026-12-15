@@ -69,8 +69,25 @@ static int buffers(Device *d,void *cmd,UINT bytes,D3DDDI_ALLOCATIONLIST *list,UI
     d->commands=cmd; d->list=list;d->commandBytes=bytes;d->listEntries=entries;
     return 1;
 }
+/* Only complete draw records may survive a DDI return. The runtime owns the
+ * command and allocation buffers until RenderCb exchanges them. */
+static BOOL drainDraws(Device *d)
+{
+    if(!d->stagedDraws)return TRUE;
+    if(FAILED(d->failure))return FALSE;
+    D3DDDICB_RENDER r={0};
+    r.NumAllocations=d->stagedEntries;r.hContext=d->context;
+    r.CommandLength=((struct j250_render_batch_header*)d->commands)->total_bytes;
+    d->stagedDraws=d->stagedEntries=0;
+    d->failure=d->cb->pfnRenderCb(d->rt,&r);
+    if(SUCCEEDED(d->failure)&&!buffers(d,r.pNewCommandBuffer,r.NewCommandBufferSize,
+                                      r.pNewAllocationList,r.NewAllocationListSize))d->failure=E_FAIL;
+    if(FAILED(d->failure)){fail(d,d->failure);return FALSE;}
+    return TRUE;
+}
 static void submitRect(Device *d,Texture *dst,Texture *src,UINT pixel,UINT x,UINT y,UINT dx,UINT dy,UINT wdt,UINT hgt)
 {
+    if(!drainDraws(d))return;
     Batch batch={0};
     D3DDDICB_RENDER request={0};
     UINT *w=batch.command.word;
@@ -160,6 +177,7 @@ static BOOL dxgiToWireFormat(DXGI_FORMAT f,UINT *wire,UINT *bpp,UINT *isBc);
 static HRESULT lockTexture(Device *d,Texture *t,UINT access,UINT flags,D3D10DDI_MAPPED_SUBRESOURCE *out)
 {
     D3DDDICB_LOCK lock={0};
+    if(!drainDraws(d))return d->failure;
     if(FAILED(d->failure))return d->failure;
     if(!d->cb->pfnLockCb||!d->cb->pfnUnlockCb)return DXGI_ERROR_UNSUPPORTED;
     if(t->mapped||t->offered||!t->allocation)return E_INVALIDARG;
@@ -196,7 +214,6 @@ static void APIENTRY mapTexture(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT sub
                ((t->bind&D3D10_DDI_BIND_CONSTANT_BUFFER)&&
                 d->ddiInterface==D3D11_0_DDI_INTERFACE_VERSION))){fail(d,E_INVALIDARG);return;}
             access=D3D10_DDI_CPU_ACCESS_WRITE;
-            if(mode==D3D10_DDI_MAP_WRITE_DISCARD)memset(t->buffer,0,t->byteCount);
         }else if(t->usage!=D3D10_DDI_USAGE_STAGING||!access||(access&~t->access)){fail(d,E_INVALIDARG);return;}
         t->gpuCurrent=0;t->mapped=access;out->pData=t->buffer;out->RowPitch=out->DepthPitch=t->byteCount;return;
     }
@@ -535,6 +552,7 @@ static void APIENTRY destroyTexture(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE res)
 {
     Device *d=h.pDrvPrivate; Texture *t=res.pDrvPrivate;
     D3DDDICB_DEALLOCATE a={0};HRESULT status;
+    drainDraws(d);
     if(!t || t->owner!=d || t->views || t->mapped){fail(d,E_INVALIDARG);return;}
     if(t->isDepth){
         if(t->rt&&d->cb->pfnDeallocateCb){a.hResource=t->rt;d->cb->pfnDeallocateCb(d->rt,&a);}
@@ -788,15 +806,18 @@ static void APIENTRY destroyShader(D3D10DDI_HDEVICE h,D3D10DDI_HSHADER s)
     Device *d=h.pDrvPrivate;
     Shader *shader=s.pDrvPrivate;
     if(!shader || shader->owner!=d){fail(d,E_INVALIDARG);return;}
+    drainDraws(d);
     if(shader->gpuAlloc && d->cb->pfnDeallocateCb){
         D3DDDICB_DEALLOCATE de={0};
         de.NumAllocations=1;de.HandleList=&shader->gpuAlloc;
         d->cb->pfnDeallocateCb(d->rt,&de);
     }
-    if(shader->constAlloc && d->cb->pfnDeallocateCb){
-        D3DDDICB_DEALLOCATE de={0};
-        de.NumAllocations=1;de.HandleList=&shader->constAlloc;
-        d->cb->pfnDeallocateCb(d->rt,&de);
+    if(d->cb->pfnDeallocateCb){
+        for(UINT i=0;i<4u;i++)if(shader->constAlloc[i]){
+            D3DDDICB_DEALLOCATE de={0};
+            de.NumAllocations=1;de.HandleList=&shader->constAlloc[i];
+            d->cb->pfnDeallocateCb(d->rt,&de);
+        }
     }
     if(d->vs==shader)d->vs=NULL;
     if(d->ps==shader)d->ps=NULL;
@@ -819,6 +840,8 @@ static Sampler *drawSampler(Device *d)
 static BOOL ensureBufferGpu(Device *d,const void *data,UINT len,UINT bindFlags,D3DKMT_HANDLE *allocOut,BOOL refresh)
 {
     if(*allocOut && !refresh)return TRUE;
+    for(UINT i=0;i<d->stagedEntries;i++)
+        if(d->list[i].hAllocation==*allocOut&&!drainDraws(d))return FALSE;
     if(!d->cb->pfnAllocateCb||!d->cb->pfnLockCb||!d->cb->pfnUnlockCb||!len)return FALSE;
     D3DKMT_HANDLE h=*allocOut;
     BOOL newlyAllocated=FALSE;
@@ -859,13 +882,16 @@ static BOOL syncConstants(Device *d,Shader *s,const uint32_t *data,UINT vectors)
 {
     if(!vectors)return TRUE;
     if(vectors>128u)return FALSE;
-    if(s->constAlloc&&s->uploadedVec4s==vectors){
+    if(s->constAlloc[s->constSlot]&&s->uploadedVec4s==vectors){
         UINT i=0;
         while(i<vectors*4u&&s->uploadedConstants[i]==data[i])++i;
         if(i==vectors*4u)return TRUE;
     }
+    UINT next=(s->constSlot+1u)&3u;
     s->uploadedVec4s=0;
-    if(!ensureBufferGpu(d,data,vectors*16u,J250_RENDER_BIND_CONSTANT_BUFFER,&s->constAlloc,TRUE))return FALSE;
+    /* Each slot can later grow to 128 vectors. Allocate and upload once. */
+    if(!ensureBufferGpu(d,data,2048u,J250_RENDER_BIND_CONSTANT_BUFFER,&s->constAlloc[next],TRUE))return FALSE;
+    s->constSlot=next;
     memcpy(s->uploadedConstants,data,vectors*16u);
     s->uploadedVec4s=vectors;
     return TRUE;
@@ -976,8 +1002,8 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
     UINT texIdx=0u,vsCbIdx=0u,fsCbIdx=0u,ibIdx=0u,depIdx=0u;
     if(input&&input->allocation){texIdx=nalloc;allocs[nalloc++]=input->allocation;}
     if(d->depthView&&d->depthView->resource&&d->depthView->resource->allocation){depIdx=nalloc;allocs[nalloc++]=d->depthView->resource->allocation;}
-    if(vsConstVec4s){vsCbIdx=nalloc;allocs[nalloc++]=d->vs->constAlloc;}
-    if(fsConstVec4s){fsCbIdx=nalloc;allocs[nalloc++]=d->ps->constAlloc;}
+    if(vsConstVec4s){vsCbIdx=nalloc;allocs[nalloc++]=d->vs->constAlloc[d->vs->constSlot];}
+    if(fsConstVec4s){fsCbIdx=nalloc;allocs[nalloc++]=d->ps->constAlloc[d->ps->constSlot];}
     if(indexed){ibIdx=nalloc;allocs[nalloc++]=d->ib->allocation;}
 
     struct j250_render_command *attrCmds=d->attrCmds;
@@ -1188,6 +1214,8 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
         cmd[2].word[5]=((UINT)right&0xffffu)|(((UINT)bottom&0xffffu)<<16);
     }
 
+    /* Publish the target and its dependencies before returning from Draw.
+     * Only ranges within this same DrawIndexed may share runtime storage. */
     BYTE *dst=(BYTE*)d->commands;
     memcpy(dst,&hdr,sizeof(hdr));dst+=sizeof(hdr);
     /* A single DrawIndexed has immutable bindings. Keep the initial state,
@@ -1211,22 +1239,18 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
     memset(d->list,0,nalloc*sizeof(*d->list));
     for(UINT i=0;i<nalloc;i++){
         d->list[i].hAllocation=allocs[i];
-        /* CUSTOM_STATE captures the depth attachment as writable even
-         * when the draw disables depth writes. */
         if(i==0||i==depIdx)d->list[i].WriteOperation=1;
     }
-    D3DDDICB_RENDER r={0};
-    r.NumAllocations=nalloc;r.hContext=d->context;r.CommandLength=cmdsBytes;
-    d->failure=d->cb->pfnRenderCb(d->rt,&r);
-    if(SUCCEEDED(d->failure)&&!buffers(d,r.pNewCommandBuffer,r.NewCommandBufferSize,
-                                      r.pNewAllocationList,r.NewAllocationListSize))d->failure=E_FAIL;
-    if(FAILED(d->failure)){fail(d,d->failure);return TRUE;}
+    d->stagedEntries=nalloc;
+    d->stagedDraws=1;
+    drainDraws(d);
     d->nativeDrawsSubmitted++;
     return TRUE;
     #undef vm
 }
 static void submitVertices(Device *d,Texture *t,Texture *input,UINT count)
 {
+    if(!drainDraws(d))return;
     UINT sent=0;
     while(sent<count){
         UINT n=(d->commandBytes-J250_RENDER_BATCH_HEADER_BYTES)/J250_RENDER_COMMAND_BYTES;
@@ -1735,6 +1759,7 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
         call.PrivateDriverDataSize=sizeof(d->batch);
     }
     call.Flags.HardwareAccess=1;
+    if(!drainDraws(d))return;
     HRESULT status=d->cb->pfnEscapeCb(d->rt,&call);
     if(FAILED(status) || request->result!=J250_DRAW_COMPLETE || !request->fence){
         fail(d,FAILED(status)?status:E_FAIL);return;
@@ -1782,6 +1807,7 @@ static void APIENTRY drawIndexedInstancedIndirect(D3D10DDI_HDEVICE h,D3D10DDI_HR
 static void APIENTRY destroyDevice(D3D10DDI_HDEVICE h)
 {
     Device *d=h.pDrvPrivate;D3DDDICB_DESTROYCONTEXT a={0};a.hContext=d->context;
+    drainDraws(d);
     HRESULT hr=d->cb->pfnDestroyContextCb(d->rt,&a);
     if(FAILED(hr))fail(d,hr);
     else memset(d,0,sizeof(*d));
@@ -1818,6 +1844,7 @@ static HRESULT APIENTRY presentFrame(DXGI_DDI_ARG_PRESENT *a)
     presentStep(d,7);
     if(a->Flags.Flip&&!(src->bind&D3D10_DDI_BIND_PRESENT))return DXGI_ERROR_UNSUPPORTED;
     presentStep(d,8);
+    if(!drainDraws(d))return d->failure;
     if(FAILED(d->failure))return d->failure;
     p.hContext=d->context;p.pDXGIContext=a->pDXGIContext;
     p.hSrcAllocation=src->allocation;p.hDstAllocation=dst?dst->allocation:0;
@@ -1953,7 +1980,7 @@ static void APIENTRY flushImmediate(D3D10DDI_HDEVICE h)
 {
     frameStep(((Device*)h.pDrvPrivate),26);
     Device *d=h.pDrvPrivate;
-    /* Every batch is submitted by send before returning to the runtime. */
+    if(!drainDraws(d))return;
     if(FAILED(d->failure))fail(d,d->failure);
 }
 static SIZE_T APIENTRY layoutSize(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATEELEMENTLAYOUT *a)

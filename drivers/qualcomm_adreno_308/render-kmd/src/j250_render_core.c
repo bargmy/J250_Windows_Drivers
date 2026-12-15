@@ -2,7 +2,9 @@
 #include "j250_render_core.h"
 #include <string.h>
 
-#define GENERATION_MAX 0x00ffffffu
+#define SLOT_BITS 10u
+#define SLOT_MASK ((1u << SLOT_BITS) - 1u)
+#define GENERATION_MAX (UINT32_MAX >> SLOT_BITS)
 #define ALL_BINDS 0x000001ffu
 
 _Static_assert(sizeof(struct j250_render_resource_desc) == J250_RENDER_RESOURCE_DESC_BYTES,
@@ -11,7 +13,7 @@ _Static_assert(sizeof(struct j250_render_batch_header) == J250_RENDER_BATCH_HEAD
                "batch wire layout");
 _Static_assert(sizeof(struct j250_render_command) == J250_RENDER_COMMAND_BYTES,
                "command wire layout");
-_Static_assert(J250_RENDER_MAX_RESOURCES < 256u, "handle slot fits low byte");
+_Static_assert(J250_RENDER_MAX_RESOURCES <= SLOT_MASK, "handle slot fits low bits");
 
 static uint32_t read32(const uint8_t *p)
 {
@@ -70,13 +72,13 @@ static uint32_t pixel_bytes(uint32_t format)
 
 static uint32_t handle_of(uint32_t index, const struct j250_render_resource *r)
 {
-    return (r->generation << 8) | (index + 1u);
+    return (r->generation << SLOT_BITS) | (index + 1u);
 }
 
 static int resource_index(const struct j250_resource_manager *m, uint32_t handle,
                           uint32_t *index)
 {
-    uint32_t slot = handle & 255u, generation = handle >> 8;
+    uint32_t slot = handle & SLOT_MASK, generation = handle >> SLOT_BITS;
     const struct j250_render_resource *r;
     if (!m || !index || !slot || slot > J250_RENDER_MAX_RESOURCES || !generation)
         return J250_RENDER_STALE_HANDLE;
@@ -265,7 +267,7 @@ int j250_rm_destroy(struct j250_resource_manager *m, uint32_t owner, uint32_t ha
     uint32_t slot;
     int result = j250_rm_lookup(m, owner, handle, &view);
     if (result != J250_RENDER_OK) return result;
-    slot = (handle & 255u) - 1u;
+    slot = (handle & SLOT_MASK) - 1u;
     m->resource[slot].state = J250_RESOURCE_ZOMBIE;
     if (!view->references) free_resource(m, slot);
     return J250_RENDER_OK;
@@ -277,7 +279,7 @@ int j250_rm_acquire(struct j250_resource_manager *m, uint32_t owner, uint32_t ha
     int result = j250_rm_lookup(m, owner, handle, &view);
     if (result != J250_RENDER_OK) return result;
     if (view->references == UINT32_MAX) return J250_RENDER_EXHAUSTED;
-    ++m->resource[(handle & 255u) - 1u].references;
+    ++m->resource[(handle & SLOT_MASK) - 1u].references;
     return J250_RENDER_OK;
 }
 

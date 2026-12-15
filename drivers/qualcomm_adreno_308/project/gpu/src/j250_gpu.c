@@ -125,7 +125,7 @@ static int firmware_hash(const void *blob, size_t bytes, const uint32_t expected
       return difference==0; }
 }
 
-static int good_config(const struct j250_gpu_config *c)
+static int good_config(struct j250_gpu *g,const struct j250_gpu_config *c)
 {
     uint32_t bases[4],sizes[4],i,j;
     static const uint32_t pm4_hash[8]={0xf78c57e8,0x79e96a2c,0x0ceeea31,0xdbd30f7f,
@@ -157,8 +157,24 @@ static int good_config(const struct j250_gpu_config *c)
         for(j=0;j<i;j++) if(overlaps(r->gpu_address,r->bytes,c->regions[j].gpu_address,
                                     c->regions[j].bytes)) return 0;
     }
+#ifdef J250_WP81_RENDER
+    if(g->firmware_verified){
+        for(i=0;i<c->pm4_bytes;i++)
+            if(g->verified_pm4[i]!=((const uint8_t *)c->pm4_firmware)[i])return 0;
+        for(i=0;i<c->pfp_bytes;i++)
+            if(g->verified_pfp[i]!=((const uint8_t *)c->pfp_firmware)[i])return 0;
+        return 1;
+    }
+    for(i=0;i<c->pm4_bytes;i++)g->verified_pm4[i]=((const uint8_t *)c->pm4_firmware)[i];
+    for(i=0;i<c->pfp_bytes;i++)g->verified_pfp[i]=((const uint8_t *)c->pfp_firmware)[i];
+    g->firmware_verified=firmware_hash(g->verified_pm4,c->pm4_bytes,pm4_hash) &&
+                         firmware_hash(g->verified_pfp,c->pfp_bytes,pfp_hash);
+    return g->firmware_verified;
+#else
+    (void)g;
     return firmware_hash(c->pm4_firmware,c->pm4_bytes,pm4_hash) &&
            firmware_hash(c->pfp_firmware,c->pfp_bytes,pfp_hash);
+#endif
 }
 
 int j250_gpu_quiesce(struct j250_gpu *g, uint32_t timeout_us)
@@ -412,8 +428,11 @@ static int raster_tile_visible(const struct j250_a3xx_gmem_draw *tile)
 {
     const struct j250_a3xx_draw *d=&tile->scene.draw;
     uint32_t tw=gmem_tile_w(d),th=gmem_tile_h(d);
-    if(tile->second)return gmem_hits(tile,tile->tile_x,tile->tile_y,tw,th)||
-                           gmem_hits(tile->second,tile->tile_x,tile->tile_y,tw,th);
+    if(tile->second){
+        for(const struct j250_a3xx_gmem_draw *p=tile;p;p=p->second)
+            if(gmem_hits(p,tile->tile_x,tile->tile_y,tw,th))return 1;
+        return 0;
+    }
     if(!d->clip)return 1;
     return tile->tile_x<=d->right && tile->tile_y<=d->bottom &&
         tile->tile_x+tw>d->left &&
@@ -434,8 +453,13 @@ static void tile_position(struct j250_a3xx_gmem_draw *tile,struct j250_a3xx_gmem
     tile->sole_window=NULL;
     if(next){
         uint32_t w=gmem_tile_w(&tile->scene.draw),h=gmem_tile_h(&tile->scene.draw);
-        int first=gmem_hits(tile,x,y,w,h),second=gmem_hits(next,x,y,w,h);
-        if(first!=second)tile->sole_window=first?tile:next;
+        for(struct j250_a3xx_gmem_draw *p=tile;p;p=p->second){
+            if(!gmem_hits(p,x,y,w,h))continue;
+            if(tile->sole_window){tile->sole_window=NULL;break;}
+            tile->sole_window=p;
+        }
+    }
+    for(;next;next=next->second){
         next->tile_x=x;next->tile_y=y;next->auxiliary_vertex_address=address;
         next->restore_vs_address=tile->restore_vs_address;next->restore_fs_address=tile->restore_fs_address;
         next->resolve_vs_address=tile->resolve_vs_address;next->resolve_fs_address=tile->resolve_fs_address;
@@ -461,6 +485,7 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
     const uint32_t x0=gmem_origin(&scene->draw,scene->draw.left);
     const uint32_t y0=gmem_origin(&scene->draw,scene->draw.top);
     tile->second=next;
+    tile->same_submission=0;
     tile->restore_vs_address=g->config.shader_gpu+0x1200u;
     tile->restore_fs_address=g->config.shader_gpu+0x1300u;
     tile->resolve_vs_address=g->config.shader_gpu+0x1400u;
@@ -473,9 +498,6 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
     tile->measure_all=0;
     if(result!=J250_A3XX_RASTER_OK)return J250_GPU_INVALID;
     uint32_t batch=J250_GPU_TILE_BATCH;
-#ifdef J250_WP81_RENDER
-    if(batch>2u)batch=2u;
-#endif
     while(batch>1u&&batch*(count+10u)>J250_GPU_RASTER_STAGING_DWORDS+10u)--batch;
     if(count>J250_GPU_RASTER_STAGING_DWORDS)return J250_GPU_RING_FULL;
     for(y=y0;y<scene->draw.height;y+=th)
@@ -532,6 +554,11 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
 #endif
         /* Separate immutable corner buffers until the entire batch retires. */
         uint32_t slot=queued*J250_A3XX_GMEM_VERTEX_WORDS;
+#ifdef J250_TEST_CONTIGUOUS_TILES
+        /* Slots are immutable until the whole batch retires. The next
+         * submission must invalidate again before fetching reused slots. */
+        tile->same_submission=queued!=0;
+#endif
         tile_position(tile,next,x,y,aux+slot*4u);
         JP_RUN(g->profile,JP_VERTICES,result=j250_a3xx_build_gmem_vertices(tile,g->config.shader_cpu+0x1600u/4u+slot,
                                            J250_A3XX_GMEM_VERTEX_WORDS,&count));
@@ -559,7 +586,18 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
 #ifdef J250_WD_TRACE
         g->tile_start_us=(3u<<17)|(uint32_t)(elapsed/16u);
 #endif
+#ifdef J250_WP81_TIMING
+        /* A3xx RBBM always-on, masked busy, PWR0 and PWR1. Subtract
+         * per submission so clock gating between jobs does not count. */
+        static const uint32_t ctr[]={0x92,0x94,0xea,0xec};
+        uint32_t before[4];
+        for(unsigned i=0;i<4;i++)before[i]=rd(g,ctr[i]);
+#endif
         result=submit(g,g->raster_staging,staged,tile_wait(timeout_us-(uint32_t)elapsed));
+#ifdef J250_WP81_TIMING
+        if(!result&&g->profile)for(unsigned i=0;i<4;i++)
+            g->profile->tile_cycles[i]+=rd(g,ctr[i])-before[i];
+#endif
         if(result!=J250_GPU_OK)return result;
         queued=0;staged=0;
     }
@@ -693,17 +731,23 @@ int j250_gpu_custom_pair(struct j250_gpu *g,const struct j250_a3xx_textured_draw
     *local=*full;
     struct j250_a3xx_draw *d=&local->draw;
     if(prepare_scene(g,local)!=J250_GPU_OK)return J250_GPU_INVALID;
-    if(next&&(!d->blend||!next->scene.draw.blend||prepare_scene(g,&next->scene)!=J250_GPU_OK))
-        return J250_GPU_INVALID;
     if(next){
         struct j250_a3xx_gmem_draw *a=&g->raster_tile;
-        struct j250_a3xx_draw *b=&next->scene.draw;
-        if(!save_window(a)||!save_window(next))return J250_GPU_INVALID;
-        d->clip=b->clip=1;
-        d->left=b->left=a->window_left<next->window_left?a->window_left:next->window_left;
-        d->top=b->top=a->window_top<next->window_top?a->window_top:next->window_top;
-        d->right=b->right=a->window_right>next->window_right?a->window_right:next->window_right;
-        d->bottom=b->bottom=a->window_bottom>next->window_bottom?a->window_bottom:next->window_bottom;
+        if(!d->blend||!save_window(a)||(next->second&&next->second->second))return J250_GPU_INVALID;
+        d->clip=1;d->left=a->window_left;d->right=a->window_right;
+        d->top=a->window_top;d->bottom=a->window_bottom;
+        for(struct j250_a3xx_gmem_draw *p=next;p;p=p->second){
+            if(p==a||!p->scene.draw.blend||prepare_scene(g,&p->scene)!=J250_GPU_OK||!save_window(p))
+                return J250_GPU_INVALID;
+            if(p->window_left<d->left)d->left=p->window_left;
+            if(p->window_top<d->top)d->top=p->window_top;
+            if(p->window_right>d->right)d->right=p->window_right;
+            if(p->window_bottom>d->bottom)d->bottom=p->window_bottom;
+        }
+        for(struct j250_a3xx_gmem_draw *p=next;p;p=p->second){
+            struct j250_a3xx_draw *b=&p->scene.draw;
+            b->clip=1;b->left=d->left;b->top=d->top;b->right=d->right;b->bottom=d->bottom;
+        }
     }
     if(!d->blend){
         JP_SCOPE(direct,g->profile,JP_DIRECT);
@@ -733,6 +777,9 @@ int j250_gpu_start(struct j250_gpu *g,const struct j250_gpu_ops *ops,
     static const uint32_t controls[][2]={
         {VBIF_ARB,3},{VBIF_READ_LIMIT,0x10},{VBIF_WRITE_LIMIT,0x10},
         {BUSY_MASKED,0xffffffff},{SP_HYST,0x10},{WAIT_CLOCKS,0x10},
+#ifdef J250_WP81_TIMING
+        {0x86,0},{0x87,22},
+#endif
         {AHB_CTL0,1},{AHB_CTL1,0xa6ffffff},{RBBM_CTL,0x30000},
         {HANG_CTL,0x10fff},{UCHE_MODE,1},{UCHE_WAYS,7},
         {CLOCK_CTL,0xaaa9aaaa},{PERF_CTL,1},{CP_DEBUG,0x0a000000},
@@ -746,7 +793,7 @@ int j250_gpu_start(struct j250_gpu *g,const struct j250_gpu_ops *ops,
         0x6a00a000};
     static const uint32_t init_payload[17]={0x3f7,0,0,0,0x80,0x100,0x180,
         0x6600,0x150,0x14e,0x154,1,0,0,0x20000000,0,0};
-    if(!g || !good_ops(ops) || !good_time(timeout_us) || !good_config(config)) return J250_GPU_INVALID;
+    if(!g || !good_ops(ops) || !good_time(timeout_us) || !good_config(g,config)) return J250_GPU_INVALID;
     if(g->state!=J250_GPU_OFF && g->state!=J250_GPU_QUIESCED) return J250_GPU_NOT_READY;
     g->io=*ops;g->config=*config;
     JP_SCOPE(upload,g->profile,JP_UPLOAD);

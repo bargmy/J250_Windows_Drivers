@@ -115,22 +115,34 @@ static int compile_tgsi(const char *text,size_t bytes,struct j250_ir3_binary *ou
     const struct ir3_shader_options shader_options={0};
     const struct ir3_shader_key key={0};
     const nir_shader_compiler_options *options;
+    /* Windows callers hold compile_lock. Other hosts own per-call state. */
+#ifdef _WIN32
+    static struct ir3_compiler *compiler=NULL;
+    static struct tgsi_token *scratch=NULL;
+    static int glsl_init=0;
+#else
     struct ir3_compiler *compiler=NULL;
+    struct tgsi_token *scratch=NULL;
+    int glsl_init=0;
+#endif
+    struct tgsi_token *tokens=NULL;
     struct ir3_shader *shader=NULL;
     struct ir3_shader_variant *variant=NULL;
-    struct tgsi_token *tokens=NULL;
     nir_shader *nir=NULL;
-    char *terminated=NULL;int status=-1,initialized=0;
+    char *terminated=NULL;int status=-1;
     if(!out)return -1;memset(out,0,sizeof(*out));
     if(!text || !bytes || bytes>4u*1024u*1024u || memchr(text,0,bytes))return -1;
-    terminated=malloc(bytes+1u);tokens=calloc(262144u,sizeof(*tokens));
+    if(!scratch)scratch=malloc(262144u*sizeof(*scratch));
+    tokens=scratch;
+    terminated=malloc(bytes+1u);
     if(!terminated || !tokens)goto done;
+    memset(tokens,0,262144u*sizeof(*tokens));
     memcpy(terminated,text,bytes);terminated[bytes]=0;
     if(!tgsi_text_translate(terminated,tokens,262144u))goto done;
-    compiler=ir3_compiler_create(NULL,&id,fd_dev_info_raw(&id),&compiler_options);
+    if(!compiler)compiler=ir3_compiler_create(NULL,&id,fd_dev_info_raw(&id),&compiler_options);
     if(!compiler)goto done;
+    if(!glsl_init){glsl_type_singleton_init_or_ref();glsl_init=1;}
     options=ir3_get_compiler_options(compiler);
-    glsl_type_singleton_init_or_ref();initialized=1;
     nir=tgsi_to_nir_noscreen(tokens,options);
     if(!nir || (nir->info.stage!=MESA_SHADER_VERTEX && nir->info.stage!=MESA_SHADER_FRAGMENT))goto done;
     NIR_PASS_V(nir,nir_lower_vars_to_ssa);
@@ -159,9 +171,13 @@ done:
     if(variant)ralloc_free(variant);
     if(shader)ir3_shader_destroy(shader);
     if(nir)ralloc_free(nir);
+    free(terminated);
+    if(tokens!=scratch)free(tokens);
+#ifndef _WIN32
     if(compiler)ir3_compiler_destroy(compiler);
-    if(initialized)glsl_type_singleton_decref();
-    free(terminated);free(tokens);
+    if(glsl_init)glsl_type_singleton_decref();
+    free(scratch);
+#endif
     if(status)j250_ir3_binary_free(out);
     return status;
 }

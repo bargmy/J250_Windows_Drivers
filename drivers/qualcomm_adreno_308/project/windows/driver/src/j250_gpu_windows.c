@@ -82,7 +82,8 @@ static BOOLEAN DescriptorValid(const J250_GPU_HANDOFF *h, const J250_DEVICE *d)
     if(h->Signature!=J250_GPU_HANDOFF_SIGNATURE || h->Version!=J250_GPU_HANDOFF_VERSION ||
        h->Size!=sizeof(*h) || h->Build!=J250_GPU_BUILD || h->Flags!=J250_GPU_READY_MASK ||
        h->Stage!=12U || h->LastStatus!=0U || h->ScmTransport!=0U ||
-       h->CoreClockHz!=200000000U || h->RpmBimcGpuKHz!=400000U || h->CxLevel!=384U ||
+       (h->CoreClockHz!=200000000U && h->CoreClockHz!=400000000U) ||
+       h->RpmBimcGpuKHz!=400000U || h->CxLevel!=384U ||
        h->ChipId!=J250_GPU_PROFILE_CHIP_ID ||
        h->CsrBase!=J250_GPU_CSR_BASE || h->CsrBytes!=J250_GPU_CSR_BYTES ||
        h->SmmuBase!=J250_GPU_SMMU_BASE || h->SmmuBytes!=J250_GPU_SMMU_BYTES ||

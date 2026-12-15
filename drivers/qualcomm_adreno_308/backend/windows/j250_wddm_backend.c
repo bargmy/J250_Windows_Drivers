@@ -20,7 +20,10 @@ typedef struct J250_PAGE_PIN {
     ULONG Token,Count,Dummy;
     PMDL Mdl;
     PVOID Cpu,TemporaryMap;
+    ULONGLONG ValidatedGen;
+    ULONG ValidatedGpu;
     BOOLEAN OwnLocked;
+    BOOLEAN ShaderFlushed;
 } J250_PAGE_PIN;
 struct J250_WDDM_BACKEND {
     J250_DEVICE *Display;
@@ -40,6 +43,7 @@ struct J250_WDDM_BACKEND {
     J250_PAGE_PIN *Update;
     J250_PAGE_PIN *NewDummy;
     ULONG AuthorizationIndex;
+    ULONGLONG VmGeneration;
     BOOLEAN Unmapping,InPaging,RootPublished,Configured;
     J250_KMD_ALLOCATION_SNAPSHOT *Bindings;
     ULONG BindingCount;
@@ -58,7 +62,7 @@ struct J250_WDDM_BACKEND {
     /* Single worker, serialized by Mutex. Keep this 4 KiB descriptor off
      * the ARM kernel stack across nested raster and GMEM calls. */
     struct j250_a3xx_textured_draw WorkerDraw;
-    struct j250_a3xx_gmem_draw SecondTile;
+    struct j250_a3xx_gmem_draw ExtraTile[J250_EXTRA_DRAWS];
 };
 #ifdef J250_WP81_TIMING
 _Static_assert(0x500+sizeof(struct jp_page)<=J250_DISPLAY_HANDOFF_BYTES,"profile exceeds handoff");
@@ -115,6 +119,8 @@ static void jp_publish(J250_WDDM_BACKEND *b)
     out->magic=0x3650464a;out->hz=hz.LowPart;out->frames=p->frame.id;
     for(unsigned i=0;i<JP_COUNT;i++)out->stats[i]=p->stats[i];
     out->ring[p->frame.id%9]=p->frame;
+    out->triples=p->triples;
+    for(unsigned i=0;i<4;i++)out->tile_cycles[i]=p->tile_cycles[i];
     for(unsigned i=0;i<6;i++)out->eligibility[i]=p->eligibility[i];
     J250MemoryBarrier();
     out->seq=p->frame.id*2;
@@ -362,6 +368,7 @@ static NTSTATUS PagingEnter(PVOID context,HANDLE runtimeDevice,ULONG token,PMDL 
         FaultBackend(b);BackendUnlock(b);return status;
     }
     b->Update=pin;b->NewDummy=newDummy;b->AuthorizationIndex=0U;
+    ++b->VmGeneration;
     b->Unmapping=unmapping;b->InPaging=TRUE;*addressSpace=&b->Vm;
     return STATUS_SUCCESS; /* mutex and hardware halt remain held through Leave */
 }
@@ -398,7 +405,7 @@ static NTSTATUS PagingLeave(PVOID context,struct j250_vm *vm,int result)
 /* Blit model. The aperture is GPU virtual memory, never a physical DSI
  * scanout address. Hold the same mutex as paging through the last pixel.
  * Tokens include a generation and unmap invalidates the selection. */
-#ifdef J250_WD_TRACE
+#if defined(J250_WD_TRACE) && defined(J250_PIXEL_TRACE)
 #include "j250_gpu_diagnostics.h"
 static void TracePixels(J250_WDDM_BACKEND *b,J250_PAGE_PIN *pin,ULONG bytes,ULONG slot)
 {
@@ -466,7 +473,9 @@ static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULO
         pitch,w,h,&rect,rotation))return STATUS_INVALID_PARAMETER;
     J250MemoryBarrier();
 #ifdef J250_WD_TRACE
+#ifdef J250_PIXEL_TRACE
     JP_RUN(b->Lease.Core->profile,JP_TRACE,TracePixels(b,pin,pitch*h,24));
+#endif
 #ifdef J250_WP81_TIMING
     if(b->Lease.Core->profile)b->presented=TRUE;
 #endif
@@ -556,7 +565,7 @@ static VOID KickWorker(PVOID context)
 #ifdef J250_WP81_TIMING
     if(b)InterlockedCompareExchange(&b->firstKick,(LONG)KeQueryPerformanceCounter(NULL).LowPart,0);
 #endif
-    if(b)(void)KeSetEvent(&b->Event,IO_NO_INCREMENT,FALSE);
+    if(b)(void)KeSetEvent(&b->Event,IO_VIDEO_INCREMENT,FALSE);
 }
 
 static J250_KMD_ALLOCATION_SNAPSHOT *Binding(J250_WDDM_BACKEND *b,ULONG token)
@@ -576,11 +585,12 @@ static NTSTATUS CaptureBindings(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK 
         return STATUS_INVALID_PARAMETER;
     /* This runs before the GPU mutex: paging holds the KMD mutex while it
      * waits for the GPU mutex, so reversing that order would deadlock. */
-    for(unsigned pass=0;pass<(work->SecondJob?2u:1u);pass++){
-      const struct j250_render_job *job=pass?work->SecondJob:work->Job;
+    if(work->ExtraCount>J250_EXTRA_DRAWS)return STATUS_INVALID_PARAMETER;
+    for(unsigned pass=0;pass<=work->ExtraCount;pass++){
+      const struct j250_render_job *job=pass?work->ExtraJob[pass-1]:work->Job;
       if(!job->reference_count||job->reference_count>J250_RENDER_MAX_JOB_REFS)return STATUS_INVALID_PARAMETER;
       for(i=0;i<job->reference_count;++i){
-        status=J250RenderKmdGetAllocationSnapshot(b->Adapter,pass?work->SecondToken:work->PacketToken,
+        status=J250RenderKmdGetAllocationSnapshot(b->Adapter,pass?work->ExtraToken[pass-1]:work->PacketToken,
             job->references[i],&b->Bindings[b->BindingCount]);
         if(!NT_SUCCESS(status))return status;
         if(pass&&Binding(b,job->references[i]))continue;
@@ -600,12 +610,15 @@ static NTSTATUS ValidateBindings(J250_WDDM_BACKEND *b)
            s->ByteLength!=p->Count*PAGE_SIZE||s->GpuAddress<J250_VM_BASE||s->GpuAddress>=J250_VM_BASE+J250_VM_BYTES||
            (s->GpuAddress&(PAGE_SIZE-1U))||s->ByteLength>J250_VM_BASE+J250_VM_BYTES-s->GpuAddress)
             return STATUS_INVALID_PARAMETER;
-        if(j250_vm_check_rw(&b->Vm,s->GpuAddress,s->PhysicalPages,p->Count)!=J250_VM_OK)
+        if((p->ValidatedGen!=b->VmGeneration||p->ValidatedGpu!=s->GpuAddress)&&
+           j250_vm_check_rw(&b->Vm,s->GpuAddress,s->PhysicalPages,p->Count)!=J250_VM_OK)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         for(j=0;j<p->Count;++j){
             if(s->PhysicalPages[j]!=(ULONG)MmGetMdlPfnArray(p->Mdl)[j]*PAGE_SIZE)
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
+        p->ValidatedGen=b->VmGeneration;
+        p->ValidatedGpu=s->GpuAddress;
     }
     return STATUS_SUCCESS;
 }
@@ -876,7 +889,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
         if(!NT_SUCCESS(status))return status;
     }
     JP_RUN(&b->profile,JP_MUTEX,BackendLock(b));
-    if(work->SecondJob&&b->PrimaryToken==work->Job->command[0].word[2]){
+    if(work->ExtraCount&&b->PrimaryToken==work->Job->command[0].word[2]){
         /* Preserve the intermediate copy for draws to the live front buffer.
          * No command has executed and both packets are still pinned. */
         *split=TRUE;
@@ -897,6 +910,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
          * restore the typed global address space and CP state. No prior app
          * descriptor or resource pointer survives this boundary. */
         b->BindingCount=0U;
+        ++b->VmGeneration;
         status=GpuStatus(j250_gpu_quiesce(b->Lease.Core,GPU_WAIT_US));
         if(NT_SUCCESS(status)&&j250_vm_block(&b->Vm)!=J250_VM_OK)status=STATUS_DEVICE_HARDWARE_ERROR;
         if(NT_SUCCESS(status)&&j250_vm_activate(&b->Vm)!=J250_VM_OK)status=STATUS_DEVICE_HARDWARE_ERROR;
@@ -916,7 +930,11 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
     if(work->Job->command[0].word[0]==J250_KMD_FLIP){
         const J250_KMD_ALLOCATION_SNAPSHOT *src=&b->Bindings[0];
         ULONG pitch=src->Subresource[0].row_pitch;
+#ifdef J250_WD_TRACE
         JP_RUN(&b->profile,JP_POSTCACHE,KeFlushIoBuffers(FindPin(b,src->CoreHandle,0)->Mdl,TRUE,TRUE));
+#else
+        JP_RUN(&b->profile,JP_POSTCACHE,KeFlushIoBuffers(FindPin(b,src->CoreHandle,0)->Mdl,FALSE,TRUE));
+#endif
         J250MemoryBarrier();
         CHARGE(CacheTicks);
         status=CopyPrimary(b,src->CoreHandle,src->Description.width,src->Description.height,pitch,src->GpuAddress);
@@ -929,11 +947,20 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
         goto done;
     }
 #endif
-    JP_RUN(&b->profile,JP_SPAN,span=TargetSpan(b,work->Job,work->SecondJob));
-    for(i=0;i<b->BindingCount;++i)
+    if(work->ExtraCount<2)JP_RUN(&b->profile,JP_SPAN,span=TargetSpan(b,work->Job,
+        work->ExtraCount?work->ExtraJob[0]:NULL));
+    for(i=0;i<b->BindingCount;++i){
+        J250_PAGE_PIN *pin=FindPin(b,b->Bindings[i].CoreHandle,0U);
+        /* Copy destinations and writable bindings cannot promise immutability. */
+        BOOLEAN isShader=!b->Bindings[i].WriteAccess&&
+            b->Bindings[i].Description.bind_flags==J250_RENDER_BIND_SHADER_BINARY;
+        if(!isShader)pin->ShaderFlushed=FALSE;
+        if(isShader&&pin->ShaderFlushed)continue;
         JP_RUN(&b->profile,b->Bindings[i].WriteAccess?JP_WRITE_FLUSH:JP_READ_FLUSH,
         KeFlushIoBuffers(span&&b->Bindings[i].CoreHandle==work->Job->command[0].word[2]?
-            span:FindPin(b,b->Bindings[i].CoreHandle,0U)->Mdl,FALSE,TRUE));
+            span:pin->Mdl,FALSE,TRUE));
+        if(isShader)pin->ShaderFlushed=TRUE;
+    }
     J250MemoryBarrier();
     CHARGE(CacheTicks);
     {
@@ -946,9 +973,35 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
         const uint32_t *custom_attrs[J250_A3XX_MAX_VTX_ATTRS]={0};
         uint32_t custom_attr_count=0u, custom_var_cmds=0u, custom_tex_count=0u;
         unsigned firstTextured=0;
-        ULONG firstCount=work->Job->command_count;
-        for(i=0;i<firstCount+(work->SecondJob?work->SecondJob->command_count:0);++i){
-            const struct j250_render_command *c=i<firstCount?&work->Job->command[i]:&work->SecondJob->command[i-firstCount];
+        ULONG pass=0,extras=work->ExtraCount;
+        const struct j250_render_job *job=work->Job;
+        /* Share a tile only across complete independent scenes. A repeated
+         * draw under one state, feedback or live scanout stays sequential. */
+        const uint32_t target=job->command[0].word[2];
+        if(!extras&&target!=b->PrimaryToken&&job->command[0].word[0]==J250_RENDER_CUSTOM_STATE){
+            ULONG scenes=0;
+            BOOLEAN open=FALSE;
+            for(i=0;i<job->command_count;i++){
+                const uint32_t *w=job->command[i].word;
+                if(w[0]==J250_RENDER_CUSTOM_STATE){
+                    if(open||w[2]!=target||w[3]||w[7]==target||
+                       (w[15]&3u)==0||(w[15]&3u)==3u)break;
+                    open=TRUE;
+                }else if(!open)break;
+                else if(w[0]==J250_RENDER_CUSTOM_DRAW){
+                    if(++scenes>1+J250_EXTRA_DRAWS)break;
+                    open=FALSE;
+                }else if(w[0]<J250_RENDER_CUSTOM_CONSTANTS||w[0]>J250_RENDER_CUSTOM_RASTER||
+                         (w[0]==J250_RENDER_CUSTOM_TEXTURE&&w[3]==target))break;
+            }
+            if(i==job->command_count&&!open&&scenes)extras=scenes-1;
+        }
+        for(i=0;;++i){
+            if(i==job->command_count){
+                if(pass>=work->ExtraCount)break;
+                job=work->ExtraJob[pass++];i=0;
+            }
+            const struct j250_render_command *c=&job->command[i];
 #ifdef J250_WP81_RENDER
             if(c->word[0]==J250_RENDER_COLOR_VERTEX||c->word[0]==J250_RENDER_TEXTURE_VERTEX||
                c->word[0]==J250_RENDER_COPY_BUFFER||c->word[0]==J250_RENDER_FILL_BUFFER||
@@ -966,7 +1019,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                     c->word[0]==J250_RENDER_TEXTURE_VERTEX?Binding(b,c->word[11]):NULL,c,n);
                 i+=n-1;
             }else if(c->word[0]==J250_RENDER_CUSTOM_STATE){
-                if(i==firstCount)RtlZeroMemory(custom_textures,sizeof(custom_textures));
+                RtlZeroMemory(custom_textures,sizeof(custom_textures));
                 custom_state=c->word;
                 custom_consts=NULL;
                 custom_blend=NULL;
@@ -1012,7 +1065,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                     const J250_KMD_ALLOCATION_SNAPSHOT *vcb=(custom_consts&&custom_consts[2])?Binding(b,custom_consts[2]):NULL;
                     const J250_KMD_ALLOCATION_SNAPSHOT *fcb=(custom_consts&&custom_consts[4])?Binding(b,custom_consts[4]):NULL;
                     const J250_KMD_ALLOCATION_SNAPSHOT *ibb=(custom_consts&&custom_consts[6])?Binding(b,custom_consts[6]):NULL;
-                    struct j250_a3xx_textured_draw *full=i<firstCount?&b->WorkerDraw:&b->SecondTile.scene;
+                    struct j250_a3xx_textured_draw *full=pass?&b->ExtraTile[pass-1].scene:&b->WorkerDraw;
                     struct j250_a3xx_draw *dr=&full->draw;
                     uint32_t rc=0u,k;
                     if(!dst||!vsb||!fsb||(!vbb&&!custom_attr_count)||(custom_state[3]&&!dep)||(custom_state[7]&&!tex)||
@@ -1252,7 +1305,14 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                     dr->region_count=rc;
                     ++b->Display->NativeDrawAttempts;
                     unsigned textured=tex!=NULL||custom_tex_count!=0u;
-                    if(work->SecondJob&&i<firstCount){firstTextured=textured;continue;}
+                    if(pass){
+                        b->ExtraTile[pass-1].textured=textured;
+                        b->ExtraTile[pass-1].second=pass<extras?&b->ExtraTile[pass]:NULL;
+                    }else firstTextured=textured;
+                    if(pass<extras){
+                        if(!work->ExtraCount)++pass;
+                        continue;
+                    }
                     struct j250_gpu *core=b->Lease.Core;
 #ifdef J250_WP81_RENDER
                     /* Keep the raster units awake through fence and idle. */
@@ -1265,13 +1325,13 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
 #ifdef J250_WP81_TIMING
                     ULONG drawStart=KeQueryPerformanceCounter(NULL).LowPart;
 #endif
-                    if(work->SecondJob){
-                        b->SecondTile.textured=textured;
+                    if(extras){
                         JP_RUN(&b->profile,JP_PAIR,status=GpuStatus(j250_gpu_custom_pair(core,&b->WorkerDraw,
-                            firstTextured,&b->SecondTile,1000000U)));
+                            firstTextured,b->ExtraTile,1000000U)));
                     }else JP_RUN(&b->profile,JP_DRAW,status=GpuStatus(j250_gpu_custom_draw(core,full,textured,1000000U)));
 #ifdef J250_WP81_TIMING
                     b->DrawTicks+=KeQueryPerformanceCounter(NULL).LowPart-drawStart;
+                    if(extras==2&&NT_SUCCESS(status))++b->profile.triples;
 #endif
 #else
                     status=GpuStatus(j250_gpu_custom_draw(core,full,(tex!=NULL||custom_tex_count!=0u),GPU_WAIT_US));
@@ -1306,7 +1366,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                         b->RasterContext=0;
                     }
 #endif
-                    if(NT_SUCCESS(status))b->Display->NativeDrawSuccess+=work->SecondJob?2u:1u;
+                    if(NT_SUCCESS(status))b->Display->NativeDrawSuccess+=1u+extras;
                     b->Display->NativeDrawStatus=(ULONG)status;
                     JP_RUN(&b->profile,JP_TRACE,J250GpuReport(b->Display,NT_SUCCESS(status)?10U:13U,status));
 #ifdef J250_WD_TRACE
@@ -1340,7 +1400,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                 span:FindPin(b,b->Bindings[i].CoreHandle,0U)->Mdl,TRUE,TRUE));
         J250MemoryBarrier();
         CHARGE(CacheTicks);
-#ifdef J250_WD_TRACE
+#if defined(J250_WD_TRACE) && defined(J250_PIXEL_TRACE)
         for(i=0;i<work->Job->command_count;i++){
             const uint32_t *c=work->Job->command[i].word;
             if(c[0]==J250_RENDER_CUSTOM_STATE){
@@ -1395,17 +1455,20 @@ static NTSTATUS RunWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *work)
     NTSTATUS status=ExecuteWork(b,work,&split);
     if(!split)return status;
     J250_KMD_RENDER_WORK single=*work;
-    single.SecondJob=NULL;single.SecondToken=0;
-    status=ExecuteWork(b,&single,&split);
-    if(!NT_SUCCESS(status))return status;
-    single.Job=work->SecondJob;single.PacketToken=work->SecondToken;
-    ++single.SubmissionFenceId;
-    return ExecuteWork(b,&single,&split);
+    single.ExtraCount=0;
+    for(ULONG n=0;;n++){
+        status=ExecuteWork(b,&single,&split);
+        if(!NT_SUCCESS(status)||n==work->ExtraCount)return status;
+        single.Job=work->ExtraJob[n];single.PacketToken=work->ExtraToken[n];
+        ++single.SubmissionFenceId;
+    }
 }
 
 static VOID NTAPI Worker(PVOID context)
 {
     J250_WDDM_BACKEND *b=context;
+    /* Favor render completion without entering the real-time band. */
+    (void)KeSetPriorityThread(KeGetCurrentThread(),LOW_REALTIME_PRIORITY-4);
     while(!b->Stopping){
         J250_KMD_RENDER_WORK work;
         NTSTATUS status;
@@ -1553,7 +1616,7 @@ NTSTATUS J250WddmBackendCreate(J250_DEVICE *display,const CM_RESOURCE_LIST *reso
     b->Tables=MmAllocateContiguousMemorySpecifyCache(J250_VM_TABLE_BYTES,low,high,boundary,MmNonCached);
     b->Owners=ExAllocatePoolWithTag(NonPagedPoolNx,J250_VM_PAGES*sizeof(*b->Owners),BACKEND_TAG);
     b->Bindings=ExAllocatePoolWithTag(NonPagedPoolNx,
-        2u*J250_RENDER_MAX_JOB_REFS*sizeof(*b->Bindings),BACKEND_TAG);
+        (1u+J250_EXTRA_DRAWS)*J250_RENDER_MAX_JOB_REFS*sizeof(*b->Bindings),BACKEND_TAG);
     if(!b->Tables||!b->Owners||!b->Bindings){status=STATUS_INSUFFICIENT_RESOURCES;goto fail;}
     J250BootValue(L"BackendStep",2);
     physical=MmGetPhysicalAddress(b->Tables);

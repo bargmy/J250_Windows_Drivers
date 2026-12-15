@@ -69,11 +69,8 @@ def build(args, models=False):
             if args.wd_trace and not models:flags.append('-DJ250_WP81_TIMING=1')
         for source in sources:
             obj = out/(source.stem+'.obj')
-            size_flags=['-Oz'] if args.wd_trace and source.name in ('j250_wddm_dispatch.c','j250_vidpn.c','j250_driver.c','j250_kmd_objects.c') else []
-            if '-DJ250_WP81_TIMING=1' in flags and source.name in ('j250_gpu_windows.c','j250_present.c','j250_blit.c'):
-                size_flags=['-Oz']
-            if '-DJ250_WP81_TIMING=1' in flags and source.name in ('j250_render_core.c','j250_wddm_backend.c'):
-                size_flags=['-Oz']
+            # Keep -O2 by default; the phone's in-place installer has a fixed SYS extent.
+            size_flags=['-Oz'] if getattr(args,'compact',False) and source.name!='j250_a3xx_raster.c' else []
             subprocess.run([str(args.clang), *flags, *size_flags, '-c', str(source), '-o', str(obj)], check=True)
             objects.append(obj)
             if not models and source.name in ('j250_wddm_backend.c','j250_wddm_dispatch.c'):
@@ -165,6 +162,7 @@ def parser():
     p.add_argument('--wp81-render',action='store_true')
     p.add_argument('--test-contiguous-tiles',action='store_true')
     p.add_argument('--wd-trace',action='store_true')
+    p.add_argument('--compact',action='store_true',help='Optimize non-raster units for fixed-size installations')
     p.add_argument('--out', type=Path, default=ROOT/'verification/integration')
     p.add_argument("--miniport",action="store_true",help="Link unsigned development miniport for offline validation")
     return p

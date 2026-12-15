@@ -44,7 +44,7 @@ runtime=runtime.replace('    if(!text ||',"""    if(dx){
         tokens=(struct tgsi_token *)Shader_tgsi_translate(dx,NULL);
         if(!tokens||j250_translation_failed)goto done;
     }else{
-    if(!text ||""").replace('    compiler=ir3_compiler_create','    }\n    compiler=ir3_compiler_create')
+    if(!text ||""").replace('    if(!compiler)compiler=ir3_compiler_create','    }\n    if(!compiler)compiler=ir3_compiler_create')
 runtime+="""
 int j250_translation_failed;
 void dx10_shader_dump_tokens(const unsigned *code){(void)code;j250_translation_failed=1;}

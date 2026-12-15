@@ -19,11 +19,13 @@
 #define J250_ENABLE_RASTER_SMOKE 0
 #endif
 #ifdef J250_TEST_CONTIGUOUS_TILES
-#define J250_GPU_TILE_BATCH 3u
+#define J250_GPU_TILE_BATCH 4u
+/* Keep the worst-case stream below half a ring including fence and wrap. */
+#define J250_GPU_RASTER_STAGING_DWORDS 4072u
 #else
 #define J250_GPU_TILE_BATCH 1u
+#define J250_GPU_RASTER_STAGING_DWORDS 1280u
 #endif
-#define J250_GPU_RASTER_STAGING_DWORDS (1280u*J250_GPU_TILE_BATCH+10u*(J250_GPU_TILE_BATCH-1u))
 #if J250_ENABLE_RASTER_SMOKE
 #include "j250_a3xx_raster.h"
 #endif
@@ -74,6 +76,11 @@ struct j250_gpu {
     enum j250_gpu_state state;
     uint32_t write_pointer, next_fence, completed_fence;
     uint32_t fixed_programs;
+#ifdef J250_WP81_RENDER
+    /* Verified contents, not caller addresses. The Windows core is pool-backed. */
+    uint8_t verified_pm4[9220],verified_pfp[1156];
+    uint32_t firmware_verified;
+#endif
     /* READY+submitted0 means exact fence/RPTR/idle completion. dma_quiesced
      * specifically means hardware ME and all VBIF clients remain halted. */
     uint32_t submitted, dma_quiesced, irq_status, platform_status, rbbm_status;

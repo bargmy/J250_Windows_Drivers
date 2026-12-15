@@ -109,6 +109,10 @@ def main():
                 elif symbol=='ExFreePoolWithTag':
                     free(r[0],'pool');addctl(POOL_FREE)
                 elif symbol=='KeGetCurrentIrql':value=0
+                elif symbol=='KeGetCurrentThread':value=0x70001000
+                elif symbol=='KeSetPriorityThread':
+                    assert r[0]==0x70001000 and r[1]==12
+                    value=8
                 elif symbol=='KeInitializeMutex':
                     assert r[0] not in state['initialized_mutexes'];state['initialized_mutexes'].add(r[0])
                 elif symbol=='KeWaitForSingleObject':

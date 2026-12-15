@@ -19,7 +19,8 @@ typedef struct Shader {
     struct Device *owner;
     UINT stage,position,color,textured,programmable,nativePlan,tgsiReady,ir3Ready,ir3Bytes;
     D3DKMT_HANDLE gpuAlloc;
-    D3DKMT_HANDLE constAlloc;
+    D3DKMT_HANDLE constAlloc[4];
+    UINT constSlot;
     UINT uploadedVec4s;
     uint32_t uploadedConstants[512];
     HANDLE gpuRt;
@@ -53,6 +54,7 @@ typedef struct Device {
     const D3DDDI_DEVICECALLBACKS *cb;
     void *commands;
     UINT commandBytes,listEntries;
+    UINT stagedDraws,stagedEntries;
     D3DDDI_ALLOCATIONLIST *list;
     HRESULT failure;
 #ifdef J250_WP81_TRACE

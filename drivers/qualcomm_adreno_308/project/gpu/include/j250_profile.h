@@ -21,9 +21,13 @@ struct jp_page {
     struct jp_frame ring[9];
     uint32_t eligibility[6];
     uint32_t failure[6];
+    uint32_t triples;
+    uint32_t tile_cycles[4];
 };
 struct jp_state {
     uint32_t ring_start;
+    uint32_t triples;
+    uint32_t tile_cycles[4];
     uint32_t eligibility[6];
     struct jp_stat stats[JP_COUNT];
     struct jp_frame frame;

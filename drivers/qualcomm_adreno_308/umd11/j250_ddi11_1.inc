@@ -280,6 +280,7 @@ static HRESULT APIENTRY offerResources(DXGI_DDI_ARG_OFFERRESOURCES *a)
        a->Priority>D3DDDI_OFFER_PRIORITY_HIGH)return E_INVALIDARG;
     Device *d=(Device*)a->hDevice;
     if(!d->cb->pfnOfferAllocationsCb)return DXGI_ERROR_UNSUPPORTED;
+    if(!drainDraws(d))return d->failure;
     if(FAILED(d->failure))return d->failure;
     /* Validate every resource before forwarding any offer. Batch only to keep
      * stack use bounded; all handles go to the actual VidMm callback. */
@@ -304,6 +305,7 @@ static HRESULT APIENTRY reclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *a)
     if(!a||!a->hDevice||(a->Resources&&!a->pResources))return E_INVALIDARG;
     Device *d=(Device*)a->hDevice;
     if(!d->cb->pfnReclaimAllocationsCb)return DXGI_ERROR_UNSUPPORTED;
+    if(!drainDraws(d))return d->failure;
     if(FAILED(d->failure))return d->failure;
     for(UINT i=0;i<a->Resources;i++){
         Texture *t=(Texture*)a->pResources[i];

@@ -36,7 +36,7 @@ static void write32(void *context,uint32_t offset,uint32_t value)
     p->regs[reg]=value;
     if(reg!=0x1c5)return;
     ++p->submissions;p->now+=p->tile_time;
-    uint32_t at=p->read_pointer,drains=0,tiles=0;
+    uint32_t at=p->read_pointer,drains=0,tiles=0,invalidates=0;
     while(at!=value){
         assert(at<J250_GPU_RING_DWORDS);
         uint32_t header=p->ring[at++],type=header>>30,n=((header>>16)&0x3fff)+1u;
@@ -47,6 +47,7 @@ static void write32(void *context,uint32_t offset,uint32_t value)
         }else{
             assert(type==3);
             uint32_t op=header>>8&255u;
+            if(op==0x3b&&n==1&&p->ring[at]==0x7fffu)++invalidates;
             if(op==0x22){
                 assert(n==3);++p->draws;
                 uint32_t mode=p->regs[0x20c0],control=p->regs[0x20c1];
@@ -74,6 +75,7 @@ static void write32(void *context,uint32_t offset,uint32_t value)
         at+=n;if(at==J250_GPU_RING_DWORDS)at=0;
     }
     assert(drains==tiles);
+    if(tiles)assert(invalidates==1);
     p->read_pointer=value;
 }
 static void barrier(void *context){(void)context;}
@@ -128,6 +130,14 @@ int main(void)
         next.scene.draw.vertex_address+=128;
         assert(j250_gpu_custom_pair(&m.gpu,&first,0,&next,10000)==J250_GPU_OK);
         assert(m.restores==9&&m.resolves==9&&m.draws==36&&m.fence==m.gpu.completed_fence);
+        r=reset_model();next.scene=first;
+        struct j250_a3xx_gmem_draw third={0};
+        third.scene=first;third.scene.draw.vertex_address+=768;next.second=&third;
+        assert(j250_gpu_custom_pair(&m.gpu,&first,0,&next,10000)==J250_GPU_OK);
+        assert(m.restores==9&&m.resolves==9&&m.draws==45&&m.fence==m.gpu.completed_fence);
+        r=reset_model();next.scene=first;third.scene=first;third.scene.draw.regions[1].address+=4096;
+        assert(j250_gpu_custom_pair(&m.gpu,&first,0,&next,10000)==J250_GPU_INVALID&&!m.submissions);
+        next.second=NULL;
         /* Cross one row with one column: five live bins, one shared.
          * The first bin has only one scene, the middle needs both. */
         r=reset_model();next.scene=first;
@@ -161,7 +171,7 @@ int main(void)
         r=reset_model();
     }
     assert(j250_gpu_raster_triangle(&m.gpu,&r,10000)==J250_GPU_OK);
-    assert(m.submissions==9/J250_GPU_TILE_BATCH && m.draws==27 && m.restores==9 && m.resolves==9);
+    assert(m.submissions==(9+J250_GPU_TILE_BATCH-1)/J250_GPU_TILE_BATCH && m.draws==27 && m.restores==9 && m.resolves==9);
     assert(!m.bypass_blends && !m.gpu.submitted && m.gpu.state==J250_GPU_READY);
     assert(m.gpu.completed_fence==m.submissions && m.fence==m.submissions);
     /* Nine tiles force ring wrap; compute shaders in the first4KiB survive. */

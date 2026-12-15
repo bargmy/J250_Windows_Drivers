@@ -44,8 +44,9 @@ typedef struct J250_KMD_RENDER_WORK {
      * completing this ordered barrier, including when NullRendering was set.
      * No previous resource may remain bound to an asynchronous GPU DMA client. */
     const struct j250_render_job *Job;
-    const struct j250_render_job *SecondJob;
-    ULONG SecondToken;
+#define J250_EXTRA_DRAWS 2u
+    const struct j250_render_job *ExtraJob[J250_EXTRA_DRAWS];
+    ULONG ExtraToken[J250_EXTRA_DRAWS],ExtraCount;
     ULONG TileFlags;
 } J250_KMD_RENDER_WORK;
 

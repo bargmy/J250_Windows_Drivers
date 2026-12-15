@@ -153,8 +153,8 @@ int main(void)
     }
 
     /* 3. Create KMD resources and submit CUSTOM_STATE + CUSTOM_CONSTANTS + 2 CUSTOM_ATTR + CUSTOM_DRAW */
-    struct j250_resource_manager rm;
-    struct j250_render_scheduler sched;
+    static struct j250_resource_manager rm;
+    static struct j250_render_scheduler sched;
     assert(j250_rm_init(&rm, 0x00400000u, 4096u) == J250_RENDER_OK);
     assert(j250_sched_init(&sched, &rm) == J250_RENDER_OK);
 

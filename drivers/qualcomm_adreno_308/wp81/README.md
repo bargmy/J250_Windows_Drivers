@@ -1,8 +1,10 @@
 # J250F Adreno 308 – Windows Phone 8.1 ARM32
 
 The rendering port targets WDDM 1.3 and a native 540x960 BGRX display.
-The tested source configuration is `recheck` (kernel) and `wordcopy`
-(D3D11). It needs matching J250F UEFI GPU initialization, native UI assets
+The `stockclock` kernel accepts the 200 and 400 MHz UEFI handoffs with
+CX level 384 and a 400 MHz BIMC vote. Install it before switching firmware.
+The `keeptile` kernel and `publishdraw` D3D11 driver ran on the phone at
+200 MHz; 400 MHz still needs hardware validation. The stack needs native UI assets
 and native touch coordinates. The renderer is experimental: Start and apps
 render on hardware, but stalls and incomplete Direct3D support remain.
 

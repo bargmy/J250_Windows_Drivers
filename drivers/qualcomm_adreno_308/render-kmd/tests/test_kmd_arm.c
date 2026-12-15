@@ -630,9 +630,9 @@ ULONG J250KmdTestRendering(ULONG mode)
             T(NT_SUCCESS(submit_packet(a,ctx.hContext,i,17u+i,TRUE)));
         }
         T(NT_SUCCESS(J250RenderKmdDequeue(a,&work)));
-        T(work.SecondJob&&work.SecondToken==RenderPrivate[1][2]);
-        T(NT_SUCCESS(J250RenderKmdGetAllocationSnapshot(a,work.SecondToken,work.SecondJob->references[0],&Snapshot)));
-        T(J250RenderKmdComplete(a,work.SecondToken,work.Epoch,STATUS_SUCCESS)==STATUS_INVALID_PARAMETER);
+        T(work.ExtraCount==1&&work.ExtraToken[0]==RenderPrivate[1][2]);
+        T(NT_SUCCESS(J250RenderKmdGetAllocationSnapshot(a,work.ExtraToken[0],work.ExtraJob[0]->references[0],&Snapshot)));
+        T(J250RenderKmdComplete(a,work.ExtraToken[0],work.Epoch,STATUS_SUCCESS)==STATUS_INVALID_PARAMETER);
         T(NT_SUCCESS(J250RenderQueryCurrentFence(a,&current))&&current.CurrentFence==16u);
         preempt.PreemptionFenceId=91u;
         KeRaiseIrql(DISPATCH_LEVEL,&old);status=J250RenderPreemptCommand(a,&preempt);KeLowerIrql(old);
@@ -646,11 +646,11 @@ ULONG J250KmdTestRendering(ULONG mode)
             ModelTileDraw(a,RenderPrivate[i][2]);
             T(NT_SUCCESS(submit_packet(a,ctx.hContext,i,19u+i,TRUE)));
         }
-        T(NT_SUCCESS(J250RenderKmdDequeue(a,&work))&&work.SecondJob);
-        T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
+        T(NT_SUCCESS(J250RenderKmdDequeue(a,&work))&&work.ExtraCount==2);
+        T(work.ExtraToken[1]==RenderPrivate[2][2]);
+        T(NT_SUCCESS(J250RenderKmdGetAllocationSnapshot(a,work.ExtraToken[1],work.ExtraJob[1]->references[0],&Snapshot)));
+        T(J250RenderKmdComplete(a,work.ExtraToken[1],work.Epoch,STATUS_SUCCESS)==STATUS_INVALID_PARAMETER);
         T(CompletedNotifications==5u);
-        /* QueryCurrentFence itself delivers any pending notification. */
-        T(NT_SUCCESS(J250RenderKmdDequeue(a,&work))&&!work.SecondJob);
         T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
         T(CompletedNotifications==6u&&LastNotifiedFence==21u);
         T(NT_SUCCESS(J250RenderQueryCurrentFence(a,&current))&&current.CurrentFence==21u);
