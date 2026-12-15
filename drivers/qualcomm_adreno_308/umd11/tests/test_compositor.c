@@ -23,6 +23,11 @@ int main(void)
     assert(!j250_same_blocks(32,64,96,128,31,65,95,127));
     assert(!j250_same_blocks(32,64,96,128,33,65,97,127));
     assert(!j250_same_blocks(32,64,96,128,33,65,95,129));
+    assert(j250_join_bounds(0,0,540,960,32,64,540,960));
+    assert(j250_join_bounds(64,64,320,320,96,96,352,352));
+    assert(!j250_join_bounds(0,0,540,960,32,32,64,64));
+    assert(!j250_join_bounds(0,0,128,128,128,0,256,128));
+    assert(!j250_join_bounds(0,0,0,0,0,0,540,960));
     assert(j250_program(&p,texps,sizeof(texps)/4,2)&&j250_comp_plan(&p,&plan)&&plan.textured);
     assert(!j250_comp_opaque(&plan,1));
     for(unsigned i=0;i<10000;i++){

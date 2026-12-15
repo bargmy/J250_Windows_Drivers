@@ -348,10 +348,22 @@ ULONG J250BackendTestPins(VOID)
         T(MmGetMdlPfnArray(part)[0]==MmGetMdlPfnArray(FindPin(Backend,101,0)->Mdl)[1]);
         IoFreeMdl(part);
         Job.command[1].word[5]=65u<<16;
-        T(!TargetSpan(Backend,&Job,NULL));
+        part=TargetSpan(Backend,&Job,NULL);
+        T(part&&MmGetMdlByteCount(part)==2*PAGE_SIZE);
+        IoFreeMdl(part);
         Job.command[1].word[5]=63u<<16;
         Job.command_count=3;Job.command[2].word[0]=J250_RENDER_CUSTOM_TEXTURE;
         Job.command[2].word[3]=101;T(!TargetSpan(Backend,&Job,NULL));
+        s->SubresourceCount=1;s->Subresource[0].offset=0;s->Description.format=J250_RENDER_FORMAT_BGRA8;
+        uint32_t copy[16]={J250_RENDER_COPY_TEXTURE2D,64,101,102,0,0,0,32,0,0,32,32};
+        part=TransferSpan(Backend,s,copy);
+        T(part&&MmGetMdlVirtualAddress(part)==CpuBytes[0]+PAGE_SIZE&&MmGetMdlByteCount(part)==PAGE_SIZE);
+        IoFreeMdl(part);
+        copy[3]=101;T(!TransferSpan(Backend,s,copy));
+        copy[2]=102;copy[9]=95;T(!TransferSpan(Backend,s,copy));
+        copy[9]=0;part=TransferSpan(Backend,s,copy);
+        T(part&&MmGetMdlVirtualAddress(part)==CpuBytes[0]&&MmGetMdlByteCount(part)==PAGE_SIZE);
+        IoFreeMdl(part);
         Backend->BindingCount=0;RtlZeroMemory(&Job,sizeof(Job));
     }
     result=Unmap(0U,0xa2000000U);if(result)return result;

@@ -83,6 +83,18 @@ int main(void)
     float matrix[4][4]={{2,0,0,1},{0,3,0,0},{0,0,4,0},{0,0,0,1}};
     cb[0].data=matrix;cb[0].bytes=sizeof(matrix);
     j250_execute(&vs,in,cb,out);assert(out[0][0]==3&&out[0][1]==6&&out[0][2]==12&&out[0][3]==1);
+    {
+        uint16_t plan[J250_VM_INS];float attr[3][4]={{0}},pos[4];
+        memcpy(attr,in,sizeof(in));
+        vs.outputs[5]=vs.outputs[0];vs.outputs[0]=0;vs.position_reg=5;
+        for(unsigned i=0;i<4;i++)vs.ins[i].a[0].index=5;
+        vs.ins[4].op=51; /* unrelated varying */
+        int n=j250_position_plan(&vs,plan);assert(n==4);
+        j250_position(&vs,plan,n,attr,cb,pos);assert(!memcmp(pos,out[0],16));
+        vs.ins[0].a[1].index=4;
+        assert(!j250_position_plan(&vs,plan));
+        assert(j250_program(&vs,program,program[1],1));
+    }
     cb[0].bytes=16;j250_execute(&vs,in,cb,out);assert(out[0][0]==3&&out[0][1]==0&&out[0][2]==0&&out[0][3]==0);
     cb[0].bytes=sizeof(matrix);
     uint32_t pixel[sizeof(color)/4];memcpy(pixel,color,sizeof(pixel));pixel[1]=sizeof(pixel)/4;

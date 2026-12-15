@@ -14,6 +14,7 @@ struct model {
     uint32_t submissions,draws,restores,resolves,bypass_blends;
     uint32_t fault_after,lose_fence_after,busy_after;
     uint32_t stale_busy;
+    uint32_t bank_words,bank_start,snapshot[64*J250_GPU_TILE_BATCH];
     uint64_t now,tile_time;
 };
 static struct model m;
@@ -22,7 +23,11 @@ static uint32_t read32(void *context,uint32_t offset)
 {
     struct model *p=context;uint32_t reg=offset/4u;
     assert(!(offset&3u) && reg<0x8000);
-    if(reg==0x1c4)return p->read_pointer;
+    if(reg==0x1c4){
+        if(p->gpu.submitted&&p->bank_words)
+            assert(!memcmp(p->snapshot,p->shader+p->bank_start,p->bank_words*4u));
+        return p->read_pointer;
+    }
     if(reg==0x030 && p->stale_busy){
         p->stale_busy=0;p->now+=10001;return 2;
     }
@@ -56,8 +61,13 @@ static void write32(void *context,uint32_t offset,uint32_t value)
                 if((p->ring[at+1]&63u)==8u){
                     assert((mode>>8&7u)==2u);++p->resolves;++tiles;
                 }else if((p->ring[at+1]&63u)==6u && p->ring[at+2]==4u){
-                    assert(p->regs[0x2247]==p->gpu.config.shader_gpu+0x1600u+
-                           tiles*256u);
+                    uint32_t base=p->gpu.config.shader_gpu+0x1600u;
+                    if(!tiles){
+                        uint32_t addr=p->regs[0x2247];
+                        assert(addr>=base&&addr<=base+256u*J250_GPU_TILE_BATCH);
+                        p->bank_start=(addr-p->gpu.config.shader_gpu)/4u;
+                    }
+                    assert(p->regs[0x2247]==p->gpu.config.shader_gpu+p->bank_start*4u+tiles*256u);
                     assert(control&0x2000u);++p->restores;
                 }
             }else if(op==0x46 && n==3){
@@ -76,6 +86,9 @@ static void write32(void *context,uint32_t offset,uint32_t value)
     }
     assert(drains==tiles);
     if(tiles)assert(invalidates==1);
+    p->bank_words=tiles*64u;
+    assert(p->bank_words<=64u*J250_GPU_TILE_BATCH);
+    if(tiles)memcpy(p->snapshot,p->shader+p->bank_start,p->bank_words*4u);
     p->read_pointer=value;
 }
 static void barrier(void *context){(void)context;}

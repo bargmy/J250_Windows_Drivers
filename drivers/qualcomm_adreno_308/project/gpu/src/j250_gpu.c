@@ -381,7 +381,7 @@ static int wait_complete(struct j250_gpu *g,uint32_t fence,uint32_t timeout_us)
     return fail(g,J250_GPU_TIMEOUT);
 }
 
-static int submit(struct j250_gpu *g,const uint32_t *cmd,size_t count,uint32_t timeout_us)
+static int kick(struct j250_gpu *g,const uint32_t *cmd,size_t count)
 {
     uint32_t rptr,at,i,fence; size_t needed=count+10u;
     JP_SCOPE(ring,g->profile,JP_RING);
@@ -414,8 +414,19 @@ static int submit(struct j250_gpu *g,const uint32_t *cmd,size_t count,uint32_t t
      * race our state transition. Zero fence also prevents stale/wrapped hits. */
     g->state=J250_GPU_BUSY;g->submitted=1;g->dma_quiesced=0;g->write_pointer=at;
     barrier(g);wr(g,RB_WPTR,at);barrier(g);
+    return J250_GPU_OK;
+}
+
+static int retire(struct j250_gpu *g,uint32_t timeout_us)
+{
     JP_SCOPE(wait,g->profile,JP_FENCE);
-    return wait_complete(g,fence,timeout_us);
+    return wait_complete(g,g->next_fence,timeout_us);
+}
+
+static int submit(struct j250_gpu *g,const uint32_t *cmd,size_t count,uint32_t timeout_us)
+{
+    int result=kick(g,cmd,count);
+    return result?result:retire(g,timeout_us);
 }
 
 static void copy_program(uint32_t *to,const uint32_t *from,size_t words)
@@ -477,7 +488,7 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
     uint32_t remaining=0,queued=0;
     size_t staged=0;
     const uint32_t aux=g->config.shader_gpu+0x1600u;
-    _Static_assert(0x1600u+J250_GPU_TILE_BATCH*J250_A3XX_GMEM_VERTEX_WORDS*4u<=8192u,"auxiliary storage");
+    _Static_assert(0x1600u+2u*J250_GPU_TILE_BATCH*J250_A3XX_GMEM_VERTEX_WORDS*4u<=8192u,"auxiliary storage");
     _Static_assert(J250_GPU_RASTER_STAGING_DWORDS+12u<J250_GPU_RING_DWORDS/2u,"ring wrap space");
     int result;
     if(scene!=&tile->scene)tile->scene=*scene;
@@ -504,9 +515,9 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
     for(x=x0;x<scene->draw.width;x+=tw){
         tile->tile_x=x;tile->tile_y=y;
         if(!raster_tile_visible(tile))continue;
-        tile_position(tile,next,x,y,aux+(remaining%batch)*J250_A3XX_GMEM_VERTEX_WORDS*4u);
+        tile_position(tile,next,x,y,aux+(remaining%(2u*batch))*J250_A3XX_GMEM_VERTEX_WORDS*4u);
         ++remaining;
-        if(remaining>1u&&remaining<=batch)
+        if(remaining>1u&&remaining<=2u*batch)
             JP_RUN(g->profile,JP_PREFLIGHT,result=j250_a3xx_measure_gmem_draw(tile,&count));
         if(result!=J250_A3XX_RASTER_OK)return J250_GPU_INVALID;
         if(count+10u>=g->config.ring_dwords-2u)return J250_GPU_RING_FULL;
@@ -525,6 +536,12 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
     g->fixed_programs=1;
     }
     start=g->io.now_us(g->io.context);
+    uint32_t bank=0;
+    uint64_t deadline=0;
+#ifdef J250_WP81_TIMING
+    static const uint32_t ctr[]={0x92,0x94,0xea,0xec};
+    uint32_t before[4]={0};
+#endif
 #if defined(J250_WP81_RENDER) && !defined(J250_TEST_CONTIGUOUS_TILES)
     /* A308 stalls at the second scene draw without a clean CP state. */
     unsigned completed_tiles=0;
@@ -553,7 +570,7 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
         }
 #endif
         /* Separate immutable corner buffers until the entire batch retires. */
-        uint32_t slot=queued*J250_A3XX_GMEM_VERTEX_WORDS;
+        uint32_t slot=(bank+queued)*J250_A3XX_GMEM_VERTEX_WORDS;
 #ifdef J250_TEST_CONTIGUOUS_TILES
         /* Slots are immutable until the whole batch retires. The next
          * submission must invalidate again before fetching reused slots. */
@@ -580,26 +597,37 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
             staged+=10;
             continue;
         }
-        elapsed=g->io.now_us(g->io.context)-start;
-        if(elapsed>=timeout_us)return fail(g,J250_GPU_TIMEOUT);
-        barrier(g);
+        /* Only CPU staging overlaps GPU execution. The ring, fence and
+         * previous vertex bank stay untouched until RPTR + fence + idle. */
+        for(;;){
+            elapsed=g->io.now_us(g->io.context)-start;
+            if(g->submitted){
+                result=retire(g,elapsed<deadline?(uint32_t)(deadline-elapsed):1u);
+                if(result)return result;
+#ifdef J250_WP81_TIMING
+                if(g->profile)for(unsigned i=0;i<4;i++)
+                    g->profile->tile_cycles[i]+=rd(g,ctr[i])-before[i];
+#endif
+                elapsed=g->io.now_us(g->io.context)-start;
+            }
+            if(elapsed>=timeout_us)return fail(g,J250_GPU_TIMEOUT);
+            if(!staged)break;
+            barrier(g);
 #ifdef J250_WD_TRACE
-        g->tile_start_us=(3u<<17)|(uint32_t)(elapsed/16u);
+            g->tile_start_us=(3u<<17)|(uint32_t)(elapsed/16u);
 #endif
 #ifdef J250_WP81_TIMING
-        /* A3xx RBBM always-on, masked busy, PWR0 and PWR1. Subtract
-         * per submission so clock gating between jobs does not count. */
-        static const uint32_t ctr[]={0x92,0x94,0xea,0xec};
-        uint32_t before[4];
-        for(unsigned i=0;i<4;i++)before[i]=rd(g,ctr[i]);
+            for(unsigned i=0;i<4;i++)before[i]=rd(g,ctr[i]);
 #endif
-        result=submit(g,g->raster_staging,staged,tile_wait(timeout_us-(uint32_t)elapsed));
-#ifdef J250_WP81_TIMING
-        if(!result&&g->profile)for(unsigned i=0;i<4;i++)
-            g->profile->tile_cycles[i]+=rd(g,ctr[i])-before[i];
+            deadline=elapsed+tile_wait(timeout_us-(uint32_t)elapsed);
+            result=kick(g,g->raster_staging,staged);
+            if(result)return result;
+            queued=0;staged=0;
+#ifdef J250_TEST_CONTIGUOUS_TILES
+            bank^=batch;
+            if(remaining)break;
 #endif
-        if(result!=J250_GPU_OK)return result;
-        queued=0;staged=0;
+        }
     }
     return J250_GPU_OK;
 }

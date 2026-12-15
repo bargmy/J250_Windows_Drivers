@@ -1387,14 +1387,11 @@ static void boundTiles(Device *d,Texture *t,const J250TriangleStream *stream,
                        LONG *left,LONG *top,LONG *right,LONG *bottom)
 {
     if(!count||count>96||d->depthView)return;
-    if((!d->blend||!d->blend->mode)&&count>6)return;
+    uint16_t plan[J250_VM_INS];
+    int steps=0;
     if(d->vs->programmable){
-        const J250Program *p=&d->vs->program;
-        if(p->position_reg!=0||p->outputs[0]!=15u)return;
-        for(UINT i=0;i<p->count;i++)switch(p->ins[i].op){
-        case 0:case 15:case 16:case 17:case 50:case 54:case 56:case 62:break;
-        default:return;
-        }
+        steps=j250_position_plan(&d->vs->program,plan);
+        if(!steps)return;
     }
     FLOAT x0=0,y0=0,w=(FLOAT)t->width,h=(FLOAT)t->height;
     if(d->hasViewport==1){
@@ -1410,7 +1407,11 @@ static void boundTiles(Device *d,Texture *t,const J250TriangleStream *stream,
          * only causes another evaluation, never a skipped vertex. */
         if(index!=~0u&&seen[index&15u]==index+1u)continue;
         seen[index&15u]=index+1u;
-        if(!softwareVertex(d,index,0,first,cb,&v))return;
+        if(steps){
+            float in[3][4];
+            if(!fetchVertex(d,index,0,first,in))return;
+            j250_position(&d->vs->program,plan,steps,in,cb,v.p);
+        }else if(!softwareVertex(d,index,0,first,cb,&v))return;
         if(!(v.p[3]>=0.01f && v.p[3]<=65536.f))return;
         FLOAT x=x0+(1.f+v.p[0]/v.p[3])*w*.5f;
         FLOAT y=y0+(1.f-v.p[1]/v.p[3])*h*.5f;
@@ -1649,12 +1650,12 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
                 UINT n=count-offset>96u?96u:count-offset;
                 LONG l=left,u=top,r=right,b=bottom;
                 boundTiles(d,t,&stream,offset,n,first,nativeCB[0],&l,&u,&r,&b);
-                while(!d->depthView&&n<384u&&offset+n<count&&(offset+n)%(8u*96u)){
+                while(!d->depthView&&offset+n<count&&(offset+n)%(8u*96u)){
                     UINT more=count-offset-n;
                     if(more>96u)more=96u;
                     LONG x=left,y=top,endx=right,endy=bottom;
                     boundTiles(d,t,&stream,offset+n,more,first,nativeCB[0],&x,&y,&endx,&endy);
-                    if(!j250_same_blocks(l,u,r,b,x,y,endx,endy))break;
+                    if(!j250_join_bounds(l,u,r,b,x,y,endx,endy))break;
                     if(x<l)l=x;
                     if(y<u)u=y;
                     if(endx>r)r=endx;

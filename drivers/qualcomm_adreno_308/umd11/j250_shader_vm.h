@@ -311,6 +311,55 @@ static inline void j250_read_operand(const J250Operand *a,const float tmp[J250_V
         out[j]=j250_float(b);
     }
 }
+/* Evaluate only the dependencies of SV_Position. Extra varying outputs
+ * need not fit the three-register software pixel pipeline. */
+static inline int j250_position_plan(const J250Program *p,uint16_t *plan)
+{
+    uint32_t live=0,mask=0,n=0;
+    if(p->stage!=1||p->position_reg>=J250_VM_IO||p->outputs[p->position_reg]!=15u)return 0;
+    for(uint32_t i=p->count;i;){
+        const J250Instruction *s=&p->ins[--i];
+        if(s->op==62u&&i+1==p->count)continue;
+        if(j250_flow_op(s->op))return 0;
+        const J250Operand *dst=s->a;
+        if(dst->type==2u){
+            if(dst->index!=p->position_reg)continue;
+            mask|=dst->mask;
+        }else if(dst->type==0u){
+            if(!(live&(1u<<dst->index)))continue;
+            if(dst->mask==15u)live&=~(1u<<dst->index);
+        }else return 0;
+        switch(s->op){
+        case 0:case 15:case 16:case 17:case 50:case 54:case 56:break;
+        default:return 0;
+        }
+        for(uint32_t k=1;k<=s->sources;k++){
+            const J250Operand *a=&s->a[k];
+            if(a->type==0u)live|=1u<<a->index;
+            else if(a->type==1u){if(a->index>=3)return 0;}
+            else if(a->type!=4u&&a->type!=8u)return 0;
+        }
+        plan[n++]=(uint16_t)i;
+    }
+    return mask==15u?(int)n:0;
+}
+static inline void j250_position(const J250Program *p,const uint16_t *plan,uint32_t n,
+                                 const float in[3][4],const J250Constants *cb,float pos[4])
+{
+    float tmp[J250_VM_TEMPS][4]={{0}};
+    while(n){
+        const J250Instruction *s=&p->ins[plan[--n]];
+        float x[3][4],dot=0;
+        for(uint32_t k=0;k<s->sources;k++)j250_read_operand(&s->a[k+1],tmp,in,cb,x[k]);
+        if(s->op>=15&&s->op<=17)for(uint32_t j=0;j<s->op-13;j++)dot+=x[0][j]*x[1][j];
+        float *dst=s->a[0].type==0?tmp[s->a[0].index]:pos;
+        for(uint32_t j=0;j<4;j++)if(s->a[0].mask&(1u<<j)){
+            float v=s->op==54?x[0][j]:s->op==0?x[0][j]+x[1][j]:
+                    s->op==56?x[0][j]*x[1][j]:s->op==50?x[0][j]*x[1][j]+x[2][j]:dot;
+            dst[j]=s->sat?j250_sat(v):v;
+        }
+    }
+}
 static inline int j250_execute_full(const J250Program *p,const float in[3][4],const J250Constants *cb,float out[3][4],J250SampleFn sample,const void *ctx)
 {
     float tmp[J250_VM_TEMPS][4]={{0}};

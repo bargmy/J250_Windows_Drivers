@@ -15,6 +15,18 @@ static inline int j250_same_blocks(uint32_t l,uint32_t t,uint32_t r,uint32_t b,
     return (((l^x)|(t^y)|((r-1u)^(endx-1u))|((b-1u)^(endy-1u)))>>5)==0;
 }
 enum { J250_COMP_INVALID=0, J250_COMP_LITERAL=1, J250_COMP_VARYING=2, J250_COMP_CONSTANT=3, J250_COMP_NODE=4 };
+/* Only for adjacent triangle-list ranges sharing the same API scissor.
+ * The per-range rectangles are conservative geometry bounds. Require at
+ * least 25% less restore/resolve area and limit extra vertex replay. */
+static inline int j250_join_bounds(uint32_t l,uint32_t t,uint32_t r,uint32_t b,
+                                    uint32_t x,uint32_t y,uint32_t ex,uint32_t ey)
+{
+    if(l>=r||t>=b||x>=ex||y>=ey)return 0;
+    if(j250_same_blocks(l,t,r,b,x,y,ex,ey))return 1;
+    uint32_t a=(r-l)*(b-t),c=(ex-x)*(ey-y);
+    uint32_t w=(r>ex?r:ex)-(l<x?l:x),h=(b>ey?b:ey)-(t<y?t:y);
+    return 4u*w*h<=3u*(a+c)&&w*h<=2u*(a<c?a:c);
+}
 typedef struct { uint32_t kind,index,row,lane,bits; } J250CompAtom;
 /* sample: 0=none, 1..4=RGBA lane. Atom is the multiplier if sampled. */
 typedef struct { J250CompAtom atom; uint32_t sample; } J250CompExpr;

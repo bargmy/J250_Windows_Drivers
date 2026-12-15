@@ -81,8 +81,8 @@ void jp_start(struct jp_state *p,uint32_t id)
     uint32_t now=KeQueryPerformanceCounter(NULL).LowPart;
     if(p->depth<12){
         jp_charge(p,now);
-        if(id==JP_FENCE && p->depth>=2){
-            switch(p->stack[p->depth-2].id){
+        if(id==JP_FENCE && p->depth){
+            switch(p->stack[p->depth-1].id){
             case JP_FLIP:id=JP_WAIT_FLIP;break;
             case JP_CLEAR:id=JP_WAIT_CLEAR;break;
             case JP_COPY:id=JP_WAIT_COPY;break;
@@ -825,6 +825,36 @@ static NTSTATUS LeaveRaster(J250_WDDM_BACKEND *b)
 }
 #endif
 
+static PMDL RowSpan(J250_WDDM_BACKEND *b,J250_KMD_ALLOCATION_SNAPSHOT *s,ULONG lo,ULONG hi)
+{
+    ULONG pitch=s->Subresource[0].row_pitch;
+    if(lo>=hi||!pitch||pitch>65535u||hi>4096u)return NULL;
+    ULONG start=(lo*pitch)&~(PAGE_SIZE-1u);
+    ULONG end=ROUND_TO_PAGES(hi*pitch);
+    if(end>s->ByteLength||end<=start||end-start>=s->ByteLength)return NULL;
+    PMDL src=FindPin(b,s->CoreHandle,0)->Mdl;
+    PUCHAR addr=(PUCHAR)MmGetMdlVirtualAddress(src)+start;
+    PMDL span=IoAllocateMdl(addr,end-start,FALSE,FALSE,NULL);
+    if(span)IoBuildPartialMdl(src,span,addr,end-start);
+    return span;
+}
+
+/* Restrict single-surface blits to complete rows, with full sync for
+ * aliases, subresources, unsupported layouts and allocation failures. */
+static PMDL TransferSpan(J250_WDDM_BACKEND *b,J250_KMD_ALLOCATION_SNAPSHOT *s,const uint32_t *w)
+{
+    ULONG y,h;
+    if(s->SubresourceCount!=1||s->Subresource[0].offset||PixelBytes(s->Description.format)!=4)return NULL;
+    if(w[0]==J250_RENDER_COPY_TEXTURE2D){
+        if(w[2]==w[3]||w[4]||w[5])return NULL;
+        y=s->CoreHandle==w[2]?w[7]:w[9];h=w[11];
+    }else if(w[0]==J250_RENDER_CLEAR_TEXTURE2D&&!w[3]){
+        y=w[5];h=w[7];
+    }else return NULL;
+    if(y>=s->Description.height||h>s->Description.height-y)return NULL;
+    return RowSpan(b,s,y,y+h);
+}
+
 /* Only narrow a single clipped target. Include the GMEM restore/resolve
  * fringe and whole pages; other resources retain their full DMA sync. */
 static PMDL TargetSpan(J250_WDDM_BACKEND *b,const struct j250_render_job *job,
@@ -859,21 +889,13 @@ static PMDL TargetSpan(J250_WDDM_BACKEND *b,const struct j250_render_job *job,
     if(other[0]!=J250_RENDER_CUSTOM_STATE||other[2]!=state[2]||other[3]||
        !(other[15]&32u)||other[7]==state[2])return NULL;
     }
-    ULONG pitch=s->Subresource[0].row_pitch;
-    if(!hi||!pitch||pitch>65535u)return NULL;
-    ULONG start=((lo&~31u)*pitch)&~(PAGE_SIZE-1u);
-    ULONG end=ROUND_TO_PAGES(((hi+31u)&~31u)*pitch);
-    if(end>s->ByteLength||end<=start||end-start>s->ByteLength/2u)return NULL;
-    PMDL src=FindPin(b,s->CoreHandle,0)->Mdl;
-    PUCHAR addr=(PUCHAR)MmGetMdlVirtualAddress(src)+start;
-    PMDL span=IoAllocateMdl(addr,end-start,FALSE,FALSE,NULL);
-    if(span)IoBuildPartialMdl(src,span,addr,end-start);
-    return span;
+    return RowSpan(b,s,lo&~31u,(hi+31u)&~31u);
 }
 
 static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *work,BOOLEAN *split)
 {
     PMDL span=NULL;
+    ULONG spanToken=0;
     NTSTATUS status=STATUS_SUCCESS;
     ULONG i;
 #ifdef J250_WP81_TIMING
@@ -949,6 +971,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
 #endif
     if(work->ExtraCount<2)JP_RUN(&b->profile,JP_SPAN,span=TargetSpan(b,work->Job,
         work->ExtraCount?work->ExtraJob[0]:NULL));
+    if(span)spanToken=work->Job->command[0].word[2];
     for(i=0;i<b->BindingCount;++i){
         J250_PAGE_PIN *pin=FindPin(b,b->Bindings[i].CoreHandle,0U);
         /* Copy destinations and writable bindings cannot promise immutability. */
@@ -956,9 +979,17 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
             b->Bindings[i].Description.bind_flags==J250_RENDER_BIND_SHADER_BINARY;
         if(!isShader)pin->ShaderFlushed=FALSE;
         if(isShader&&pin->ShaderFlushed)continue;
+        PMDL part=NULL;
+        if(work->Job->command_count==1&&!work->ExtraCount){
+            part=TransferSpan(b,&b->Bindings[i],work->Job->command[0].word);
+            if(part&&b->Bindings[i].WriteAccess){
+                span=part;spanToken=b->Bindings[i].CoreHandle;
+            }
+        }
         JP_RUN(&b->profile,b->Bindings[i].WriteAccess?JP_WRITE_FLUSH:JP_READ_FLUSH,
-        KeFlushIoBuffers(span&&b->Bindings[i].CoreHandle==work->Job->command[0].word[2]?
+        KeFlushIoBuffers(part?part:span&&b->Bindings[i].CoreHandle==spanToken?
             span:pin->Mdl,FALSE,TRUE));
+        if(part&&part!=span)IoFreeMdl(part);
         if(isShader)pin->ShaderFlushed=TRUE;
     }
     J250MemoryBarrier();
@@ -1396,7 +1427,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
     CHARGE(CommandTicks);
     if(NT_SUCCESS(status)){
         JP_RUN(&b->profile,JP_POSTCACHE,for(i=0;i<b->BindingCount;++i)if(b->Bindings[i].WriteAccess)
-            KeFlushIoBuffers(span&&b->Bindings[i].CoreHandle==work->Job->command[0].word[2]?
+            KeFlushIoBuffers(span&&b->Bindings[i].CoreHandle==spanToken?
                 span:FindPin(b,b->Bindings[i].CoreHandle,0U)->Mdl,TRUE,TRUE));
         J250MemoryBarrier();
         CHARGE(CacheTicks);
