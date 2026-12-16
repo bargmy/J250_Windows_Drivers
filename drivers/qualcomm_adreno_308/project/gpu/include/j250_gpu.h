@@ -24,7 +24,9 @@
 #define J250_GPU_RASTER_STAGING_DWORDS 4072u
 #else
 #define J250_GPU_TILE_BATCH 1u
-#define J250_GPU_RASTER_STAGING_DWORDS 1280u
+/* One tile can contain up to three ordered scenes. This is separate
+ * from the number of tiles queued per submission. */
+#define J250_GPU_RASTER_STAGING_DWORDS 3840u
 #endif
 #if J250_ENABLE_RASTER_SMOKE
 #include "j250_a3xx_raster.h"

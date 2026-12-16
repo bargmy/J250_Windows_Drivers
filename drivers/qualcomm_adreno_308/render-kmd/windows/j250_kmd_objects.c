@@ -157,7 +157,7 @@ static void lifetime_locked(J250_RENDER_KMD_ADAPTER *a)
     volatile ULONG *v=a->Lifetime;
     if(!v)return;
     ++v[1];
-    for(ULONG i=5;i<64;i++)v[i]=0;
+    for(ULONG i=5;i<64;i++)if(i!=14&&i!=15)v[i]=0;
     for(PLIST_ENTRY e=a->Devices.Flink;e!=&a->Devices;e=e->Flink){
         J250_KMD_DEVICE *d=CONTAINING_RECORD(e,J250_KMD_DEVICE,Link);
         ++v[5];v[6]+=d->ContextCount;v[7]+=d->OpenCount;

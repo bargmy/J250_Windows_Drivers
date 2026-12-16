@@ -123,7 +123,6 @@ static struct j250_gpu_raster reset_model(void)
 int main(void)
 {
     struct j250_gpu_raster r=reset_model();
-#if J250_GPU_TILE_BATCH > 1
     {
         struct j250_a3xx_textured_draw first={0};
         struct j250_a3xx_draw *d=&first.draw;
@@ -143,6 +142,21 @@ int main(void)
         next.scene.draw.vertex_address+=128;
         assert(j250_gpu_custom_pair(&m.gpu,&first,0,&next,10000)==J250_GPU_OK);
         assert(m.restores==9&&m.resolves==9&&m.draws==36&&m.fence==m.gpu.completed_fence);
+        /* Sharing a tile is independent of batching multiple tiles. A pair
+         * of multi-texture draws exceeds a single scene's staging budget. */
+        r=reset_model();
+        struct j250_a3xx_textured_draw multi=first;
+        multi.draw.vertex_bytes=144;
+        multi.draw.regions[2]=(struct j250_a3xx_raster_region){0x21000000,4096,1};
+        multi.draw.region_count=3;
+        multi.tex_count=4;
+        for(unsigned j=0;j<multi.tex_count;j++)
+            multi.textures[j]=(struct j250_a3xx_tex_binding){.address=0x21000000+j*1024,
+                .bytes=1024,.width=32,.height=8,.pitch=128,.levels=1};
+        next.scene=multi;next.textured=1;next.scene.draw.vertex_address+=1024;
+        assert(j250_gpu_custom_pair(&m.gpu,&multi,1,&next,10000)==J250_GPU_OK);
+        assert(m.restores==9&&m.resolves==9&&m.draws==36&&m.fence==m.gpu.completed_fence);
+        next.textured=0;
         r=reset_model();next.scene=first;
         struct j250_a3xx_gmem_draw third={0};
         third.scene=first;third.scene.draw.vertex_address+=768;next.second=&third;
@@ -163,7 +177,6 @@ int main(void)
         assert(j250_gpu_custom_pair(&m.gpu,&first,0,&next,10000)==J250_GPU_INVALID&&!m.submissions);
         r=reset_model();
     }
-#endif
     {
         struct j250_gpu_copy op={0};
         op.source_gpu=0x20000000;op.destination_gpu=0x20010000;

@@ -433,7 +433,7 @@ static void copy_program(uint32_t *to,const uint32_t *from,size_t words)
 { size_t i;for(i=0;i<words;i++)to[i]=from[i]; }
 
 #if J250_ENABLE_RASTER_SMOKE
-_Static_assert(J250_GPU_RASTER_STAGING_DWORDS>=J250_A3XX_GMEM_WORDS,"tile staging capacity");
+_Static_assert(J250_GPU_RASTER_STAGING_DWORDS>=3u*J250_A3XX_GMEM_WORDS,"three-scene tile staging capacity");
 
 static int raster_tile_visible(const struct j250_a3xx_gmem_draw *tile)
 {

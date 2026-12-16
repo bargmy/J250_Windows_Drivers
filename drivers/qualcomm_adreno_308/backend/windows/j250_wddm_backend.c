@@ -1399,10 +1399,12 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
 #ifdef J250_WP81_TIMING
                     ULONG drawStart=KeQueryPerformanceCounter(NULL).LowPart;
 #endif
+                    int drawResult;
                     if(extras){
-                        JP_RUN(&b->profile,JP_PAIR,status=GpuStatus(j250_gpu_custom_pair(core,&b->WorkerDraw,
-                            firstTextured,b->ExtraTile,1000000U)));
-                    }else JP_RUN(&b->profile,JP_DRAW,status=GpuStatus(j250_gpu_custom_draw(core,full,textured,1000000U)));
+                        JP_RUN(&b->profile,JP_PAIR,drawResult=j250_gpu_custom_pair(core,&b->WorkerDraw,
+                            firstTextured,b->ExtraTile,1000000U));
+                    }else JP_RUN(&b->profile,JP_DRAW,drawResult=j250_gpu_custom_draw(core,full,textured,1000000U));
+                    status=GpuStatus(drawResult);
 #ifdef J250_WP81_TIMING
                     b->DrawTicks+=KeQueryPerformanceCounter(NULL).LowPart-drawStart;
                     if(extras==2&&NT_SUCCESS(status))++b->profile.triples;
@@ -1416,6 +1418,9 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                     ULONG writtenFence=*core->config.fence_cpu;
 #ifdef J250_WP81_TIMING
                     if(!NT_SUCCESS(status)&&b->Display->Handoff){
+                        volatile ULONG *life=(volatile ULONG *)((volatile UCHAR *)b->Display->Handoff+0x300);
+                        life[14]=(ULONG)drawResult;
+                        life[15]=1u+extras;
                         volatile struct jp_page *page=(volatile struct jp_page *)
                             ((volatile UCHAR *)b->Display->Handoff+0x500);
                         page->failure[0]=b->profile.ring_start;
