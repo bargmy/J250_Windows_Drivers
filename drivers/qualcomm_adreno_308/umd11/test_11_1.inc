@@ -5,16 +5,16 @@
 static UINT modelOffered,offerCalls,reclaimCalls,failOffer,failReclaim;
 static HRESULT APIENTRY mockOffer(HANDLE rt,const D3DDDICB_OFFERALLOCATIONS *a)
 {
-    if(rt!=(HANDLE)1||!a||a->pResources||!a->HandleList||a->NumAllocations!=1||
-       a->HandleList[0]!=10||a->Priority!=D3DDDI_OFFER_PRIORITY_NORMAL||modelOffered)return E_FAIL;
+    if(rt!=(HANDLE)1||!a||!a->pResources||a->HandleList||a->NumAllocations!=1||
+       a->pResources[0]!=(HANDLE)10||a->Priority!=D3DDDI_OFFER_PRIORITY_NORMAL||modelOffered)return E_FAIL;
     offerCalls++;
     if(failOffer)return E_OUTOFMEMORY;
     modelOffered=1;return S_OK;
 }
 static HRESULT APIENTRY mockReclaim(HANDLE rt,const D3DDDICB_RECLAIMALLOCATIONS *a)
 {
-    if(rt!=(HANDLE)1||!a||a->pResources||!a->HandleList||a->NumAllocations!=1||
-       a->HandleList[0]!=10||!a->pDiscarded||!modelOffered)return E_FAIL;
+    if(rt!=(HANDLE)1||!a||!a->pResources||a->HandleList||a->NumAllocations!=1||
+       a->pResources[0]!=(HANDLE)10||!a->pDiscarded||!modelOffered)return E_FAIL;
     reclaimCalls++;
     if(failReclaim)return E_OUTOFMEMORY;
     a->pDiscarded[0]=TRUE;modelOffered=0;return S_OK;
@@ -155,6 +155,15 @@ UINT J250Integration11_1(UINT unused)
     T(!error&&map.pData==constantStorage.texture.buffer);
     memcpy(map.pData,row,sizeof(row));f->pfnDynamicConstantBufferUnmap(d,constant,0);
     T(!error&&!constantStorage.texture.mapped&&!memcmp(constantStorage.texture.buffer,row,sizeof(row)));
+    {
+        DXGI_DDI_HRESOURCE cpu=(UINT_PTR)&constantStorage.texture;
+        DXGI_DDI_ARG_OFFERRESOURCES o={(UINT_PTR)&storage,&cpu,1,D3DDDI_OFFER_PRIORITY_NORMAL};
+        BOOL lost=TRUE;
+        DXGI_DDI_ARG_RECLAIMRESOURCES r={(UINT_PTR)&storage,&cpu,&lost,1};
+        T(!dxgi.table.pfnOfferResources(&o)&&constantStorage.texture.offered&&!offerCalls);
+        T(!dxgi.table.pfnReclaimResources(&r)&&!lost&&!constantStorage.texture.offered&&!reclaimCalls);
+        T(!memcmp(constantStorage.texture.buffer,row,sizeof(row)));
+    }
     f->pfnDestroyResource(d,constant);T(!error);
 
     /* Initial upload, overlap in both directions, and row-padding preservation. */

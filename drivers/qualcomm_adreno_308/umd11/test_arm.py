@@ -168,6 +168,10 @@ def main():
                 value = 0
                 if symbol == 'GetProcessHeap':
                     value=1
+                elif symbol == 'GetEnvironmentVariableW':
+                    key = 'J250_STRICT_HARDWARE\0'.encode('utf-16le')
+                    assert cpu.mem_read(r[0],len(key)) == key
+                    value=0  # default environment: no strict override
                 elif symbol == 'HeapAlloc':
                     assert state['irql']==0 and r[0]==1 and r[2]>0
                     value=(state['next']+15)&~15;state['next']=value+((r[2]+15)&~15)+16

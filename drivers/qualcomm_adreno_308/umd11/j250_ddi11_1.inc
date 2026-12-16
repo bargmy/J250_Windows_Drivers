@@ -274,27 +274,60 @@ static HRESULT APIENTRY bltFrame11_1(DXGI_DDI_ARG_BLT1 *a)
                   (D3D10DDI_HRESOURCE){src},0,&box,0);
     return d->failure;
 }
+/* VidMm tracks ordinary textures by runtime resource. Presentable surfaces
+ * rotate allocations, and private stream uploads have no runtime handle.
+ * A CPU shadow with no GPU allocation has nothing to hand to VidMm. */
+enum { OFFER_CPU, OFFER_RESOURCE, OFFER_ALLOCATION };
+#if defined(J250_TRACE_FRAME) && defined(J250_WP81_TRACE)
+static __declspec(noinline) HRESULT dxgiResult(Device *,UINT,HRESULT);
+#define OFFER_ERROR(op,hr) dxgiResult(d,op,hr)
+#else
+#define OFFER_ERROR(op,hr) (hr)
+#endif
+static UINT offerKind(const Texture *t)
+{
+    if(!t->allocation)return OFFER_CPU;
+    return t->rt&&!(t->bind&D3D10_DDI_BIND_PRESENT)?OFFER_RESOURCE:OFFER_ALLOCATION;
+}
+typedef union { HANDLE resources[64]; D3DKMT_HANDLE allocations[64]; } OfferBatch;
+static UINT offerBatch(const DXGI_DDI_HRESOURCE *list,UINT remaining,UINT kind,OfferBatch *batch)
+{
+    UINT n=0;
+    while(n<remaining&&n<64){
+        const Texture *t=(const Texture*)list[n];
+        if(offerKind(t)!=kind)break;
+        if(kind==OFFER_RESOURCE)batch->resources[n]=t->rt;
+        else batch->allocations[n]=t->allocation;
+        ++n;
+    }
+    return n;
+}
 static HRESULT APIENTRY offerResources(DXGI_DDI_ARG_OFFERRESOURCES *a)
 {
-    if(!a||!a->hDevice||(a->Resources&&!a->pResources)||a->Priority<D3DDDI_OFFER_PRIORITY_LOW||
-       a->Priority>D3DDDI_OFFER_PRIORITY_HIGH)return E_INVALIDARG;
+    if(!a||!a->hDevice)return E_INVALIDARG;
     Device *d=(Device*)a->hDevice;
-    if(!d->cb->pfnOfferAllocationsCb)return DXGI_ERROR_UNSUPPORTED;
-    if(!drainDraws(d))return d->failure;
-    if(FAILED(d->failure))return d->failure;
+    if((a->Resources&&!a->pResources)||a->Priority<D3DDDI_OFFER_PRIORITY_LOW||
+       a->Priority>D3DDDI_OFFER_PRIORITY_HIGH)return OFFER_ERROR(11,E_INVALIDARG);
+    if(!d->cb->pfnOfferAllocationsCb)return OFFER_ERROR(6,DXGI_ERROR_UNSUPPORTED);
+    if(!drainDraws(d)||FAILED(d->failure))return OFFER_ERROR(6,d->failure);
     /* Validate every resource before forwarding any offer. Batch only to keep
      * stack use bounded; all handles go to the actual VidMm callback. */
     for(UINT i=0;i<a->Resources;i++){
         Texture *t=(Texture*)a->pResources[i];
-        if(!t||t->owner!=d||!t->allocation||t->mapped||t->offered)return E_INVALIDARG;
+        if(!t||t->owner!=d||t->mapped)return OFFER_ERROR(12,E_INVALIDARG);
+        if(t->offered)return OFFER_ERROR(13,E_INVALIDARG);
+        if(!t->allocation&&!(t->buffer&&(t->isBuffer||t->isDepth)))return OFFER_ERROR(6,E_INVALIDARG);
     }
     for(UINT start=0;start<a->Resources;){
-        D3DKMT_HANDLE handles[64];UINT n=a->Resources-start;if(n>64)n=64;
-        for(UINT i=0;i<n;i++)handles[i]=((Texture*)a->pResources[start+i])->allocation;
+        OfferBatch batch;
+        UINT kind=offerKind((Texture*)a->pResources[start]);
+        UINT n=offerBatch(a->pResources+start,a->Resources-start,kind,&batch);
         D3DDDICB_OFFERALLOCATIONS request={0};
-        request.HandleList=handles;request.NumAllocations=n;request.Priority=a->Priority;
-        HRESULT hr=d->cb->pfnOfferAllocationsCb(d->rt,&request);
-        if(FAILED(hr))return hr;
+        if(kind==OFFER_RESOURCE)request.pResources=batch.resources;
+        else request.HandleList=batch.allocations;
+        request.NumAllocations=n;request.Priority=a->Priority;
+        HRESULT hr=kind==OFFER_CPU?S_OK:d->cb->pfnOfferAllocationsCb(d->rt,&request);
+        if(FAILED(hr))return OFFER_ERROR(kind==OFFER_RESOURCE?14:15,hr);
         for(UINT i=0;i<n;i++)((Texture*)a->pResources[start+i])->offered=1;
         start+=n;
     }
@@ -309,14 +342,17 @@ static HRESULT APIENTRY reclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *a)
     if(FAILED(d->failure))return d->failure;
     for(UINT i=0;i<a->Resources;i++){
         Texture *t=(Texture*)a->pResources[i];
-        if(!t||t->owner!=d||!t->allocation||t->mapped||!t->offered)return E_INVALIDARG;
+        if(!t||t->owner!=d||t->mapped||!t->offered)return E_INVALIDARG;
     }
     for(UINT start=0;start<a->Resources;){
-        D3DKMT_HANDLE handles[64];BOOL discarded[64]={0};UINT n=a->Resources-start;if(n>64)n=64;
-        for(UINT i=0;i<n;i++)handles[i]=((Texture*)a->pResources[start+i])->allocation;
+        OfferBatch batch;BOOL discarded[64]={0};
+        UINT kind=offerKind((Texture*)a->pResources[start]);
+        UINT n=offerBatch(a->pResources+start,a->Resources-start,kind,&batch);
         D3DDDICB_RECLAIMALLOCATIONS request={0};
-        request.HandleList=handles;request.pDiscarded=discarded;request.NumAllocations=n;
-        HRESULT hr=d->cb->pfnReclaimAllocationsCb(d->rt,&request);
+        if(kind==OFFER_RESOURCE)request.pResources=batch.resources;
+        else request.HandleList=batch.allocations;
+        request.pDiscarded=discarded;request.NumAllocations=n;
+        HRESULT hr=kind==OFFER_CPU?S_OK:d->cb->pfnReclaimAllocationsCb(d->rt,&request);
         if(FAILED(hr))return hr;
         for(UINT i=0;i<n;i++){
             Texture *t=(Texture*)a->pResources[start+i];t->offered=0;t->gpuCurrent=0;
@@ -398,7 +434,6 @@ DXGI_WRAP(rotateResources,DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES,2)
 DXGI_WRAP(bltFrame,DXGI_DDI_ARG_BLT,3)
 DXGI_WRAP(bltFrame11_1,DXGI_DDI_ARG_BLT1,4)
 DXGI_WRAP(resolveShared,DXGI_DDI_ARG_RESOLVESHAREDRESOURCE,5)
-DXGI_WRAP(offerResources,DXGI_DDI_ARG_OFFERRESOURCES,6)
 DXGI_WRAP(reclaimResources,DXGI_DDI_ARG_RECLAIMRESOURCES,7)
 DXGI_WRAP(residency,DXGI_DDI_ARG_QUERYRESOURCERESIDENCY,8)
 DXGI_WRAP(priority,DXGI_DDI_ARG_SETRESOURCEPRIORITY,9)
@@ -411,7 +446,6 @@ DXGI_WRAP(present13,DXGI_DDI_ARG_PRESENT1,10)
 #define bltFrame traced_bltFrame
 #define bltFrame11_1 traced_bltFrame11_1
 #define resolveShared traced_resolveShared
-#define offerResources traced_offerResources
 #define reclaimResources traced_reclaimResources
 #define residency traced_residency
 #define priority traced_priority
@@ -458,7 +492,7 @@ static void dxgiFunctions(D3D10DDIARG_CREATEDEVICE *a)
 #undef bltFrame
 #undef bltFrame11_1
 #undef resolveShared
-#undef offerResources
+#undef OFFER_ERROR
 #undef reclaimResources
 #undef residency
 #undef priority

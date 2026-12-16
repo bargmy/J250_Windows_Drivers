@@ -185,7 +185,7 @@ UINT J250IntegrationResources(UINT bgra){
     DXGI_DDI_HRESOURCE pair[2]={(UINT_PTR)tex,(UINT_PTR)(tex+1)};
     DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES rot={(UINT_PTR)&storage,pair,2};
     UINT support=0;
-    f.pfnCheckFormatSupport(d,res.Format,&support);T(support==(D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_BLENDABLE));
+    f.pfnCheckFormatSupport(d,res.Format,&support);T(support==(D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_BLENDABLE|D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE));
     f.pfnCheckMultisampleQualityLevels(d,res.Format,4,&support);T(!support);
     f.pfnFlush(d);T(!error);
     T(!dx.pfnRotateResourceIdentities(&rot)&&tex[0].allocation==11);
