@@ -506,6 +506,31 @@ static void test_open_and_restart(void)
     assert(m->commands[0]==2&&m->commands[125]==2&&!wcnss_radio_dma_quiescent(m->radio));
     assert(scan_channel(m,2000)==RADIO_OK);stop_and_destroy(m);
 }
+static void test_soft_power(void)
+{
+    struct machine *m=start(0);
+    connect_ap(m);
+    for(unsigned i=0;i<3;i++){
+        assert(wcnss_radio_suspend(m->radio)==RADIO_OK);
+        assert(wcnss_radio_dma_quiescent(m->radio)&&m->commands[2]==i+1);
+        assert(smem_read32(m,WLAN_LOCAL)==2&&smem_read32(m,CTRL_LOCAL)==2);
+        m->now+=700000;
+        assert(wcnss_radio_restart(m->radio)==RADIO_OK);
+        assert(!wcnss_radio_bss(m->radio)->count);
+        assert(scan_channel(m,2000)==RADIO_OK);
+        struct wcnss_radio_association a;assert(join_ap(m,&a)==RADIO_OK);
+    }
+    assert(wcnss_radio_suspend(m->radio)==RADIO_OK);
+    assert(wcnss_radio_stop(m->radio)==RADIO_OK);
+    assert(!smem_read32(m,WLAN_LOCAL)&&!smem_read32(m,CTRL_LOCAL));
+    destroy(m);
+    m=start(0);
+    assert(wcnss_radio_suspend(m->radio)==RADIO_OK);
+    peer_write32(m,WLAN_LOCAL+20,0);
+    assert(wcnss_radio_restart(m->radio)==RADIO_RESET_REQUIRED);
+    assert(wcnss_radio_dma_quiescent(m->radio));
+    stop_and_destroy(m);
+}
 static void test_ccmp_keys_and_replay(void)
 {
     struct machine *m=start(1);connect_ap(m);
@@ -817,6 +842,7 @@ int main(void)
     test_idle();
     test_ap_power_loss();
     test_open_and_restart();
+    test_soft_power();
     test_ccmp_keys_and_replay();
     test_receive_context_binding();
     test_tx_backpressure_and_stop();

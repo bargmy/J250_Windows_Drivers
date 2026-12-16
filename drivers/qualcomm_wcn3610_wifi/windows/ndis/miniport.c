@@ -381,6 +381,8 @@ static void JwWorker(PVOID context)
         if (!a->PauseRequested && !a->Halting)
             InterlockedExchange(&a->CancelOperation, 0);
         JwQuality(a);
+        /* No DMA to service when powered down. OIDs and halt signal WorkEvent. */
+        timeout.QuadPart = a->RadioStarted || a->PauseRequested ? -100000 : -10000000;
         KeWaitForSingleObject(&a->WorkEvent, Executive, KernelMode, FALSE, &timeout);
     }
     if (a->ScanPending) JwRunScan(a); /* Exactly one confirm for accepted scan. */

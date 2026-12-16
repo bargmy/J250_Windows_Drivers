@@ -367,8 +367,13 @@ int wcnss_radio_restart(struct wcnss_radio *r)
        !r->dma.quiescent||r->dma.owned||r->mac_started||r->busy)return RADIO_RESET_REQUIRED;
     r->clean_stop=0;r->stopping=0;r->ignore_cancel=0;r->busy=1;
     int rc=set_deadline(r,9000);
-    if(!rc)rc=open_fresh(r,&r->control);
-    if(!rc)rc=open_fresh(r,&r->channel);
+    if(!rc&&(r->control.owned||r->channel.owned)){
+        if(wcnss_smd_poll_open(&r->control)!=SMD_OK||
+           wcnss_smd_poll_open(&r->channel)!=SMD_OK)rc=RADIO_RESET_REQUIRED;
+    }else if(!rc){
+        rc=open_fresh(r,&r->control);
+        if(!rc)rc=open_fresh(r,&r->channel);
+    }
     if(!rc) {
         const struct wcnss_dma_ops d={r,dma_read,dma_write,dma_barrier,dma_now,dma_delay,dma_receive,dma_complete};
         if(wcnss_dma_initialize(&r->dma,&d,r->memory.cpu,r->memory.device_address,r->memory.bytes))rc=RADIO_IO;
@@ -937,11 +942,12 @@ int wcnss_radio_poll(struct wcnss_radio *r)
     } else if(r->associated)idle_keepalive(r);
     return RADIO_OK;
 }
-int wcnss_radio_stop(struct wcnss_radio *r)
+static int stop_radio(struct wcnss_radio *r,int suspend)
 {
     if(!r||!r->initialized)return RADIO_BAD;
     if(!r->consumed)return r->dma.quiescent?RADIO_OK:RADIO_IO;
-    if(r->stopping&&!r->dma.owned&&r->clean_stop)return RADIO_OK;
+    if(r->stopping&&!r->dma.owned&&r->clean_stop&&
+       (suspend||(!r->control.owned&&!r->channel.owned)))return RADIO_OK;
     r->stopping=1;r->ignore_cancel=1;r->busy=1;r->clean_stop=0;
     int rc=set_deadline(r,6000),control_result=rc;
     if(!rc&&!r->poisoned) {
@@ -967,6 +973,14 @@ int wcnss_radio_stop(struct wcnss_radio *r)
         if(!control_result&&(r->reply_bytes!=12||le32(r->reply+8)))control_result=RADIO_REJECTED;
         if(!control_result)r->mac_started=0;
     }
+    /* A software radio toggle does not restart the firmware. Keep the
+     * adopted SMD channels open across an acknowledged MAC STOP. */
+    if(suspend&&!rc&&!control_result&&!r->poisoned&&!r->mac_started&&
+       r->control.owned&&r->channel.owned){
+        wcnss_bss_cache_init(&r->cache,r->entries,WCNSS_RADIO_BSS_CAPACITY);
+        r->scan_mask=0;
+        goto stopped;
+    }
     if(r->channel.owned&&wcnss_smd_close(&r->channel))control_result=RADIO_IO;
     if(r->control.owned&&wcnss_smd_close(&r->control))control_result=RADIO_IO;
     int closed=0;
@@ -977,6 +991,7 @@ int wcnss_radio_stop(struct wcnss_radio *r)
         if(r->ops.delay_ms(r->ops.context,5))break;
     }
     if(!closed)control_result=RADIO_TIMEOUT;
+stopped:
     r->clean_stop=!rc&&!control_result&&!r->poisoned&&!r->mac_started;
     wcnss_security_clear(&r->security);
     wcnss_prima_wipe(r->command,sizeof(r->command));wcnss_prima_wipe(r->reply,sizeof(r->reply));
@@ -985,8 +1000,11 @@ int wcnss_radio_stop(struct wcnss_radio *r)
     r->associated=0;r->busy=0;
     if(control_result&&!r->last_error)r->last_error=control_result;
     if(rc&&!r->last_error)r->last_error=rc;
+    if(suspend&&!r->clean_stop&&!rc)rc=RADIO_RESET_REQUIRED;
     record(r,90,rc);return rc;
 }
+int wcnss_radio_stop(struct wcnss_radio *r){return stop_radio(r,0);}
+int wcnss_radio_suspend(struct wcnss_radio *r){return stop_radio(r,1);}
 int wcnss_radio_dma_quiescent(const struct wcnss_radio *r)
 {
     return r&&r->initialized&&r->dma.quiescent;

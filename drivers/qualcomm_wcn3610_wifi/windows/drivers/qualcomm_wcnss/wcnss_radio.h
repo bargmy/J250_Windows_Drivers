@@ -97,6 +97,8 @@ int wcnss_radio_poll(struct wcnss_radio *);
 /* On failure, hardware may retain DMA ownership: caller MUST retain the
  * common buffer and mappings. No allocation may be freed on that failure. */
 int wcnss_radio_stop(struct wcnss_radio *);
+/* Stop MAC and DMA but retain the firmware control transport for resume. */
+int wcnss_radio_suspend(struct wcnss_radio *);
 int wcnss_radio_dma_quiescent(const struct wcnss_radio *);
 /* HIGH_LEVEL shutdown path: only bounded MMIO, no waiting or completion.
  * Does not establish DMA quiescence. */

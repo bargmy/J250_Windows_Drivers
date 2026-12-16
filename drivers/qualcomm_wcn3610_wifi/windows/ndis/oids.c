@@ -554,7 +554,7 @@ static NDIS_STATUS StopRadio(JW_ADAPTER *a)
 {
     NDIS_STATUS status=NDIS_STATUS_SUCCESS;
     if(a->RadioStarted){
-        a->Stopping=TRUE;status=JwRadioStatus(wcnss_radio_stop(a->Radio));a->Stopping=FALSE;
+        a->Stopping=TRUE;status=JwRadioStatus(wcnss_radio_suspend(a->Radio));a->Stopping=FALSE;
         a->RetainDma=!wcnss_radio_dma_quiescent(a->Radio);a->RadioStarted=FALSE;
         if(status!=NDIS_STATUS_SUCCESS)InterlockedExchange(&a->RadioFailed,1);
     }
