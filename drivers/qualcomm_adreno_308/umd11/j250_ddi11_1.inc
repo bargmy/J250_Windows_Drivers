@@ -377,6 +377,45 @@ static HRESULT APIENTRY duration13(DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT *a)
 static HRESULT APIENTRY group13(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *a)
 {(void)a;return DXGI_ERROR_UNSUPPORTED;}
 #endif
+#if defined(J250_TRACE_FRAME) && defined(J250_WP81_TRACE)
+/* DXGI DDIs return HRESULT directly, bypassing SetErrorCb. Capture failures
+ * separately without changing the HRESULT or marking the device removed. */
+static __declspec(noinline) HRESULT dxgiResult(Device *d,UINT op,HRESULT hr)
+{
+    if(d&&FAILED(hr)){
+        UINT key=(op<<24)|((UINT)hr&0xffffffu);
+        traceBit(d->traceHandle,31);
+        for(UINT i=0;i<28;i++)if(key&(1u<<i))traceBit(d->traceHandle,i);
+        traceBit(d->traceHandle,29);
+        traceBit(d->traceHandle,28);
+    }
+    return hr;
+}
+#define DXGI_WRAP(fn,type,id) static HRESULT APIENTRY traced_##fn(type *a) \
+{HRESULT hr=fn(a);return FAILED(hr)&&a?dxgiResult((Device*)a->hDevice,id,hr):hr;}
+DXGI_WRAP(presentFrame,DXGI_DDI_ARG_PRESENT,1)
+DXGI_WRAP(rotateResources,DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES,2)
+DXGI_WRAP(bltFrame,DXGI_DDI_ARG_BLT,3)
+DXGI_WRAP(bltFrame11_1,DXGI_DDI_ARG_BLT1,4)
+DXGI_WRAP(resolveShared,DXGI_DDI_ARG_RESOLVESHAREDRESOURCE,5)
+DXGI_WRAP(offerResources,DXGI_DDI_ARG_OFFERRESOURCES,6)
+DXGI_WRAP(reclaimResources,DXGI_DDI_ARG_RECLAIMRESOURCES,7)
+DXGI_WRAP(residency,DXGI_DDI_ARG_QUERYRESOURCERESIDENCY,8)
+DXGI_WRAP(priority,DXGI_DDI_ARG_SETRESOURCEPRIORITY,9)
+#ifdef J250_WP81
+DXGI_WRAP(present13,DXGI_DDI_ARG_PRESENT1,10)
+#define present13 traced_present13
+#endif
+#define presentFrame traced_presentFrame
+#define rotateResources traced_rotateResources
+#define bltFrame traced_bltFrame
+#define bltFrame11_1 traced_bltFrame11_1
+#define resolveShared traced_resolveShared
+#define offerResources traced_offerResources
+#define reclaimResources traced_reclaimResources
+#define residency traced_residency
+#define priority traced_priority
+#endif
 static void dxgiFunctions(D3D10DDIARG_CREATEDEVICE *a)
 {
 #ifdef J250_WP81
@@ -412,3 +451,14 @@ static void dxgiFunctions(D3D10DDIARG_CREATEDEVICE *a)
 #include "j250_dxgi_common.inc"
     }
 }
+#undef present13
+#undef DXGI_WRAP
+#undef presentFrame
+#undef rotateResources
+#undef bltFrame
+#undef bltFrame11_1
+#undef resolveShared
+#undef offerResources
+#undef reclaimResources
+#undef residency
+#undef priority

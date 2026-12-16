@@ -98,7 +98,7 @@ NTSTATUS J250RenderKmdCreateAdapter(const DXGKRNL_INTERFACE *, const J250_KMD_PA
                                    J250_RENDER_KMD_ADAPTER **);
 NTSTATUS J250RenderKmdDestroyAdapter(J250_RENDER_KMD_ADAPTER *);
 #ifdef J250_WP81_RENDER
-VOID J250RenderTrackPressure(J250_RENDER_KMD_ADAPTER *,volatile ULONG *);
+VOID J250RenderTrackPressure(J250_RENDER_KMD_ADAPTER *,volatile ULONG *,volatile ULONG *);
 #endif
 VOID J250RenderKmdCollect(J250_RENDER_KMD_ADAPTER *);
 /* Render/Patch code passes the OS allocation-list open handle here,

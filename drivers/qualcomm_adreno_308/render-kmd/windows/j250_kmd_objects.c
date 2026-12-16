@@ -44,7 +44,7 @@ struct J250_RENDER_KMD_ADAPTER {
     J250_KMD_PAGING_OPS Paging;
     struct j250_resource_manager *Manager;
 #ifdef J250_WP81_RENDER
-    volatile ULONG *Pressure;
+    volatile ULONG *Pressure,*Lifetime;
 #endif
     struct j250_render_scheduler *Scheduler;
     LIST_ENTRY Devices, Contexts, Allocations;
@@ -142,10 +142,42 @@ static VOID lock_adapter(J250_RENDER_KMD_ADAPTER *a)
     (void)KeWaitForSingleObject(&a->Mutex, Executive, KernelMode, FALSE, NULL);
 }
 #ifdef J250_WP81_RENDER
-VOID J250RenderTrackPressure(J250_RENDER_KMD_ADAPTER *a,volatile ULONG *p)
+VOID J250RenderTrackPressure(J250_RENDER_KMD_ADAPTER *a,volatile ULONG *p,volatile ULONG *life)
 {
     for(ULONG i=0;i<6;i++)p[i]=0;
     a->Pressure=p;
+    for(ULONG i=0;i<64;i++)life[i]=0;
+    life[0]=0x31464c4a; /* JLF1, after the immutable 256-byte JGPU record */
+    a->Lifetime=life;
+}
+/* Capture the retained set on device creation, not on the draw hot path.
+ * The last 12 bins group texture dimensions and flags; no pixel data. */
+static void lifetime_locked(J250_RENDER_KMD_ADAPTER *a)
+{
+    volatile ULONG *v=a->Lifetime;
+    if(!v)return;
+    ++v[1];
+    for(ULONG i=5;i<64;i++)v[i]=0;
+    for(PLIST_ENTRY e=a->Devices.Flink;e!=&a->Devices;e=e->Flink){
+        J250_KMD_DEVICE *d=CONTAINING_RECORD(e,J250_KMD_DEVICE,Link);
+        ++v[5];v[6]+=d->ContextCount;v[7]+=d->OpenCount;
+    }
+    for(PLIST_ENTRY e=a->Allocations.Flink;e!=&a->Allocations;e=e->Flink){
+        J250_KMD_ALLOCATION *p=CONTAINING_RECORD(e,J250_KMD_ALLOCATION,Link);
+        const struct j250_render_resource *r;
+        ++v[8];v[9]+=p->Resident;v[10]+=p->DestroyPending;v[11]+=p->Poisoned;
+        if(!p->OpenCount)++v[12];
+        if(j250_rm_lookup_retained(a->Manager,p->CoreHandle,&r)!=J250_RENDER_OK)continue;
+        if(r->desc.kind!=J250_RENDER_TEXTURE2D){++v[13];continue;}
+        ULONG key=(r->desc.width<<16)|r->desc.height;
+        ULONG flags=(r->desc.format<<24)|r->desc.bind_flags;
+        for(ULONG i=16;i<64;i+=4){
+            if(v[i]&&(v[i]!=key||v[i+1]!=flags))continue;
+            v[i]=key;v[i+1]=flags;++v[i+2];v[i+3]+=r->allocation_bytes>>12;
+            break;
+        }
+    }
+    ++v[1];
 }
 #endif
 static VOID unlock_adapter(J250_RENDER_KMD_ADAPTER *a)
@@ -315,6 +347,9 @@ NTSTATUS APIENTRY J250RenderCreateDevice(CONST HANDLE handle, DXGKARG_CREATEDEVI
     d->Magic = DEVICE_MAGIC; d->Adapter = a; d->RuntimeHandle = args->hDevice;
     d->Identifier = a->NextIdentifier++; InitializeListHead(&d->Opens);
     InsertTailList(&a->Devices, &d->Link); args->hDevice = d;
+#ifdef J250_WP81_RENDER
+    lifetime_locked(a);
+#endif
     unlock_adapter(a); return STATUS_SUCCESS;
 }
 NTSTATUS APIENTRY J250RenderDestroyDevice(CONST HANDLE handle)
@@ -325,8 +360,14 @@ NTSTATUS APIENTRY J250RenderDestroyDevice(CONST HANDLE handle)
     a = d->Adapter; lock_adapter(a);
     if (find_device(a, d) != d) { unlock_adapter(a); return STATUS_INVALID_PARAMETER; }
     if (d->ContextCount || d->OpenCount || !IsListEmpty(&d->Opens)) {
+#ifdef J250_WP81_RENDER
+        if(a->Lifetime)++a->Lifetime[3];
+#endif
         unlock_adapter(a); return STATUS_DEVICE_BUSY;
     }
+#ifdef J250_WP81_RENDER
+    if(a->Lifetime)++a->Lifetime[2];
+#endif
     RemoveEntryList(&d->Link); d->Magic = 0; unlock_adapter(a);
     ExFreePoolWithTag(d, OBJECT_TAG); return STATUS_SUCCESS;
 }
@@ -524,7 +565,12 @@ NTSTATUS APIENTRY J250RenderDestroyAllocation(CONST HANDLE handle, CONST DXGKARG
     for(i=0;i<args->NumAllocations;++i) {
         J250_KMD_ALLOCATION *p=find_allocation(a,args->pAllocationList[i]);
         if(!p||p->DestroyPending) {unlock_adapter(a);return STATUS_INVALID_PARAMETER;}
-        if(p->Resident||p->Poisoned) {unlock_adapter(a);return STATUS_DEVICE_BUSY;}
+        if(p->Resident||p->Poisoned) {
+#ifdef J250_WP81_RENDER
+            if(a->Lifetime)++a->Lifetime[4];
+#endif
+            unlock_adapter(a);return STATUS_DEVICE_BUSY;
+        }
         for(j=0;j<i;++j) if(args->pAllocationList[i]==args->pAllocationList[j]) {
             unlock_adapter(a);return STATUS_INVALID_PARAMETER;
         }

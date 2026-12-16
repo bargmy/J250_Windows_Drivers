@@ -1734,7 +1734,8 @@ NTSTATUS J250WddmBackendCreate(J250_DEVICE *display,const CM_RESOURCE_LIST *reso
     status=J250RenderKmdCreateAdapter(&display->Dxgk,&paging,&b->Adapter);
 #if defined(J250_WP81_RENDER) && defined(J250_WP81_TIMING)
     if(NT_SUCCESS(status)&&display->Handoff)
-        J250RenderTrackPressure(b->Adapter,(volatile ULONG *)((volatile UCHAR *)display->Handoff+0xfe8));
+        J250RenderTrackPressure(b->Adapter,(volatile ULONG *)((volatile UCHAR *)display->Handoff+0xfe8),
+            (volatile ULONG *)((volatile UCHAR *)display->Handoff+0x300));
 #endif
     if(!NT_SUCCESS(status))goto fail;
     J250BootValue(L"BackendStep",8);
