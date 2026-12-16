@@ -275,6 +275,18 @@ static void APIENTRY updatePixels(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT s
     HRESULT hr=uploadPixels(d,t,box,pixels,stride);
     if(FAILED(hr))fail(d,hr);
 }
+/* Storage for typeless color resources. The view validators still require
+ * the matching UNORM interpretation; never reinterpret channel order. */
+static DXGI_FORMAT storageFormat(DXGI_FORMAT f)
+{
+    switch(f){
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_R8_TYPELESS:return DXGI_FORMAT_R8_UNORM;
+    default:return f;
+    }
+}
 static BOOL dxgiToWireFormat(DXGI_FORMAT f,UINT *wire,UINT *bpp,UINT *isBc)
 {
     UINT w=0,b=4,bc=0;
@@ -285,6 +297,7 @@ static BOOL dxgiToWireFormat(DXGI_FORMAT f,UINT *wire,UINT *bpp,UINT *isBc)
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:w=J250_RENDER_FORMAT_BGRA8_SRGB;break;
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:w=J250_RENDER_FORMAT_RGBA8_SRGB;break;
     case DXGI_FORMAT_A8_UNORM:w=J250_RENDER_FORMAT_A8;b=1;break;
+    case DXGI_FORMAT_R8_UNORM:w=J250_RENDER_FORMAT_R8;b=1;break;
     case DXGI_FORMAT_B5G6R5_UNORM:w=J250_RENDER_FORMAT_B5G6R5;b=2;break;
     case DXGI_FORMAT_B5G5R5A1_UNORM:w=J250_RENDER_FORMAT_B5G5R5A1;b=2;break;
     case DXGI_FORMAT_R16G16_FLOAT:w=J250_RENDER_FORMAT_R16G16F;b=4;break;
@@ -311,6 +324,7 @@ static DXGI_FORMAT wireToDxgiFormat(UINT w)
     case J250_RENDER_FORMAT_BGRA8_SRGB:return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     case J250_RENDER_FORMAT_RGBA8_SRGB:return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     case J250_RENDER_FORMAT_A8:return DXGI_FORMAT_A8_UNORM;
+    case J250_RENDER_FORMAT_R8:return DXGI_FORMAT_R8_UNORM;
     case J250_RENDER_FORMAT_B5G6R5:return DXGI_FORMAT_B5G6R5_UNORM;
     case J250_RENDER_FORMAT_B5G5R5A1:return DXGI_FORMAT_B5G5R5A1_UNORM;
     case J250_RENDER_FORMAT_R16G16F:return DXGI_FORMAT_R16G16_FLOAT;
@@ -425,8 +439,17 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
     if(!desc.width || !desc.height || desc.width>4096 || desc.height>4096 ||
        a->pMipInfoList->TexelDepth!=1){fail(d,E_INVALIDARG);return;}
     UINT fmtWire=0,fmtBpp=0,fmtBc=0;
-    if(!dxgiToWireFormat(a->Format,&fmtWire,&fmtBpp,&fmtBc)){fail(d,E_INVALIDARG);return;}
-    if(fmtBc&&(a->BindFlags&D3D10_DDI_BIND_RENDER_TARGET)){fail(d,E_INVALIDARG);return;}
+    DXGI_FORMAT storage=storageFormat(a->Format);
+    if(!dxgiToWireFormat(storage,&fmtWire,&fmtBpp,&fmtBc)){
+#ifdef J250_WP81_TRACE
+        failAt(d,E_INVALIDARG,2048u|((UINT)a->Format&255u)|((a->BindFlags&D3D10_DDI_BIND_RENDER_TARGET)?256u:0u));
+#else
+        fail(d,E_INVALIDARG);
+#endif
+        return;
+    }
+    if(storage!=a->Format&&a->pPrimaryDesc){fail(d,E_INVALIDARG);return;}
+    if((fmtBc||storage==DXGI_FORMAT_R8_UNORM)&&(a->BindFlags&D3D10_DDI_BIND_RENDER_TARGET)){fail(d,E_INVALIDARG);return;}
     if(a->pInitialDataUP){
         UINT rowElems=fmtBc?((desc.width+3u)>>2):desc.width;
         UINT rowCount=fmtBc?((desc.height+3u)>>2):desc.height;
@@ -503,7 +526,7 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
     if(desc.width==1024)frameStep(d,8);
     if(a->pPrimaryDesc)frameStep(d,0);
     t->width=desc.width;t->height=desc.height;t->levels=desc.levels;t->arraySize=desc.array_size;
-    t->format=a->Format;t->bind=a->BindFlags;t->access=a->MapFlags;t->usage=a->Usage;
+    t->format=storage;t->bind=a->BindFlags;t->access=a->MapFlags;t->usage=a->Usage;
     if(a->pInitialDataUP){
         if(t->width==1024)frameStep(d,18);
         hr=uploadPixels(d,t,NULL,a->pInitialDataUP->pSysMem,a->pInitialDataUP->SysMemPitch);
@@ -1793,7 +1816,8 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
     }
     /* A8 sampling is supported by IR3 above. The legacy vertex and
      * software draw paths both address pixels as packed 32-bit colors. */
-    if(t->format==DXGI_FORMAT_A8_UNORM||(input&&input->format==DXGI_FORMAT_A8_UNORM)){
+    if(t->format==DXGI_FORMAT_A8_UNORM||t->format==DXGI_FORMAT_R8_UNORM||
+       (input&&(input->format==DXGI_FORMAT_A8_UNORM||input->format==DXGI_FORMAT_R8_UNORM))){
         fail(d,E_NOTIMPL);return;
     }
     if(d->strictHardware){

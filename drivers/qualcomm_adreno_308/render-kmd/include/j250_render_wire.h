@@ -49,7 +49,8 @@ enum j250_render_format {
     J250_RENDER_FORMAT_R32F = 19,
     J250_RENDER_FORMAT_R32G32B32A32F = 20,
     J250_RENDER_FORMAT_R10G10B10A2 = 21,
-    J250_RENDER_FORMAT_D32F = 22
+    J250_RENDER_FORMAT_D32F = 22,
+    J250_RENDER_FORMAT_R8 = 23
 };
 static inline int j250_render_color32(uint32_t format)
 {

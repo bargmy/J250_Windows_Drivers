@@ -36,6 +36,7 @@ static uint64_t align_up(uint64_t n, uint32_t alignment)
 static uint32_t pixel_bytes(uint32_t format)
 {
     switch (format) {
+    case J250_RENDER_FORMAT_R8:
     case J250_RENDER_FORMAT_A8:
         return 1u;
     case J250_RENDER_FORMAT_R16:
@@ -147,7 +148,7 @@ static int make_layout(const struct j250_resource_manager *m,
     if (j250_render_is_depth_format(d->format)) {
         if (d->bind_flags & J250_RENDER_BIND_RENDER_TARGET) return J250_RENDER_INVALID;
     } else if (d->bind_flags & J250_RENDER_BIND_DEPTH_STENCIL) return J250_RENDER_INVALID;
-    if (j250_render_is_bc_format(d->format)) {
+    if (j250_render_is_bc_format(d->format) || d->format==J250_RENDER_FORMAT_R8) {
         if (d->bind_flags & (J250_RENDER_BIND_RENDER_TARGET | J250_RENDER_BIND_DEPTH_STENCIL))
             return J250_RENDER_INVALID;
     }

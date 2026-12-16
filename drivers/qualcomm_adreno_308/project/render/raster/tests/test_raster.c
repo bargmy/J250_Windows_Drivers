@@ -181,8 +181,12 @@ static void textured(void)
     decode(words,n,&parsed);
     /* A8: R8_UNORM fetch with (0,0,0,X) swizzle. */
     assert(parsed.texture[0]==((1u<<30)|(48u<<22)|(4u<<4)|(4u<<7)|(4u<<10)));
+    t.texture_layout=J250_A3XX_R8;
+    assert(!j250_a3xx_build_textured_draw(&t,words,J250_A3XX_TEXTURED_WORDS,&n));
+    decode(words,n,&parsed);
+    assert(parsed.texture[0]==((1u<<30)|(48u<<22)|(4u<<7)|(4u<<10)|(5u<<13)));
     t.draw.color_layout=t.texture_layout=0;
-    bad=t;bad.texture_layout=14;rejects_texture(bad,J250_A3XX_RASTER_INVALID);
+    bad=t;bad.texture_layout=15;rejects_texture(bad,J250_A3XX_RASTER_INVALID);
     bad=t;bad.draw.color_layout=J250_A3XX_BC1;rejects_texture(bad,J250_A3XX_RASTER_INVALID);
     memset(words,0xa5,sizeof(words));
     assert(j250_a3xx_build_textured_draw(&t,words,n-1,&n)==J250_A3XX_RASTER_CAPACITY && n==0);

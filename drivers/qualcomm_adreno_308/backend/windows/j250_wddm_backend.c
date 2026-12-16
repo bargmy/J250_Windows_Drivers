@@ -423,6 +423,39 @@ static void TracePixels(J250_WDDM_BACKEND *b,J250_PAGE_PIN *pin,ULONG bytes,ULON
 #endif
 #ifdef J250_WP81_RENDER
 static NTSTATUS LeaveRaster(J250_WDDM_BACKEND *b);
+#ifdef J250_WP81_TIMING
+/* The inherited panel scans the same BGRX surface we write. Start the
+ * top-down transfer behind the beam, leaving time to write the first rows
+ * before scan wraps. The validated 710 x 976 timing is ~17 us per line.
+ * Only the passive flip worker may wait; never block a power/ISR callback. */
+static void PaceFlip(J250_WDDM_BACKEND *b)
+{
+    J250_DEVICE *d=b->Display;
+    const volatile ULONG *regs=d->Timing;
+    if(!regs||KeGetCurrentIrql()!=PASSIVE_LEVEL||!(regs[0]&1u))return;
+    ULONG start=KeQueryInterruptTime(),line=regs[0xb0/4],initial=line;
+    for(unsigned tries=0;tries<8&&line<976u;tries++){
+        if(line>=720u&&line<938u)break;
+        /* Aim inside the window. Waking 700 us before the edge used up
+         * the retry budget in short stalls on the phone. */
+        ULONG lines=line<720u?784u-line:1760u-line;
+        ULONG us=lines*17u;
+        ULONG elapsed=(ULONG)KeQueryInterruptTime()-start;
+        if(elapsed>=200000u)break;
+        if(us>10000u)us=10000u;
+        if(elapsed+us*10u>200000u)break;
+        Delay(b,us);
+        if(!(regs[0]&1u)||b->Stopping)break;
+        line=regs[0xb0/4];
+    }
+    if(d->Handoff){
+        volatile ULONG *p=(volatile ULONG *)((volatile UCHAR *)d->Handoff+0x1f4);
+        p[0]=(initial<<16)|(line&65535u);
+        p[1]++;
+        if(line<720u||line>=938u)p[2]++;
+    }
+}
+#endif
 #endif
 static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULONG pitch,ULONG flipGpu)
 {
@@ -455,6 +488,9 @@ static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULO
             op.destination_gpu=d->Snapshot.FramebufferAddress;
             op.destination_pitch=d->Snapshot.Pitch;
             op.width=w;op.height=h;op.destination_bpp=4;
+#ifdef J250_WP81_TIMING
+            PaceFlip(b);
+#endif
             JP_RUN(b->Lease.Core->profile,JP_FLIP,status=GpuStatus(j250_gpu_transfer_raw32(b->Lease.Core,&op,0,0,GPU_WAIT_US)));
             if(!NT_SUCCESS(status))return status;
         }else
@@ -700,6 +736,7 @@ static NTSTATUS Transfer(J250_WDDM_BACKEND *b,J250_KMD_ALLOCATION_SNAPSHOT *src,
 static ULONG PixelBytes(ULONG format)
 {
     switch(format){
+    case J250_RENDER_FORMAT_R8:
     case J250_RENDER_FORMAT_A8: return 1U;
     case J250_RENDER_FORMAT_R16:
     case J250_RENDER_FORMAT_B5G6R5:
@@ -1278,6 +1315,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                             tex->Description.format==J250_RENDER_FORMAT_BGRA8_SRGB?J250_A3XX_BGRA8_SRGB:
                             tex->Description.format==J250_RENDER_FORMAT_RGBA8_SRGB?J250_A3XX_RGBA8_SRGB:
                             tex->Description.format==J250_RENDER_FORMAT_A8?J250_A3XX_A8:
+                            tex->Description.format==J250_RENDER_FORMAT_R8?J250_A3XX_R8:
                             tex->Description.format==J250_RENDER_FORMAT_B5G6R5?J250_A3XX_B5G6R5:
                             tex->Description.format==J250_RENDER_FORMAT_B5G5R5A1?J250_A3XX_B5G5R5A1:
                             tex->Description.format==J250_RENDER_FORMAT_R16G16F?J250_A3XX_R16G16F:
@@ -1308,6 +1346,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                                 tx->Description.format==J250_RENDER_FORMAT_BGRA8_SRGB?J250_A3XX_BGRA8_SRGB:
                                 tx->Description.format==J250_RENDER_FORMAT_RGBA8_SRGB?J250_A3XX_RGBA8_SRGB:
                                 tx->Description.format==J250_RENDER_FORMAT_A8?J250_A3XX_A8:
+                                tx->Description.format==J250_RENDER_FORMAT_R8?J250_A3XX_R8:
                                 tx->Description.format==J250_RENDER_FORMAT_B5G6R5?J250_A3XX_B5G6R5:
                                 tx->Description.format==J250_RENDER_FORMAT_B5G5R5A1?J250_A3XX_B5G5R5A1:
                                 tx->Description.format==J250_RENDER_FORMAT_R16G16F?J250_A3XX_R16G16F:

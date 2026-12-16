@@ -164,7 +164,11 @@ UINT J250IntegrationResources(UINT bgra){
     res.BindFlags=D3D10_DDI_BIND_RENDER_TARGET;res.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;
     res.Format=bgra?DXGI_FORMAT_B8G8R8A8_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM;
     T(f.pfnCalcPrivateResourceSize(d,&res)==sizeof(Texture));
+    /* A typeless source must accept the matching typed view and copy to
+     * the typed destination without changing channel order. */
+    res.Format=bgra?DXGI_FORMAT_B8G8R8A8_TYPELESS:DXGI_FORMAT_R8G8B8A8_TYPELESS;
     f.pfnCreateResource(d,&res,src,(D3D10DDI_HRTRESOURCE){(HANDLE)10});T(!error);
+    res.Format=bgra?DXGI_FORMAT_B8G8R8A8_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM;
     f.pfnCreateResource(d,&res,dst,(D3D10DDI_HRTRESOURCE){(HANDLE)11});T(!error);
     rt.hDrvResource=src;rt.Format=res.Format;rt.ResourceDimension=res.ResourceDimension;rt.Tex2D.ArraySize=1;
     f.pfnCreateRenderTargetView(d,&rt,v,(D3D10DDI_HRTRENDERTARGETVIEW){0});T(!error);

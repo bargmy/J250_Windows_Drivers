@@ -70,7 +70,9 @@ def build(args, models=False):
         for source in sources:
             obj = out/(source.stem+'.obj')
             # Keep -O2 by default; the phone's in-place installer has a fixed SYS extent.
-            size_flags=['-Oz'] if getattr(args,'compact',False) and source.name!='j250_a3xx_raster.c' else []
+            size_flags=[]
+            if getattr(args,'compact',False):
+                size_flags=['-Os' if source.name=='j250_a3xx_raster.c' else '-Oz']
             subprocess.run([str(args.clang), *flags, *size_flags, '-c', str(source), '-o', str(obj)], check=True)
             objects.append(obj)
             if not models and source.name in ('j250_wddm_backend.c','j250_wddm_dispatch.c'):
@@ -162,7 +164,7 @@ def parser():
     p.add_argument('--wp81-render',action='store_true')
     p.add_argument('--test-contiguous-tiles',action='store_true')
     p.add_argument('--wd-trace',action='store_true')
-    p.add_argument('--compact',action='store_true',help='Optimize non-raster units for fixed-size installations')
+    p.add_argument('--compact',action='store_true',help='Optimize for fixed-size installations')
     p.add_argument('--out', type=Path, default=ROOT/'verification/integration')
     p.add_argument("--miniport",action="store_true",help="Link unsigned development miniport for offline validation")
     return p

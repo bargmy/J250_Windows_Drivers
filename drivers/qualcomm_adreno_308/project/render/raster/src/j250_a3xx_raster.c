@@ -58,7 +58,7 @@ struct a3xx_fmt_info {
 
 static const struct a3xx_fmt_info *fmt_info(uint32_t layout)
 {
-    static const struct a3xx_fmt_info table[14] = {
+    static const struct a3xx_fmt_info table[] = {
         /* 0: BGRA8 */
         { RB_R8G8B8A8_UNORM, TFMT_8_8_8_8_UNORM, WXYZ, A3XX_TEX_Z, A3XX_TEX_Y, A3XX_TEX_X, A3XX_TEX_W, 0, 4, 0, 15, 1 },
         /* 1: RGBA8 */
@@ -87,8 +87,10 @@ static const struct a3xx_fmt_info *fmt_info(uint32_t layout)
         { RB_NONE, TFMT_DXT3, WZYX, A3XX_TEX_X, A3XX_TEX_Y, A3XX_TEX_Z, A3XX_TEX_W, 0, 16, 1, 0, 0 },
         /* 13: BC3 */
         { RB_NONE, TFMT_DXT5, WZYX, A3XX_TEX_X, A3XX_TEX_Y, A3XX_TEX_Z, A3XX_TEX_W, 0, 16, 1, 0, 0 },
+        /* 14: R8_UNORM samples (R,0,0,1), unlike alpha-only masks. */
+        { RB_NONE, TFMT_8_UNORM, WZYX, A3XX_TEX_X, A3XX_TEX_ZERO, A3XX_TEX_ZERO, A3XX_TEX_ONE, 0, 1, 0, 0, 0 },
     };
-    return layout <= J250_A3XX_BC3 ? &table[layout] : NULL;
+    return layout < sizeof(table)/sizeof(table[0]) ? &table[layout] : NULL;
 }
 
 static int valid_blend_factor(uint32_t f)
