@@ -83,20 +83,24 @@ int wcnss_dma_initialize(struct wcnss_dma_engine *e,const struct wcnss_dma_ops *
     if(cursor!=WCNSS_DMA_BYTES)return -1;
     e->initialized=1;return 0;
 }
-int wcnss_dma_start(struct wcnss_dma_engine *e)
+static int reset_dxe(struct wcnss_dma_engine *e)
 {
-    if(!e||!e->initialized||e->owned||e->started||e->failed||!e->quiescent)return -1;
-    /* Do not reset another owner or active firmware logging channel. */
-    if(!inactive(e,ALL_CHANNELS))return -1;
     uint32_t reset=e->ops.read(e->ops.context,CCU_RESET);
-    if(reset==UINT32_MAX)return -1;
-    e->owned=1;e->quiescent=0;
+    if(reset==UINT32_MAX||(reset&4u))return -1;
     reg_write(e,INTERRUPT_MASK,0);
     barrier(e);
     e->ops.write(e->ops.context,CCU_RESET,reset|4u);
     barrier(e);
     e->ops.write(e->ops.context,CCU_RESET,reset&~4u);
     barrier(e);
+    return 0;
+}
+int wcnss_dma_start(struct wcnss_dma_engine *e)
+{
+    if(!e||!e->initialized||e->owned||e->started||e->failed||!e->quiescent)return -1;
+    /* Do not reset another owner or active firmware logging channel. */
+    if(!inactive(e,ALL_CHANNELS)||reset_dxe(e))return -1;
+    e->owned=1;e->quiescent=0;
     /* WLANDXE_CSR_DEFAULT_ENABLE (Pronto) in the pinned Prima source. */
     reg_write(e,CSR,0xa001u);
     barrier(e);
@@ -238,6 +242,14 @@ int wcnss_dma_stop(struct wcnss_dma_engine *e,uint32_t timeout_ms)
                 }
             }
             barrier(e);
+        }
+        /* On Pronto, idle RX may ignore both STOP commands. Only reset
+         * DXE with TX drained and every non-RX channel confirmed idle.
+         * The next iteration still has to verify inactivity and CSR. */
+        if(n==8&&!e->tx[0].pending&&!e->tx[1].pending&&
+           inactive(e,ALL_CHANNELS&~0x0au)&&!reset_dxe(e)){
+            e->stop_state|=1u<<26;
+            reg_write(e,INTERRUPT_MASK,0);barrier(e);
         }
         uint64_t now=e->ops.now_ms(e->ops.context);
         if(now<start||now-start>=timeout_ms||e->ops.delay_ms(e->ops.context,1))break;

@@ -29,6 +29,11 @@ static void wr(void *ctx,uint32_t o,uint32_t v)
 {
     struct machine *m=ctx;assert(!(o&3u)&&o<0x280000);++m->writes;
     m->registers[o/4]=v;
+    if(m->stuck==3&&o==0x204010&&(v&4u)){
+        assert(m->registers[0x202008/4]==0xau);
+        m->registers[0x202008/4]=0;
+        m->registers[0x202444/4]=m->registers[0x2024c4/4]=0;
+    }
     if(m->stuck==2&&o>=0x202400&&o<=0x202580&&((o-0x202400)%0x40)==0&&(v&0x10000u)){
         unsigned ch=(o-0x202400)/0x40;
         assert(!(v&1u)&&(ch==1||ch==3));
@@ -117,5 +122,12 @@ int main(void)
     m->stuck=2;
     assert(wcnss_dma_stop(e,10)==0&&e->quiescent&&!e->owned);
     assert((e->stop_state>>16)==0x30au);
+    initialize(e,m,mem);assert(wcnss_dma_start(e)==0);
+    m->stuck=3;
+    m->registers[0x202008/4]|=4u;
+    assert(wcnss_dma_stop(e,12)<0&&e->owned&&!e->quiescent);
+    m->registers[0x202008/4]&=~4u;
+    assert(wcnss_dma_stop(e,12)==0&&e->quiescent&&!e->owned);
+    assert((e->stop_state>>24)==7u);
     release_aligned(mem);free(e);free(m);puts("dma engine: PASS");return 0;
 }
