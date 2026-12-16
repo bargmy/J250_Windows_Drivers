@@ -39,6 +39,13 @@ static void alu(uint32_t op,uint32_t a,uint32_t b,uint32_t c,uint32_t expected)
 }
 static void test_alu(void)
 {
+    alu(25,j250_bits(-3.f),0,0,j250_bits(.125f));
+    alu(26,j250_bits(-2.75f),0,0,j250_bits(.25f));
+    alu(27,j250_bits(-4.75f),0,0,0xfffffffcu);
+    alu(28,j250_bits(4.75f),0,0,4);
+    alu(47,j250_bits(.25f),0,0,j250_bits(-2.f));
+    alu(68,j250_bits(4.f),0,0,j250_bits(.5f));
+    alu(75,j250_bits(9.f),0,0,j250_bits(3.f));
     alu(1,0x12345678,0x00ff00ff,0,0x00340078);
     alu(24,j250_bits(2.f),j250_bits(2.f),0,UINT32_MAX);
     alu(29,j250_bits(-2.f),j250_bits(2.f),0,0);
@@ -70,8 +77,78 @@ static void test_alu(void)
     alu(87,0xf0,0xa0,0,0x50);
 }
 
+static void test_indexed_vertex(void)
+{
+    uint32_t code[]={
+        0x10040,0,0x04000859,0x208e46,1,250,
+        0x0300005f,0x101032,0,0x04000067,0x1020f2,0,1,
+        0x03000065,0x1020f2,5,0x02000068,1,
+        /* iadd r0.x, -v0.y, 3 */
+        0x0800001e,0x100012,0,0x8010101a,0x41,0,0x4001,3,
+        /* mul o0, v0.xxxx, cb1[r0.x] */
+        0x09000038,0x1020f2,0,0x101006,0,0x4208e46,1,0x10000a,0,
+        /* mov o5, cb1[r0.x+1] */
+        0x08000036,0x1020f2,5,0x6208e46,1,1,0x10000a,0,0x0100003e};
+    code[1]=sizeof(code)/4;
+    float data[3][4]={{0},{1,2,3,4},{5,6,7,8}};
+    J250Constants cb[J250_VM_CB]={{0},{data,sizeof(data)}};
+    float in[16][4]={{2,0}},out[16][4];
+    in[0][1]=j250_float(2);
+    assert(j250_program(&vs,code,code[1],1)&&vs.gather);
+    assert(j250_execute_regs(&vs,in,cb,out,NULL,NULL,16)==J250_VM_OK);
+    assert(out[0][0]==2&&out[0][3]==8&&out[5][0]==5&&out[5][3]==8);
+    code[5]=2;
+    assert(j250_program(&vs,code,code[1],1));
+    assert(j250_execute_regs(&vs,in,cb,out,NULL,NULL,16)==J250_VM_OK&&out[5][0]==0);
+    code[5]=250;
+    assert(j250_program(&vs,code,code[1],1));
+    cb[1].bytes=32;
+    assert(j250_execute_regs(&vs,in,cb,out,NULL,NULL,16)==J250_VM_OK&&out[5][0]==0);
+    in[0][1]=j250_float(4);
+    assert(j250_execute_regs(&vs,in,cb,out,NULL,NULL,16)==J250_VM_OK&&out[0][0]==0);
+    code[code[1]-2]=1; /* undeclared address register */
+    assert(!j250_program(&vs,code,code[1],1));
+}
+static void test_vertex_id_array(void)
+{
+    uint32_t code[]={
+        0x10040,0,0x04000060,0x101012,0,6,
+        0x04000067,0x1020f2,0,1,0x02000068,1,0x04000069,0,2,4,
+        0x06000036,0x203012,0,0,0x4001,0xbf800000,
+        0x06000036,0x203012,0,1,0x4001,0x3f800000,
+        0x07000036,0x1020f2,0,0x420300a,0,0x10100a,0,
+        0x0100003e};
+    code[1]=sizeof(code)/4;
+    float in[16][4]={{0}},out[16][4];
+    assert(j250_program(&vs,code,code[1],1)&&vs.gather&&vs.vertex_id==1);
+    for(unsigned i=0;i<3;i++){
+        in[0][0]=j250_float(i);
+        assert(j250_execute_regs(&vs,in,NULL,out,NULL,NULL,16)==J250_VM_OK);
+        assert(out[0][0]==(i==0?-1.f:i==1?1.f:0.f));
+    }
+    code[14]=32; /* would overlap regular temporary 0 */
+    assert(!j250_program(&vs,code,code[1],1));
+}
+static void test_two_results(void)
+{
+    uint32_t code[]={0x10040,0,0x04000067,0x1020f2,0,1,0x03000065,0x1020f2,1,
+        0x09000026,0x1020f2,0,0x1020f2,1,0x4001,0xfffffffe,0x4001,3,0x0100003e};
+    code[1]=sizeof(code)/4;
+    float in[2][4]={{0}},out[2][4];
+    for(unsigned i=0;i<4;i++){
+        code[9]=0x09000000u+(i==0?38:i==1?81:78);
+        if(i==3)code[17]=0;
+        assert(j250_program(&vs,code,code[1],1));
+        assert(j250_execute(&vs,in,NULL,out)==J250_VM_OK);
+        assert(j250_bits(out[0][0])==(i==1?2u:i==2?0x55555554u:UINT32_MAX));
+        assert(j250_bits(out[1][0])==(i<2?0xfffffffau:i==2?2u:UINT32_MAX));
+    }
+}
 int main(void)
 {
+    test_indexed_vertex();
+    test_vertex_id_array();
+    test_two_results();
     J250Constants cb[J250_VM_CB]={{0}};
     float in[2][4]={{1,2,3,1},{.8f,.4f,.2f,1}},out[2][4];
     assert(j250_program(&vs,vsCode,sizeof(vsCode)/4,1));
@@ -212,6 +289,6 @@ int main(void)
         for(unsigned j=0;j<4;j++)assert(sample[j]>=0.f&&sample[j]<=1.f);
     }
     test_alu();
-    printf("PASS: SM4/SM5 evaluator, 20000 shader mutations (%u accepted), transforms, short constants, saturation, clipping, scissor, perspective, shared-edge blend, depth/stencil, general blend, texture sampling and 10000 UV mutations, 29 ALU cases\n",accepted);
+    printf("PASS: SM4/SM5 evaluator, 20000 shader mutations (%u accepted), indexed constants, vertex IDs, two-result ALU, transforms, short constants, saturation, clipping, scissor, perspective, shared-edge blend, depth/stencil, general blend, texture sampling and 10000 UV mutations\n",accepted);
     return 0;
 }

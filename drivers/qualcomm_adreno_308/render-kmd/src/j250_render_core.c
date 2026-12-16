@@ -94,6 +94,7 @@ static void free_resource(struct j250_resource_manager *m, uint32_t slot)
 {
     struct j250_render_resource *r = &m->resource[slot];
     uint32_t generation = r->generation;
+    m->live_pages-=r->allocation_bytes/J250_RENDER_PAGE_BYTES;
     memset(r, 0, sizeof(*r));
     r->generation = generation;
     r->state = generation == GENERATION_MAX ? J250_RESOURCE_RETIRED : J250_RESOURCE_FREE;
@@ -220,14 +221,20 @@ int j250_rm_create(struct j250_resource_manager *m, uint32_t owner,
     for (slot = 0; slot < J250_RENDER_MAX_RESOURCES; ++slot)
         if (m->resource[slot].state == J250_RESOURCE_FREE) break;
     if (slot == J250_RENDER_MAX_RESOURCES) return J250_RENDER_NO_MEMORY;
-    result = find_range(m, made.allocation_bytes, &offset);
-    if (result != J250_RENDER_OK) return result;
+    /* VidMm assigns the actual segment range at page-in. A second permanent
+     * reservation here would charge evicted resources against the aperture. */
+    if (m->external_placement) offset=UINT32_MAX;
+    else {
+        result = find_range(m, made.allocation_bytes, &offset);
+        if (result != J250_RENDER_OK) return result;
+    }
     made.state = J250_RESOURCE_LIVE;
     made.generation = m->resource[slot].generation + 1u;
     made.owner = owner;
     made.segment_offset = offset;
     m->resource[slot] = made;
     ++m->live_count;
+    m->live_pages+=made.allocation_bytes/J250_RENDER_PAGE_BYTES;
     *handle = handle_of(slot, &m->resource[slot]);
     return J250_RENDER_OK;
 }
@@ -742,7 +749,8 @@ int j250_sched_reset_begin(struct j250_render_scheduler *s)
 int j250_sched_reset_after_halt(struct j250_render_scheduler *s, int quiesced,
                                struct j250_render_abort_report *report)
 {
-    uint32_t counts[J250_RENDER_MAX_RESOURCES] = {0};
+    _Static_assert(J250_RENDER_QUEUE_DEPTH*J250_RENDER_MAX_JOB_REFS<=UINT16_MAX,"reset counts fit");
+    uint16_t counts[J250_RENDER_MAX_RESOURCES] = {0};
     uint32_t i, j, slot;
     int exhausted;
     if (!s || !s->manager || !report) return J250_RENDER_INVALID;

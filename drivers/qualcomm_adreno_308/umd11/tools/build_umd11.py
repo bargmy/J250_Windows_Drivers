@@ -115,7 +115,10 @@ def build(args):
         memory = compile_source(PROJECT / 'umd/src/j250_memory.c')
         kernel32 = args.wp81_lib or kit_file(args.sdk, 'Lib/winv6.3/um/arm/kernel32.lib')
         if not args.vsync_only:
-            umd_defines = ['-DJ250_WP81=1'] if args.wp81_lib else []
+            # Freestanding ARM: emit VSQRT directly without a CRT errno path.
+            umd_defines = ['-fno-math-errno']
+            if args.wp81_lib:
+                umd_defines.extend(['-DJ250_WP81=1', '-Os'])
             if args.wp81_trace:
                 umd_defines.append('-DJ250_WP81_TRACE=1')
                 if args.trace_alloc:

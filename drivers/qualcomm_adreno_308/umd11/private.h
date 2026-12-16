@@ -19,6 +19,7 @@ typedef struct Shader {
     struct Device *owner;
     UINT stage,position,color,textured,programmable,nativePlan,tgsiReady,ir3Ready,ir3Bytes;
     D3DKMT_HANDLE gpuAlloc;
+    D3DKMT_HANDLE gatheredAlloc;
     D3DKMT_HANDLE constAlloc[4];
     UINT constSlot;
     UINT uploadedVec4s;
@@ -83,7 +84,10 @@ typedef struct Device {
     UINT uv[J250_MAX_VERTICES][2];
     D3D10_DDI_PRIMITIVE_TOPOLOGY topology;
     J250_DRAW_BATCH batch;
-    char tgsiBuf[32768];
+    union {
+        char tgsiBuf[32768];
+        float gathered[96][J250_VM_IO][4];
+    };
     uint32_t vsConstDwords[512], fsConstDwords[512];
     struct j250_ir3_binary tmpIr3Bin;
     struct j250_a3xx_shader_meta tmpLinkMeta;

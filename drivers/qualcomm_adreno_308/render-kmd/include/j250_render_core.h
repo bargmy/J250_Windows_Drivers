@@ -8,7 +8,8 @@
 #include <stdint.h>
 #include "j250_render_wire.h"
 
-#define J250_RENDER_MAX_RESOURCES 512u
+#define J250_RENDER_MAX_RESOURCES 1023u /* all nonzero ten-bit slots */
+#define J250_RENDER_MAX_ALLOCATION_BATCH 512u
 #define J250_RENDER_QUEUE_DEPTH 16u
 #define J250_RENDER_MAX_JOB_REFS 128u
 #define J250_RENDER_PAGE_BYTES 4096u
@@ -36,7 +37,8 @@ struct j250_render_resource {
     struct j250_render_subresource sub[J250_RENDER_MAX_SUBRESOURCES];
 };
 struct j250_resource_manager {
-    uint32_t capacity_bytes, max_dimension, live_count, reserved;
+    uint32_t capacity_bytes, max_dimension, live_count, external_placement;
+    uint32_t live_pages;
     struct j250_render_resource resource[J250_RENDER_MAX_RESOURCES];
 };
 enum j250_scheduler_state {

@@ -97,6 +97,9 @@ NTSTATUS J250SafeCopyCommand(PVOID destination, CONST VOID *userSource, SIZE_T b
 NTSTATUS J250RenderKmdCreateAdapter(const DXGKRNL_INTERFACE *, const J250_KMD_PAGING_OPS *,
                                    J250_RENDER_KMD_ADAPTER **);
 NTSTATUS J250RenderKmdDestroyAdapter(J250_RENDER_KMD_ADAPTER *);
+#ifdef J250_WP81_RENDER
+VOID J250RenderTrackPressure(J250_RENDER_KMD_ADAPTER *,volatile ULONG *);
+#endif
 VOID J250RenderKmdCollect(J250_RENDER_KMD_ADAPTER *);
 /* Render/Patch code passes the OS allocation-list open handle here,
  * never a handle read from UMD private bytes. Success pins the allocation

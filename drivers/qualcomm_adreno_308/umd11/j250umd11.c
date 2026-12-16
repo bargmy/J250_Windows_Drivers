@@ -832,6 +832,11 @@ static void APIENTRY destroyShader(D3D10DDI_HDEVICE h,D3D10DDI_HSHADER s)
         d->cb->pfnDeallocateCb(d->rt,&de);
     }
     if(d->cb->pfnDeallocateCb){
+        if(shader->gatheredAlloc){
+            D3DDDICB_DEALLOCATE de={0};
+            de.NumAllocations=1;de.HandleList=&shader->gatheredAlloc;
+            d->cb->pfnDeallocateCb(d->rt,&de);
+        }
         for(UINT i=0;i<4u;i++)if(shader->constAlloc[i]){
             D3DDDICB_DEALLOCATE de={0};
             de.NumAllocations=1;de.HandleList=&shader->constAlloc[i];
@@ -987,22 +992,20 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
                                 LONG left,LONG top,LONG right,LONG bottom,UINT *pending,BOOL last)
 {
     BOOL continuation=pending&&*pending;
-    if(!d->layout || !d->layout->mask || !count)IR3_REJECT();
+    if((!d->vs->program.gather&&(!d->layout||!d->layout->mask))||!count)IR3_REJECT();
     if(!d->vs || !d->ps || !d->vs->ir3Bin.pipeline_ready || !d->ps->ir3Bin.pipeline_ready)IR3_REJECT();
     if(indexed && (!d->ib || !d->ib->isBuffer || !d->ib->buffer || (d->indexSize!=2u && d->indexSize!=4u)))return FALSE;
     if(!ensureBufferGpu(d,d->vs->ir3Words,d->vs->ir3Bytes,J250_RENDER_BIND_SHADER_BINARY,&d->vs->gpuAlloc,FALSE))IR3_REJECT();
     if(!ensureBufferGpu(d,d->ps->ir3Words,d->ps->ir3Bytes,J250_RENDER_BIND_SHADER_BINARY,&d->ps->gpuAlloc,FALSE))IR3_REJECT();
     const uint32_t *vsCbs[J250_VM_CB]={0}, *fsCbs[J250_VM_CB]={0};
     uint32_t vsCbCnt[J250_VM_CB]={0}, fsCbCnt[J250_VM_CB]={0};
-    for(UINT c=0;c<J250_VM_CB;c++){
-        if(d->constant[0][c]&&d->constant[0][c]->buffer){
-            vsCbs[c]=(const uint32_t*)(d->constant[0][c]->buffer+d->constantFirst[0][c]*16u);
-            vsCbCnt[c]=d->constantCount[0][c]?d->constantCount[0][c]:d->constant[0][c]->byteCount/16u;
-        }
-        if(d->constant[1][c]&&d->constant[1][c]->buffer){
-            fsCbs[c]=(const uint32_t*)(d->constant[1][c]->buffer+d->constantFirst[1][c]*16u);
-            fsCbCnt[c]=d->constantCount[1][c]?d->constantCount[1][c]:d->constant[1][c]->byteCount/16u;
-        }
+    for(UINT c=0;c<J250_VM_CB;c++)for(UINT stage=0;stage<2;stage++){
+        Texture *buf=d->constant[stage][c];
+        UINT row=d->constantFirst[stage][c];
+        if(!buf||!buf->buffer||row>=buf->byteCount/16u)continue;
+        UINT leftRows=buf->byteCount/16u-row,rows=d->constantCount[stage][c];
+        (stage?fsCbs:vsCbs)[c]=(const uint32_t*)(buf->buffer+16u*row);
+        (stage?fsCbCnt:vsCbCnt)[c]=rows<leftRows?rows:leftRows;
     }
     UINT vsConstVec4s=j250_ir3_pack_constants_multi(&d->vs->ir3Bin,vsCbs,vsCbCnt,J250_VM_CB,d->vsConstDwords,128u);
     UINT fsConstVec4s=j250_ir3_pack_constants_multi(&d->ps->ir3Bin,fsCbs,fsCbCnt,J250_VM_CB,d->fsConstDwords,128u);
@@ -1030,6 +1033,12 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
     struct j250_render_command *attrCmds=d->attrCmds;
     memset(attrCmds,0,sizeof(d->attrCmds));
     UINT attrCount=0u,vbIdx0=0u;
+    BOOL gathered=d->vs->program.gather;
+    if(gathered){
+        if(count>96||!d->cb->pfnDeallocateCb||nalloc>=J250_RENDER_MAX_ALLOCATION_LIST)IR3_REJECT();
+        if(!ensureBufferGpu(d,d->gathered,sizeof(d->gathered),J250_RENDER_BIND_VERTEX_BUFFER,&d->vs->gatheredAlloc,TRUE))IR3_REJECT();
+        vbIdx0=nalloc;allocs[nalloc++]=d->vs->gatheredAlloc;
+    }
     for(UINT r=0;r<J250_IA_REGS && attrCount<J250_A3XX_MAX_VTX_ATTRS;r++){
         /* Mesa 24.3 tgsi_to_nir maps IN[r] to VERT_ATTRIB_GENERIC0+r.
          * Only emit live fetches: extra lanes disagree with VFD_TOTALATTRTOVS. */
@@ -1043,6 +1052,13 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
             }
         }
         if(!wmask)continue;
+        if(gathered){
+            UINT *word=attrCmds[attrCount++].word;
+            word[0]=J250_RENDER_CUSTOM_ATTR;word[1]=J250_RENDER_COMMAND_BYTES;
+            word[2]=vbIdx0;word[3]=16u*r;word[4]=sizeof(d->gathered[0]);
+            word[5]=j250_ia[J250_IA_FLOAT4].vfd|(regid<<8)|(wmask<<16)|(16u<<20);
+            continue;
+        }
         if(!(d->layout->mask&(1u<<r)))IR3_REJECT();
         const J250InputElement *el=&d->layout->element[r];
         if(!j250_input_size(el->format))IR3_REJECT();
@@ -1375,7 +1391,7 @@ static BOOL constantsForDraw(Device *d,J250Constants cb[2][J250_VM_CB])
 }
 static UINT vertexInputs(const Shader *s)
 {
-    if(s->programmable){UINT m=0;for(UINT r=0;r<J250_VM_IO;r++)if(s->program.inputs[r])m|=1u<<r;return m;}
+    if(s->programmable){UINT m=0;for(UINT r=0;r<J250_VM_IO;r++)if(s->program.inputs[r])m|=1u<<r;return m&~(s->program.vertex_id|s->program.instance_id);}
     return s->textured?7u:3u;
 }
 static UINT inputCapacity(Device *d,UINT instances,UINT first)
@@ -1699,6 +1715,44 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
     d->ir3Reject=0;
 #endif
     if(scheduled&&d->vs->ir3Ready&&d->ps->ir3Ready&&(!d->blend||d->blend->mode<=3u)){
+        if(d->vs->program.gather){
+            /* Expand only indexed-constant shaders. Preserve restart, winding
+             * and per-instance addressing. IR3 still handles raster and PS. */
+            for(UINT instance=0;instance<instances;instance++){
+                J250TriangleStream it=stream;
+                UINT order[3],used=0;
+                int next;
+                while((next=j250_next_triangle(&it,order))>0){
+                    for(UINT j=0;j<3;j++){
+                        float in[J250_VM_IO][4]={{0}};
+                        for(UINT r=0;r<J250_VM_IO;r++)if(d->vs->program.inputs[r]){
+                            if((d->vs->program.vertex_id|d->vs->program.instance_id)&(1u<<r)){
+                                UINT id=(d->vs->program.vertex_id&(1u<<r))?order[j]:instance;
+                                for(UINT lane=0;lane<4;lane++)in[r][lane]=j250_float(id);
+                                continue;
+                            }
+                            if(!d->layout){fail(d,E_INVALIDARG);return;}
+                            const J250InputElement *el=&d->layout->element[r];
+                            Texture *vb=d->vb[el->slot];
+                            J250InputBuffer b={vb->buffer,vb->byteCount,d->stride[el->slot],d->vertexOffset[el->slot]};
+                            if(!j250_input_fetch(&b,el,order[j],instance,first,in[r])){fail(d,E_INVALIDARG);return;}
+                        }
+                        if(j250_execute_regs(&d->vs->program,in,nativeCB[0],d->gathered[used++],NULL,NULL,J250_VM_IO)!=J250_VM_OK){
+                            fail(d,E_NOTIMPL);return;
+                        }
+                    }
+                    if(used==96){
+                        if(!submitCustomIr3Draw(d,t,input,used,0,0,FALSE,FALSE,1,0,left,top,right,bottom,NULL,TRUE)){fail(d,E_NOTIMPL);return;}
+                        used=0;
+                    }
+                }
+                if(next<0||(used&&!submitCustomIr3Draw(d,t,input,used,0,0,FALSE,FALSE,1,0,left,top,right,bottom,NULL,TRUE))){
+                    fail(d,E_INVALIDARG);return;
+                }
+            }
+            t->history=t->cleared=0;
+            return;
+        }
 #ifdef J250_WP81
         /* Rejoin adjacent ranges from the same DrawIndexed when they
          * touch the same blocks. Keep the original primitive order, packet

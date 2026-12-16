@@ -65,7 +65,7 @@ struct J250_WDDM_BACKEND {
     struct j250_a3xx_gmem_draw ExtraTile[J250_EXTRA_DRAWS];
 };
 #ifdef J250_WP81_TIMING
-_Static_assert(0x500+sizeof(struct jp_page)<=J250_DISPLAY_HANDOFF_BYTES,"profile exceeds handoff");
+_Static_assert(0x500+sizeof(struct jp_page)<=0xfe8 && 0xfe8+24<=J250_DISPLAY_HANDOFF_BYTES,"profile exceeds handoff");
 static void jp_charge(struct jp_state *p,uint32_t now)
 {
     if(p->depth){
@@ -1693,6 +1693,10 @@ NTSTATUS J250WddmBackendCreate(J250_DEVICE *display,const CM_RESOURCE_LIST *reso
     RtlZeroMemory(&paging,sizeof(paging));paging.Context=b;paging.Ready=Ready;paging.Enter=PagingEnter;paging.Leave=PagingLeave;
     J250BootValue(L"BackendStep",7);
     status=J250RenderKmdCreateAdapter(&display->Dxgk,&paging,&b->Adapter);
+#if defined(J250_WP81_RENDER) && defined(J250_WP81_TIMING)
+    if(NT_SUCCESS(status)&&display->Handoff)
+        J250RenderTrackPressure(b->Adapter,(volatile ULONG *)((volatile UCHAR *)display->Handoff+0xfe8));
+#endif
     if(!NT_SUCCESS(status))goto fail;
     J250BootValue(L"BackendStep",8);
     status=StartWorker(b);

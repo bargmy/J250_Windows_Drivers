@@ -43,6 +43,9 @@ struct J250_RENDER_KMD_ADAPTER {
     DXGKRNL_INTERFACE Dxgk;
     J250_KMD_PAGING_OPS Paging;
     struct j250_resource_manager *Manager;
+#ifdef J250_WP81_RENDER
+    volatile ULONG *Pressure;
+#endif
     struct j250_render_scheduler *Scheduler;
     LIST_ENTRY Devices, Contexts, Allocations;
     ULONG NextIdentifier;
@@ -138,8 +141,23 @@ static VOID lock_adapter(J250_RENDER_KMD_ADAPTER *a)
 {
     (void)KeWaitForSingleObject(&a->Mutex, Executive, KernelMode, FALSE, NULL);
 }
+#ifdef J250_WP81_RENDER
+VOID J250RenderTrackPressure(J250_RENDER_KMD_ADAPTER *a,volatile ULONG *p)
+{
+    for(ULONG i=0;i<6;i++)p[i]=0;
+    a->Pressure=p;
+}
+#endif
 static VOID unlock_adapter(J250_RENDER_KMD_ADAPTER *a)
 {
+#ifdef J250_WP81_RENDER
+    volatile ULONG *p=a->Pressure;
+    if(p){
+        p[0]=a->Manager->live_count;p[1]=a->Manager->live_pages;
+        if(p[0]>p[2])p[2]=p[0];
+        if(p[1]>p[3])p[3]=p[1];
+    }
+#endif
     (void)KeReleaseMutex(&a->Mutex, FALSE);
 }
 static J250_KMD_ALLOCATION *find_allocation(J250_RENDER_KMD_ADAPTER *a, HANDLE handle)
@@ -248,6 +266,9 @@ NTSTATUS J250RenderKmdCreateAdapter(const DXGKRNL_INTERFACE *dxgk,
         ExFreePoolWithTag(a, OBJECT_TAG); return STATUS_INSUFFICIENT_RESOURCES;
     }
     (void)j250_rm_init(a->Manager, J250_VM_BYTES, 4096u);
+#ifdef J250_WP81_RENDER
+    a->Manager->external_placement=1;
+#endif
     (void)j250_sched_init(a->Scheduler, a->Manager);
     KeInitializeMutex(&a->Mutex, 0u);
     KeInitializeSpinLock(&a->RenderLock);InitializeListHead(&a->RenderQueue);
@@ -410,11 +431,11 @@ NTSTATUS J250RenderSelectPrimary(J250_RENDER_KMD_ADAPTER *a,CONST DXGKARG_SETVID
 NTSTATUS APIENTRY J250RenderCreateAllocation(CONST HANDLE handle, DXGKARG_CREATEALLOCATION *args)
 {
     J250_RENDER_KMD_ADAPTER *a = handle;
-    J250_KMD_ALLOCATION *made[J250_RENDER_MAX_RESOURCES];
+    J250_KMD_ALLOCATION *made[J250_RENDER_MAX_ALLOCATION_BATCH];
     ULONG i, count = 0u;
     NTSTATUS status = STATUS_SUCCESS;
     if (!adapter_valid(a) || !args || !args->NumAllocations ||
-        args->NumAllocations > J250_RENDER_MAX_RESOURCES || !args->pAllocationInfo ||
+        args->NumAllocations > J250_RENDER_MAX_ALLOCATION_BATCH || !args->pAllocationInfo ||
         (args->Flags.Value & ~1u) || args->hResource || args->PrivateDriverDataSize)
         return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(made, sizeof(made)); lock_adapter(a);
@@ -477,6 +498,12 @@ NTSTATUS APIENTRY J250RenderCreateAllocation(CONST HANDLE handle, DXGKARG_CREATE
     }
     args->hResource=NULL; unlock_adapter(a); return STATUS_SUCCESS;
 fail:
+#ifdef J250_WP81_RENDER
+    if(a->Pressure&&status==STATUS_INSUFFICIENT_RESOURCES){
+        a->Pressure[4]++;
+        a->Pressure[5]=a->Manager->live_count;
+    }
+#endif
     for(i=0;i<count;++i) {
         (void)j250_rm_destroy(a->Manager,CORE_OWNER,made[i]->CoreHandle);
         ExFreePoolWithTag(made[i],OBJECT_TAG);
@@ -511,11 +538,11 @@ NTSTATUS APIENTRY J250RenderOpenAllocation(CONST HANDLE handle, CONST DXGKARG_OP
 {
     J250_KMD_DEVICE *d=handle;
     J250_RENDER_KMD_ADAPTER *a;
-    J250_KMD_OPEN *made[J250_RENDER_MAX_RESOURCES];
+    J250_KMD_OPEN *made[J250_RENDER_MAX_ALLOCATION_BATCH];
     ULONG i,count=0u;
     NTSTATUS status=STATUS_SUCCESS;
     if(!d||d->Magic!=DEVICE_MAGIC||!adapter_valid(d->Adapter)||!args||
-       !args->NumAllocations||args->NumAllocations>J250_RENDER_MAX_RESOURCES||
+       !args->NumAllocations||args->NumAllocations>J250_RENDER_MAX_ALLOCATION_BATCH||
        !args->pOpenAllocation||(args->Flags.Value&~3u)||args->PrivateDriverSize)
         return STATUS_INVALID_PARAMETER;
     a=d->Adapter;RtlZeroMemory(made,sizeof(made));lock_adapter(a);

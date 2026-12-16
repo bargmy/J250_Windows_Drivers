@@ -241,6 +241,29 @@ static inline int j250_sm4_to_tgsi(const J250Program *p, char *out, size_t capac
     if (!p || (p->stage != 1u && p->stage != 2u)) return 0;
 
     j250_tgsi_put(&w, p->stage == 1u ? "VERT\n" : "FRAG\n");
+    /* A3xx push constants cannot address the 250-row D2D arrays. The
+     * bounded vertex gather supplies clip-space position and varyings. */
+    if(p->gather){
+        if(p->stage!=1u||p->sampled)return 0;
+        for(uint32_t r=0;r<J250_VM_IO;r++)if(p->outputs[r]){
+            j250_tgsi_put(&w,"DCL IN[");j250_tgsi_uint(&w,r);
+            j250_tgsi_put(&w,"]\nDCL OUT[");j250_tgsi_uint(&w,r);
+            if(r==p->position_reg)j250_tgsi_put(&w,"], POSITION\n");
+            else{
+                j250_tgsi_put(&w,"], GENERIC[");j250_tgsi_uint(&w,r-(r>p->position_reg));
+                j250_tgsi_put(&w,"]\n");
+            }
+        }
+        for(uint32_t r=0;r<J250_VM_IO;r++)if(p->outputs[r]){
+            j250_tgsi_put(&w,"  MOV OUT[");j250_tgsi_uint(&w,r);
+            j250_tgsi_put(&w,"], IN[");j250_tgsi_uint(&w,r);j250_tgsi_put(&w,"]\n");
+        }
+        j250_tgsi_put(&w,"  END\n");
+        if(!w.data||w.overflow||w.length>=w.capacity)return 0;
+        w.data[w.length]=0;
+        if(out_len)*out_len=w.length;
+        return 1;
+    }
 
     /* Scan max temp index and collect unique immediate vectors */
     for (uint32_t i = 0; i < p->count; ++i) {
@@ -251,6 +274,7 @@ static inline int j250_sm4_to_tgsi(const J250Program *p, char *out, size_t capac
         for (uint32_t k = 0; k < total; ++k) {
             uint32_t idx = (j250_tex_op(ins->op) && k >= 2u) ? (k + 1u) : k;
             if (idx >= 6u) continue;
+            if(ins->a[idx].mod==4u)need_scratch=3;
             if (ins->a[idx].type == 0u && (ins->a[idx].mask || idx >= dcnt)) {
                 if (!has_temp || ins->a[idx].index > max_temp) max_temp = ins->a[idx].index;
                 has_temp = 1u;
@@ -260,7 +284,7 @@ static inline int j250_sm4_to_tgsi(const J250Program *p, char *out, size_t capac
             }
         }
         if ((ins->op == 31u && !ins->nonzero) || ins->op == 70u || ins->op == 71u || ins->op == 72u || ins->op == 74u) {
-            need_scratch = 1u;
+            if(!need_scratch)need_scratch = 1u;
         }
         if (ins->op == 31u && !ins->nonzero && !has_zero_imm) {
             uint32_t z[4] = { 0u, 0u, 0u, 0u };
@@ -269,7 +293,7 @@ static inline int j250_sm4_to_tgsi(const J250Program *p, char *out, size_t capac
         }
     }
     uint32_t scratch_temp = has_temp ? (max_temp + 1u) : 0u;
-    if (need_scratch) { max_temp = scratch_temp; has_temp = 1u; }
+    if (need_scratch) { max_temp = scratch_temp+need_scratch-1u; has_temp = 1u; }
 
     for (uint32_t i = 0; i < J250_VM_IO; ++i) {
         if (p->inputs[i]) {
@@ -481,6 +505,12 @@ static inline int j250_sm4_to_tgsi(const J250Program *p, char *out, size_t capac
         }
         const char *opname = j250_sm4_op_to_tgsi(ins->op);
         if (!opname) return 0;
+        for(uint32_t s=0;s<ins->sources;s++)if(ins->a[s+1].mod==4u){
+            j250_tgsi_put(&w,"  INEG TEMP[");j250_tgsi_uint(&w,scratch_temp+s);
+            j250_tgsi_put(&w,"], ");
+            if(!j250_tgsi_emit_operand(&w,&ins->a[s+1],&imms,0))return 0;
+            j250_tgsi_put(&w,"\n");
+        }
         j250_tgsi_put(&w, "  ");
         j250_tgsi_put(&w, opname);
         if (ins->sat) j250_tgsi_put(&w, "_SAT");
@@ -488,7 +518,9 @@ static inline int j250_sm4_to_tgsi(const J250Program *p, char *out, size_t capac
         if (!j250_tgsi_emit_operand(&w, &ins->a[0], &imms, 1)) return 0;
         for (uint32_t s = 0; s < ins->sources; ++s) {
             j250_tgsi_put(&w, ", ");
-            if (!j250_tgsi_emit_operand(&w, &ins->a[1u + s], &imms, 0)) return 0;
+            if(ins->a[s+1].mod==4u){
+                j250_tgsi_put(&w,"TEMP[");j250_tgsi_uint(&w,scratch_temp+s);j250_tgsi_put(&w,"]");
+            }else if (!j250_tgsi_emit_operand(&w, &ins->a[1u + s], &imms, 0)) return 0;
         }
         j250_tgsi_put(&w, "\n");
     }

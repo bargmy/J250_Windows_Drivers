@@ -214,6 +214,22 @@ static void test_slots_and_generation(void)
     manager.resource[1].references = UINT32_MAX;
     CHECK(j250_rm_acquire(&manager, 1u, a) == J250_RENDER_EXHAUSTED);
     manager.resource[1].references = 0u;
+    /* VidMm may page one of these out. Each must still fit individually. */
+    fixture(4096u);
+    manager.external_placement=1;
+    a=buffer(1u,4096u,3u);
+    handles[0]=buffer(1u,4096u,3u);
+    OK(j250_rm_lookup(&manager,1u,a,&r));
+    CHECK(r->segment_offset==UINT32_MAX && manager.live_pages==2);
+    desc[9]=4097;
+    encode(data,desc,16u);
+    CHECK(j250_rm_create(&manager,1u,data,64u,&i)==J250_RENDER_NO_MEMORY);
+    OK(j250_rm_acquire(&manager,1u,a));
+    OK(j250_rm_destroy(&manager,1u,a));
+    CHECK(manager.live_pages==2);
+    OK(j250_rm_release(&manager,a));
+    OK(j250_rm_destroy(&manager,1u,handles[0]));
+    CHECK(!manager.live_pages&&!manager.live_count);
 }
 
 static void test_batch_and_lifetimes(void)

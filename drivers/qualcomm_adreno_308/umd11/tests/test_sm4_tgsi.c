@@ -46,6 +46,17 @@ static void test_vs_lowering(void)
 
     /* Overflow rejection */
     assert(j250_sm4_to_tgsi(&p, buf, 16u, &len) == 0);
+    p.gather=1;
+    p.outputs[5]=15;
+    assert(j250_sm4_to_tgsi(&p,buf,sizeof(buf),&len));
+    assert(strstr(buf,"DCL OUT[5], GENERIC[4]")&&strstr(buf,"MOV OUT[5], IN[5]"));
+    assert(!strstr(buf,"CONST["));
+    assert(!j250_sm4_to_tgsi(&p,buf,16,&len));
+    p.gather=0;
+    p.ins[0].op=30;
+    p.ins[0].a[1].mod=4;
+    assert(j250_sm4_to_tgsi(&p,buf,sizeof(buf),&len));
+    assert(strstr(buf,"INEG TEMP[0], IN[0]")&&strstr(buf,"UADD OUT[0].x, TEMP[0]"));
 }
 
 static void test_ps_lowering(void)
