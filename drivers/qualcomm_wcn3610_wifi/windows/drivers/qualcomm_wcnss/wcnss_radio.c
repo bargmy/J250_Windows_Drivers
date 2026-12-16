@@ -38,7 +38,7 @@ struct wcnss_radio {
     int initialized,consumed,mac_started,self_created,self_configured,bss_created,associated;
     int poisoned,busy,ignore_cancel,stopping,disconnect_pending,link_prepared,clean_stop;
     uint16_t disconnect_reason;
-    int last_error;
+    int last_error,first_set;
 };
 _Static_assert(WCNSS_RADIO_DMA_BYTES==WCNSS_DMA_BYTES,"DMA allocation size");
 static uint16_t le16(const uint8_t *p){return (uint16_t)p[0]|(uint16_t)((uint16_t)p[1]<<8);}
@@ -69,8 +69,21 @@ static void record(struct wcnss_radio *r,unsigned stage,int result)
     r->report[246] = r->dma.error_status;
     r->ops.barrier(r->ops.context);
 }
+static uint64_t now(struct wcnss_radio *r);
+/* Keep the first failure beyond the OID ring and miniport trace.
+ * The connection OID rewrites words 240..243 on every retry. */
+static void first_failure(struct wcnss_radio *r,unsigned expected,const uint8_t *p,size_t n,int status)
+{
+    if(r->first_set||!r->consumed)return;
+    r->first_set=1;
+    r->report[1017]=(p&&n>=2?le16(p):0xffffu)|(expected<<16);
+    r->report[1018]=(uint32_t)n|((p&&n>=4?(uint32_t)le16(p+2):0xffffu)<<16);
+    r->report[1019]=((uint32_t)(status&0xffff))|(r->last_request<<16);
+    r->report[1020]=(uint32_t)now(r);
+}
 static int poison(struct wcnss_radio *r,int status)
 {
+    first_failure(r,0xffffu,0,0,status);
     r->poisoned=1;r->last_error=status;record(r,99,status);return status;
 }
 static uint64_t now(struct wcnss_radio *r){return r->ops.now_ms(r->ops.context);}
@@ -124,6 +137,12 @@ static int indication(struct wcnss_radio *r,const uint8_t *p,size_t n)
     }
     case 129:return n==28?1:-1; /* BT coexistence status */
     case 130:return n==16?1:-1; /* OTA TX status; DMA completion is separate */
+    /* LOST_LINK_PARAMETERS_IND carries statistics, not a command reply.
+       Actual link loss is signalled separately by missed beacon/delete STA. */
+    case 312:
+        if(n!=36)return -1;
+        ++r->report[932];
+        return 1;
     case 112:return (n==12||n==15)?1:-1; /* firmware RSSI threshold versions */
     case 50:
         if(n!=9)return -1;
@@ -148,6 +167,7 @@ static int preflight(struct wcnss_radio *r)
         if(rc==SMD_AGAIN)return RADIO_OK;
         if(rc!=SMD_OK||indication(r,r->reply,r->reply_bytes)!=1) {
             if(rc==SMD_OK && r->reply_bytes>=2)r->last_reply=le16(r->reply);
+            if(rc==SMD_OK)first_failure(r,0xfffeu,r->reply,r->reply_bytes,RADIO_RESET_REQUIRED);
             return poison(r,RADIO_RESET_REQUIRED);
         }
     }
@@ -183,6 +203,7 @@ static int exchange(struct wcnss_radio *r,size_t bytes)
                 }
                 if(indication(r,r->reply,r->reply_bytes)!=1) {
                     r->last_reply=le16(r->reply);
+                    first_failure(r,expected,r->reply,r->reply_bytes,RADIO_RESET_REQUIRED);
                     return poison(r,RADIO_RESET_REQUIRED);
                 }
             } else if(rc!=SMD_AGAIN)return poison(r,RADIO_IO);
@@ -683,6 +704,35 @@ done:
     wcnss_prima_wipe(r->reply,sizeof(r->reply));
     r->busy=0;record(r,40,rc);return rc;
 }
+/* Count only protocol classes on the worker; no addresses or payloads. */
+static void traffic(struct wcnss_radio *r,const uint8_t *p,size_t n,unsigned base)
+{
+    unsigned kind=0;
+    if(n>=32&&p[24]==0xaa&&p[25]==0xaa) {
+        unsigned type=(unsigned)p[30]*256+p[31];
+        if(type==0x888e)kind=1;
+        else if(type==0x806)kind=2;
+        else if(type==0x86dd)kind=3;
+        else if(type==0x800) {
+            kind=4;
+            if(n>=60&&p[32]==0x45&&p[41]==17&&p[52]==0&&p[54]==0&&
+               ((p[53]==67&&p[55]==68)||(p[53]==68&&p[55]==67)))kind=5;
+        }
+    }
+    ++r->report[base+kind];
+    /* DHCP message type only, after fixed BOOTP header and magic cookie. */
+    if(kind==5&&base==906&&n>=303&&le32(p+296)==0x63538263u) {
+        for(size_t i=300;i<n;) {
+            unsigned tag=p[i++];
+            if(tag==255||i==n)break;
+            if(!tag)continue;
+            unsigned len=p[i++];
+            if(len>n-i)break;
+            if(tag==53&&len==1&&p[i]<=8){++r->report[933+p[i]];if(p[i]==2)r->report[1023]=(uint32_t)now(r);else if(p[i]==5)r->report[1021]=(uint32_t)now(r);break;}
+            i+=len;
+        }
+    }
+}
 int wcnss_radio_send(struct wcnss_radio *r,const uint8_t *frame,size_t bytes,
                      uintptr_t token,int no_encrypt)
 {
@@ -714,7 +764,7 @@ int wcnss_radio_send(struct wcnss_radio *r,const uint8_t *frame,size_t bytes,
     fields.route=is_eapol?5:25;
     if(!wcnss_prima_tx_bd(bd,sizeof(bd),r->profile,&fields))return RADIO_BAD;
     int rc=wcnss_dma_send(&r->dma,0,bd,frame,bytes,token);
-    if(!rc){increment(&r->transmitted);r->last_tx_ms=now(r);}
+    if(!rc){traffic(r,frame,bytes,900);increment(&r->transmitted);r->last_tx_ms=now(r);}
     return rc==0?RADIO_OK:rc==1?RADIO_NO_SPACE:RADIO_IO;
 }
 static void dma_receive(void *context,const uint8_t *buffer,size_t bytes,
@@ -785,15 +835,27 @@ static void dma_receive(void *context,const uint8_t *buffer,size_t bytes,
      * configSta response signatures. configBss signatures are TX contexts;
      * using them here could admit stale frames after a firmware STA reuse. */
     if(metadata.address2_index!=r->bss.station_index||
-       metadata.dpu_signature!=((frame[4]&1)?r->self.group_signature:r->self.signature))goto drop;
+        metadata.dpu_signature!=((frame[4]&1)?r->self.group_signature:r->self.signature)){
+        ++r->report[924];goto drop;
+    }
     int decrypted=0;
     if(r->station.profile.auth==RADIO_AUTH_RSNA_PSK) {
         if(fc&0x4000u) {
-            if(wcnss_security_accept(&r->security,&metadata,frame,length)!=WCNSS_SECURITY_OK)goto drop;
+            int verdict=wcnss_security_accept(&r->security,&metadata,frame,length);
+            if(verdict!=WCNSS_SECURITY_OK){
+                if(verdict<0&&verdict>=-6)
+                    ++r->report[912+6*(frame[4]&1)-verdict-1];
+                if(metadata.no_encrypt)++r->report[926];
+                if(!metadata.packet_number)++r->report[927];
+                if(fc&0x0800u)++r->report[928];
+                if(metadata.multicast!=(frame[4]&1))++r->report[929];
+                ++r->report[925];goto drop;
+            }
             decrypted=1;
         } else if(!eapol(frame,length,24))goto drop;
     } else if(fc&0x4000u)goto drop;
     increment(&r->received);
+    traffic(r,frame,length,906);
     r->ops.receive(r->ops.context,frame,length,channel,metadata.rssi,metadata.legacy_rate,decrypted);return;
 drop:
     increment(&r->dropped);

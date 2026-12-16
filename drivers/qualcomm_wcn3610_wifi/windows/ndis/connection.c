@@ -99,6 +99,7 @@ void JwRunConnect(JW_ADAPTER *a)
     ULONGLONG deadline=JwNowMs(a)+8500;
     int rc;
     a->Report[238] = 0;
+    a->Report[1021] = a->Report[1022] = a->Report[1023] = 0;
     a->Report[239] = RADIO_PENDING;
     a->ConnectPending=FALSE;a->ConnectActive=TRUE;
     RtlZeroMemory(&start,sizeof(start));
@@ -163,6 +164,7 @@ void JwRunConnect(JW_ADAPTER *a)
     else if(a->Association.status_code&&a->Association.status_code!=0xffff)status=DOT11_ASSOC_STATUS_ASSOCIATION_RESPONSE|a->Association.status_code;
     else if(rc==RADIO_TIMEOUT)status=DOT11_ASSOC_STATUS_UNREACHABLE;
     else status=DOT11_ASSOC_STATUS_FAILURE;
+    if(status==DOT11_ASSOC_STATUS_SUCCESS)a->Report[1022]=(ULONG)JwNowMs(a);
     AssociationComplete(a,status);
     if(status!=DOT11_ASSOC_STATUS_SUCCESS&&status!=DOT11_ASSOC_STATUS_CANCELLED)
         status=DOT11_CONNECTION_STATUS_CANDIDATE_LIST_EXHAUSTED;

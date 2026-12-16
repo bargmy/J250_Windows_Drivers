@@ -135,7 +135,8 @@ def build(args, wdk, out, private):
     objects = []
     for source in sources:
         obj = out / (source.stem+".obj")
-        run([args.clang, *flags, "-c", source, "-o", obj])
+        extra = ["-Os"] if source.stem in ("miniport", "oids") else []
+        run([args.clang, *flags, *extra, "-c", source, "-o", obj])
         objects.append(obj)
         print("Compiled", source.relative_to(ROOT), flush=True)
     analysis = {"performed": False}

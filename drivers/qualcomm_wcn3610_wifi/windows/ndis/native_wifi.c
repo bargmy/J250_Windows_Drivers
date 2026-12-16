@@ -114,6 +114,8 @@ void JwDisassociate(JW_ADAPTER *a, DOT11_ASSOC_STATUS reason)
 {
     DOT11_DISASSOCIATION_PARAMETERS p;
     if (!a->Connected) return;
+    a->Report[930] = reason;
+    ++a->Report[931];
     RtlZeroMemory(&p, sizeof(p));
     JwHeader(&p.Header, NDIS_OBJECT_TYPE_DEFAULT, DOT11_DISASSOCIATION_PARAMETERS_REVISION_1, sizeof(p));
     RtlCopyMemory(p.MacAddr, a->Bssid, 6); p.uReason = reason;

@@ -641,7 +641,13 @@ static void test_cancellation_and_timeout(void)
 }
 static void test_stale_malformed_and_peer_loss(void)
 {
-    struct machine *m=start(0);simple_reply(m,45,12);
+    struct machine *m=start(0);simple_reply(m,312,36);
+    assert(scan_channel(m,1000)==RADIO_OK&&!m->report[REPORT_SLOT+10]);
+    stop_and_destroy(m);
+    m=start(0);simple_reply(m,312,35);
+    assert(scan_channel(m,1000)==RADIO_RESET_REQUIRED&&!m->commands[4]);
+    stop_and_destroy(m);
+    m=start(0);simple_reply(m,45,12);
     assert(scan_channel(m,1000)==RADIO_RESET_REQUIRED&&!m->commands[4]);
     assert(m->report[REPORT_SLOT+10]);stop_and_destroy(m);
     m=start(0);m->reject_request=4;

@@ -4,6 +4,26 @@
 
 NDIS_HANDLE JwDriverHandle;
 
+/* Board-reserved diagnostics at the end of the handoff page, beyond config.
+ * The NDIS wrapper can reject the PDO before MiniportInitializeEx runs. */
+static PDRIVER_ADD_DEVICE JwNdisAdd;
+static void JwProgress(ULONG slot, ULONG status)
+{
+    PHYSICAL_ADDRESS address;
+    address.QuadPart = 0xD9000000u;
+    volatile ULONG *p = MmMapIoSpace(address, 4096, MmNonCached);
+    if (p) {
+        p[1008 + slot] = status;
+        MmUnmapIoSpace((PVOID)p, 4096);
+    }
+}
+static NTSTATUS JwTraceAdd(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
+{
+    NTSTATUS status = JwNdisAdd(driver, pdo);
+    JwProgress(1, status);
+    return status;
+}
+
 void JwHeader(NDIS_OBJECT_HEADER *h, UCHAR type, UCHAR revision, USHORT size)
 { h->Type = type; h->Revision = revision; h->Size = size; }
 BOOLEAN JwRange(ULONG total, ULONG offset, ULONG length)
@@ -257,6 +277,7 @@ static void JwCleanup(JW_ADAPTER *a)
 
 void JwFatalRadio(JW_ADAPTER *a, NDIS_STATUS status)
 {
+    a->Report[1013] = status;
     InterlockedExchange(&a->RadioFailed, 1);
     if (a->RadioStarted) {
         a->Stopping = TRUE;
@@ -313,6 +334,26 @@ static void JwWorker(PVOID context)
                     a->Report[237] = status;
                 }
             }
+            /* The single worker owns this ring. Never record request data. */
+            /* Diagnostic: keep only DOT11 control requests (connect, disconnect,
+             * reset, keys, MIB sets) and skip scans/queries so the 16-entry ring still
+             * covers a whole connect-to-disconnect sequence. Word 2 is the
+             * completion time in ms (low 32 bits) instead of the buffer length. */
+            {
+                ULONG oid = request->DATA.QUERY_INFORMATION.Oid;
+                if (request->RequestType != NdisRequestQueryInformation &&
+                    request->RequestType != NdisRequestQueryStatistics &&
+                    oid != OID_DOT11_SCAN_REQUEST && oid != OID_GEN_CURRENT_PACKET_FILTER && oid != 0x0E010179u &&
+                    ((oid >= 0x0D010300u && oid <= 0x0D0103FFu) || (oid >= 0x0E010100u && oid <= 0x0E0101FFu))) {
+                    ULONG seq = a->Report[1014];
+                    ULONG offset = 944 + (seq & 15u) * 4;
+                    a->Report[offset] = request->RequestType;
+                    a->Report[offset+1] = oid;
+                    a->Report[offset+2] = (ULONG)JwNowMs(a);
+                    a->Report[offset+3] = status;
+                    a->Report[1014] = seq + 1;
+                }
+            }
             NdisMOidRequestComplete(a->Miniport, request, status);
         }
         if (a->Halting || a->Shutdown) break;
@@ -325,6 +366,7 @@ static void JwWorker(PVOID context)
         if (a->RadioStarted && !a->RadioFailed && !a->Shutdown) {
             int rc = wcnss_radio_poll(a->Radio);
             if (rc < 0 && rc != RADIO_CANCELLED) {
+                a->Report[1015] = (ULONG)rc;
                 JwFatalRadio(a, NDIS_STATUS_HARD_ERRORS);
             }
         }
@@ -364,6 +406,7 @@ NDIS_STATUS JwInitialize(NDIS_HANDLE handle, NDIS_HANDLE driverContext,
     OBJECT_ATTRIBUTES threadAttributes;
     NTSTATUS ntstatus;
     const char *stage = "allocate";
+    JwProgress(2, 1);
     UNREFERENCED_PARAMETER(driverContext);
     DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_INFO_LEVEL, "J250fWifi: initialize 243\n");
     a = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*a), JW_TAG);
@@ -382,9 +425,14 @@ NDIS_STATUS JwInitialize(NDIS_HANDLE handle, NDIS_HANDLE driverContext,
     status = NdisMSetMiniportAttributes(handle, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&registration);
     if (status != NDIS_STATUS_SUCCESS) goto fail;
     stage = "unique NetworkAddress";
+    JwProgress(2, 2);
     status = JwReadMac(a); if (status != NDIS_STATUS_SUCCESS) goto fail;
     stage = "ACPI resources/common DMA buffer";
+    JwProgress(2, 3);
     status = JwResources(a, parameters->AllocatedResources); if (status != NDIS_STATUS_SUCCESS) goto fail;
+    /* Before the first OID, publish WP initialization progress in the
+     * last-OID fields. No addresses, SSIDs or key material are recorded. */
+    a->Report[233] = 0x57490001u;
     stage = "backend allocation";
     a->Radio = ExAllocatePoolWithTag(NonPagedPoolNx, wcnss_radio_size(), JW_TAG);
     if (!a->Radio) { status = NDIS_STATUS_RESOURCES; goto fail; }
@@ -403,11 +451,13 @@ NDIS_STATUS JwInitialize(NDIS_HANDLE handle, NDIS_HANDLE driverContext,
     memory.cpu = a->DmaCpu; memory.bytes = WCNSS_RADIO_DMA_BYTES;
     memory.device_address = a->DmaLogical.QuadPart;
     stage = "revision-7 firmware handoff";
+    a->Report[233] = 0x57490002u;
     status = JwRadioStatus(wcnss_radio_initialize(a->Radio, wcnss_radio_size(),
         &a->Services, &memory, (volatile uint32_t *)a->Report, 4096, a->Mac));
     if (status != NDIS_STATUS_SUCCESS) goto fail;
     a->RadioInitialized = TRUE;
     stage = "NDIS receive buffers";
+    a->Report[233] = 0x57490003u;
     JwResetMib(a);
     RtlZeroMemory(&pool, sizeof(pool));
     JwHeader(&pool.Header, NDIS_OBJECT_TYPE_DEFAULT, NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1, sizeof(pool));
@@ -420,19 +470,28 @@ NDIS_STATUS JwInitialize(NDIS_HANDLE handle, NDIS_HANDLE driverContext,
     if (!a->ReceiveNbl) { status = NDIS_STATUS_RESOURCES; goto fail; }
     a->ReceiveNbl->SourceHandle = handle;
     stage = "firmware MAC start";
+    a->Report[233] = 0x57490004u;
     status = JwRadioStatus(wcnss_radio_start(a->Radio));
     if (status != NDIS_STATUS_SUCCESS) goto fail;
     a->RadioStarted = TRUE;
     stage = "native Wi-Fi attributes";
+    a->Report[233] = 0x57490005u;
     status = JwSetAttributes(a); if (status != NDIS_STATUS_SUCCESS) goto fail;
     stage = "PASSIVE worker";
+    a->Report[233] = 0x57490006u;
     InitializeObjectAttributes(&threadAttributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     ntstatus = PsCreateSystemThread(&a->WorkerHandle, THREAD_ALL_ACCESS, &threadAttributes,
         NULL, NULL, JwWorker, a);
     if (!NT_SUCCESS(ntstatus)) { status = NDIS_STATUS_RESOURCES; goto fail; }
+    a->Report[233] = 0x57490007u;
     DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_INFO_LEVEL, "J250fWifi: initialization complete\n");
     return NDIS_STATUS_SUCCESS;
 fail:
+    JwProgress(3, status);
+    if (a->Report) {
+        a->Report[234] = a->Report[233];
+        a->Report[235] = status;
+    }
     DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
         "J250fWifi: initialization failed at %s: %08lx\n", stage, status);
     if (a->RadioInitialized) {
@@ -447,7 +506,7 @@ fail:
 void JwHalt(NDIS_HANDLE context, NDIS_HALT_ACTION action)
 {
     JW_ADAPTER *a = context;
-    UNREFERENCED_PARAMETER(action);
+    a->Report[1012] = action + 1;
     InterlockedExchange(&a->Halting, 1);
     InterlockedExchange(&a->CancelOperation, 1);
     KeSetEvent(&a->WorkEvent, IO_NO_INCREMENT, FALSE);
@@ -471,8 +530,10 @@ NDIS_STATUS JwPause(NDIS_HANDLE context, PNDIS_MINIPORT_PAUSE_PARAMETERS paramet
 NDIS_STATUS JwRestart(NDIS_HANDLE context, PNDIS_MINIPORT_RESTART_PARAMETERS parameters)
 {
     JW_ADAPTER *a = context;
+    ++a->Report[1016];
     UNREFERENCED_PARAMETER(parameters);
     if (a->Shutdown || a->Halting || a->RadioFailed) return NDIS_STATUS_HARD_ERRORS;
+    if (a->Report[233] == 0x57490007u) a->Report[233] = 0x57490008u;
     InterlockedExchange(&a->CancelOperation, 0);
     InterlockedExchange(&a->Paused, 0);
     KeSetEvent(&a->WorkEvent, IO_NO_INCREMENT, FALSE);
@@ -513,5 +574,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING registryPath)
     c.SendNetBufferListsHandler = JwSendNetBufferLists; c.CancelSendHandler = JwCancelSend;
     c.ReturnNetBufferListsHandler = JwReturnNetBufferLists;
     c.DevicePnPEventNotifyHandler = JwPnpEvent; c.ShutdownHandlerEx = JwShutdown;
-    return NdisMRegisterMiniportDriver(object, registryPath, NULL, &c, &JwDriverHandle);
+    NDIS_STATUS status = NdisMRegisterMiniportDriver(object, registryPath, NULL, &c, &JwDriverHandle);
+    for (ULONG i = 2; i <= 12; ++i) JwProgress(i, 0);
+    JwProgress(0, 0x57495033);
+    JwProgress(1, STATUS_PENDING);
+    if (status == NDIS_STATUS_SUCCESS && object->DriverExtension->AddDevice) {
+        JwNdisAdd = object->DriverExtension->AddDevice;
+        object->DriverExtension->AddDevice = JwTraceAdd;
+    }
+    return status;
 }
