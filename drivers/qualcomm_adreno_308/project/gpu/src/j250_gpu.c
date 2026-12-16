@@ -196,6 +196,7 @@ int j250_gpu_quiesce(struct j250_gpu *g, uint32_t timeout_us)
         if((ack&VBIF_CLIENTS)==VBIF_CLIENTS && (me&ME_HALT)) {
             barrier(g);
             g->dma_quiesced=1; g->submitted=0; g->state=J250_GPU_QUIESCED;
+            g->inflight=0;g->inflight_fence[0]=0;g->inflight_fence[1]=0;
             g->last_error=J250_GPU_OK;
             return J250_GPU_OK;
         }
@@ -339,6 +340,45 @@ int j250_gpu_build_fill(const struct j250_gpu *g,const struct j250_gpu_fill *f,
     return build_job(g,&c,1,f->color_bgrx,0xff000000u,words,capacity,written);
 }
 
+/* Fence-only completion. A timestamp written after the last draw of a
+ * submission proves the command processor consumed everything before it, so
+ * the CPU may safely rebuild vertices and ring space used by that submission
+ * without waiting for the whole device to fall idle. */
+static int wait_fence(struct j250_gpu *g,uint32_t fence,uint32_t timeout_us)
+{
+    uint64_t start=g->io.now_us(g->io.context); uint32_t attempts=timeout_us/5u+64u;
+    if(!fence)return J250_GPU_OK;
+    do {
+        if(has_fault(g)) return fail(g,J250_GPU_HW_FAULT);
+        uint32_t seen=*g->config.fence_cpu;
+        if(seen&&(int32_t)(seen-fence)>=0){
+            if((int32_t)(seen-g->completed_fence)>0)g->completed_fence=seen;
+            return J250_GPU_OK;
+        }
+        if(g->io.now_us(g->io.context)-start>=timeout_us){
+            if(attempts==1u)break;
+            attempts=2u;
+            continue;
+        }
+        g->io.delay_us(g->io.context,5);
+    } while(--attempts);
+    return fail(g,J250_GPU_TIMEOUT);
+}
+
+/* Retire the oldest in-flight submission so its ring space and vertex bank can
+ * be reused. Returns without waiting when nothing is outstanding. */
+static int drain_oldest(struct j250_gpu *g,uint32_t timeout_us)
+{
+    int result;
+    if(!g->inflight)return J250_GPU_OK;
+    result=wait_fence(g,g->inflight_fence[0],timeout_us);
+    if(result)return result;
+    if(g->inflight>1u)g->inflight_fence[0]=g->inflight_fence[1];
+    g->inflight_fence[g->inflight-1u]=0;
+    --g->inflight;
+    return J250_GPU_OK;
+}
+
 static int wait_complete(struct j250_gpu *g,uint32_t fence,uint32_t timeout_us)
 {
     uint64_t start=g->io.now_us(g->io.context); uint32_t attempts=timeout_us/5u+64u;
@@ -381,15 +421,35 @@ static int wait_complete(struct j250_gpu *g,uint32_t fence,uint32_t timeout_us)
     return fail(g,J250_GPU_TIMEOUT);
 }
 
-static int kick(struct j250_gpu *g,const uint32_t *cmd,size_t count)
+static int kick(struct j250_gpu *g,const uint32_t *cmd,size_t count,uint32_t timeout_us)
 {
     uint32_t rptr,at,i,fence; size_t needed=count+10u;
     JP_SCOPE(ring,g->profile,JP_RING);
     if(needed>=g->config.ring_dwords-2u) return J250_GPU_RING_FULL;
     if(has_fault(g)) return fail(g,J250_GPU_HW_FAULT);
     rptr=rd(g,RB_RPTR);
-    if(rptr!=g->write_pointer || rptr>=g->config.ring_dwords)
-        return fail(g,J250_GPU_HW_FAULT);
+    if(rptr>=g->config.ring_dwords) return fail(g,J250_GPU_HW_FAULT);
+    if(g->inflight>=J250_GPU_INFLIGHT){
+        int result=drain_oldest(g,timeout_us);
+        if(result)return result;
+        rptr=rd(g,RB_RPTR);
+        if(rptr>=g->config.ring_dwords) return fail(g,J250_GPU_HW_FAULT);
+    }
+    if(!g->inflight){
+        if(rptr!=g->write_pointer) return fail(g,J250_GPU_HW_FAULT);
+    }else{
+        /* Space is only known from RPTR while older submissions are still in
+         * the ring. Retire them oldest-first until this batch fits. */
+        for(;;){
+            size_t used=(size_t)((g->write_pointer+g->config.ring_dwords-rptr)&(g->config.ring_dwords-1u));
+            if(g->config.ring_dwords-2u>=used&&g->config.ring_dwords-2u-used>=needed)break;
+            int result=drain_oldest(g,timeout_us);
+            if(result)return result;
+            rptr=rd(g,RB_RPTR);
+            if(rptr>=g->config.ring_dwords) return fail(g,J250_GPU_HW_FAULT);
+            if(!g->inflight&&rptr!=g->write_pointer) return fail(g,J250_GPU_HW_FAULT);
+        }
+    }
     at=g->write_pointer;
     if((size_t)at+needed>g->config.ring_dwords-2u) {
         uint32_t tail=g->config.ring_dwords-at;
@@ -409,23 +469,27 @@ static int kick(struct j250_gpu *g,const uint32_t *cmd,size_t count)
     g->config.ring_cpu[at++]=p3(P_EVENT,3);g->config.ring_cpu[at++]=4; /* CACHE_FLUSH_TS, no IRQ */
     g->config.ring_cpu[at++]=g->config.fence_gpu;g->config.ring_cpu[at++]=fence;
     g->config.ring_cpu[at++]=p3(P_IDLE,1);g->config.ring_cpu[at++]=0;
-    *g->config.fence_cpu=0;
+    if(!g->inflight)*g->config.fence_cpu=0;
     /* Mark unsafe BEFORE the doorbell; an immediate hardware completion cannot
      * race our state transition. Zero fence also prevents stale/wrapped hits. */
     g->state=J250_GPU_BUSY;g->submitted=1;g->dma_quiesced=0;g->write_pointer=at;
+    if(g->inflight<J250_GPU_INFLIGHT)g->inflight_fence[g->inflight++]=fence;
     barrier(g);wr(g,RB_WPTR,at);barrier(g);
     return J250_GPU_OK;
 }
 
 static int retire(struct j250_gpu *g,uint32_t timeout_us)
 {
+    int result;
     JP_SCOPE(wait,g->profile,JP_FENCE);
-    return wait_complete(g,g->next_fence,timeout_us);
+    result=wait_complete(g,g->next_fence,timeout_us);
+    if(!result){g->inflight=0;g->inflight_fence[0]=0;g->inflight_fence[1]=0;}
+    return result;
 }
 
 static int submit(struct j250_gpu *g,const uint32_t *cmd,size_t count,uint32_t timeout_us)
 {
-    int result=kick(g,cmd,count);
+    int result=kick(g,cmd,count,timeout_us);
     return result?result:retire(g,timeout_us);
 }
 
@@ -569,6 +633,14 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
             wr(g,CLOCK_CTL,0);
         }
 #endif
+        /* A reused corner bank may still be fetched by the submission two
+         * batches back. Retire that one submission, not the device. */
+        if(!queued&&g->inflight>=J250_GPU_INFLIGHT){
+            elapsed=g->io.now_us(g->io.context)-start;
+            if(elapsed>=timeout_us)return fail(g,J250_GPU_TIMEOUT);
+            result=drain_oldest(g,tile_wait(timeout_us-(uint32_t)elapsed));
+            if(result)return result;
+        }
         /* Separate immutable corner buffers until the entire batch retires. */
         uint32_t slot=(bank+queued)*J250_A3XX_GMEM_VERTEX_WORDS;
 #ifdef J250_TEST_CONTIGUOUS_TILES
@@ -597,19 +669,14 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
             staged+=10;
             continue;
         }
-        /* Only CPU staging overlaps GPU execution. The ring, fence and
-         * previous vertex bank stay untouched until RPTR + fence + idle. */
+        /* CPU staging overlaps GPU execution. Only the corner-bank reuse wait
+         * above and the final retire rendezvous with the command processor. */
         for(;;){
             elapsed=g->io.now_us(g->io.context)-start;
-            if(g->submitted){
-                result=retire(g,elapsed<deadline?(uint32_t)(deadline-elapsed):1u);
-                if(result)return result;
-#ifdef J250_WP81_TIMING
-                if(g->profile)for(unsigned i=0;i<4;i++)
-                    g->profile->tile_cycles[i]+=rd(g,ctr[i])-before[i];
+#if defined(J250_TEST_CONTIGUOUS_TILES) && defined(J250_WP81_TIMING)
+            if(g->profile)for(unsigned i=0;i<4;i++)
+                g->profile->tile_cycles[i]+=rd(g,ctr[i])-before[i];
 #endif
-                elapsed=g->io.now_us(g->io.context)-start;
-            }
             if(elapsed>=timeout_us)return fail(g,J250_GPU_TIMEOUT);
             if(!staged)break;
             barrier(g);
@@ -620,7 +687,7 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
             for(unsigned i=0;i<4;i++)before[i]=rd(g,ctr[i]);
 #endif
             deadline=elapsed+tile_wait(timeout_us-(uint32_t)elapsed);
-            result=kick(g,g->raster_staging,staged);
+            result=kick(g,g->raster_staging,staged,deadline-elapsed);
             if(result)return result;
             queued=0;staged=0;
 #ifdef J250_TEST_CONTIGUOUS_TILES
@@ -628,6 +695,14 @@ static int raster_gmem_submit(struct j250_gpu *g,const struct j250_a3xx_textured
             if(remaining)break;
 #endif
         }
+    }
+    /* Results are visible to the CPU only after the final submission retires;
+     * earlier batches overlapped the CPU build of their successors. */
+    if(g->inflight){
+        elapsed=g->io.now_us(g->io.context)-start;
+        if(elapsed>=timeout_us)return fail(g,J250_GPU_TIMEOUT);
+        result=retire(g,tile_wait(timeout_us-(uint32_t)elapsed));
+        if(result)return result;
     }
     return J250_GPU_OK;
 }
@@ -692,8 +767,7 @@ static int raster_submit(struct j250_gpu *g,const struct j250_gpu_raster *r,
         else result=j250_a3xx_build_draw(d,g->raster_staging,
                                          J250_GPU_RASTER_STAGING_DWORDS,&count);
         if(result!=J250_A3XX_RASTER_OK)return J250_GPU_INVALID;
-    }
-    /* Only the generated internal programs enter shader storage. The caller
+    }    /* Only the generated internal programs enter shader storage. The caller
      * supplies vertex data, never shader words or command packets. */
     copy_program(g->config.shader_cpu+0x1000u/4u,vs,vs_bytes/4u);
     copy_program(g->config.shader_cpu+0x1100u/4u,fs,fs_bytes/4u);
@@ -746,6 +820,23 @@ static int save_window(struct j250_a3xx_gmem_draw *tile)
     return d->clip<=1&&tile->window_left<=tile->window_right&&tile->window_top<=tile->window_bottom&&
            tile->window_right<d->width&&tile->window_bottom<d->height;
 }
+#if defined(J250_TEST_DIRECT_BLEND) && defined(J250_WP81_RENDER)
+/* One validated scene rendered straight to memory: a single submission for
+ * the whole surface, no GMEM tile passes and no drain between tiles. */
+static int direct_scene(struct j250_gpu *g,struct j250_a3xx_textured_draw *scene,
+                        int textured,uint32_t timeout_us)
+{
+    size_t count=0;int result;
+    JP_SCOPE(direct,g->profile,JP_DIRECT);
+    if(textured)result=j250_a3xx_build_textured_draw(scene,g->raster_staging,
+                                                     J250_GPU_RASTER_STAGING_DWORDS,&count);
+    else result=j250_a3xx_build_draw(&scene->draw,g->raster_staging,
+                                     J250_GPU_RASTER_STAGING_DWORDS,&count);
+    if(result!=J250_A3XX_RASTER_OK)return J250_GPU_INVALID;
+    barrier(g);
+    return submit(g,g->raster_staging,count,timeout_us);
+}
+#endif
 int j250_gpu_custom_pair(struct j250_gpu *g,const struct j250_a3xx_textured_draw *full,
                          int textured,struct j250_a3xx_gmem_draw *next,uint32_t timeout_us)
 {
@@ -777,7 +868,32 @@ int j250_gpu_custom_pair(struct j250_gpu *g,const struct j250_a3xx_textured_draw
             b->clip=1;b->left=d->left;b->top=d->top;b->right=d->right;b->bottom=d->bottom;
         }
     }
+#ifdef J250_TEST_DIRECT_BLEND
+    /* Scenes that shared one GMEM pass now render as ordered direct draws on
+     * the same target: each covers the whole surface in a single submission
+     * instead of one pipeline drain per 192x160 tile. Each scene keeps its
+     * own saved window (the union was only needed to share the tile grid). */
+    if(next && d->blend){
+        struct j250_a3xx_gmem_draw *p;
+        struct j250_a3xx_draw *sd;
+        sd=&g->raster_tile.scene.draw;
+        sd->clip=1;sd->left=g->raster_tile.window_left;sd->top=g->raster_tile.window_top;
+        sd->right=g->raster_tile.window_right;sd->bottom=g->raster_tile.window_bottom;
+        result=direct_scene(g,&g->raster_tile.scene,textured,timeout_us);
+        if(result)return result;
+        for(p=next;p;p=p->second){
+            sd=&p->scene.draw;
+            sd->clip=1;sd->left=p->window_left;sd->top=p->window_top;
+            sd->right=p->window_right;sd->bottom=p->window_bottom;
+            result=direct_scene(g,&p->scene,p->textured,timeout_us);
+            if(result)return result;
+        }
+        return J250_GPU_OK;
+    }
+    if(!d->blend || !next){
+#else
     if(!d->blend){
+#endif
         JP_SCOPE(direct,g->profile,JP_DIRECT);
         if(textured)result=j250_a3xx_build_textured_draw(local,g->raster_staging,
                                                          J250_GPU_RASTER_STAGING_DWORDS,&count);
@@ -853,6 +969,7 @@ int j250_gpu_start(struct j250_gpu *g,const struct j250_gpu_ops *ops,
     copy_program(g->config.shader_cpu+512,j250_shader_fill32,COUNT(j250_shader_fill32));
     copy_program(g->config.shader_cpu+768,j250_shader_fill24,COUNT(j250_shader_fill24));
     *g->config.fence_cpu=0;g->write_pointer=0;g->next_fence=0;g->completed_fence=0;
+    g->inflight=0;g->inflight_fence[0]=0;g->inflight_fence[1]=0;
     wr(g,RB_CNTL,0x0800000c);wr(g,RB_BASE,g->config.ring_gpu);wr(g,RB_WPTR,0);
     barrier(g);
     /* A lost/ignored reset must be detected while all bus masters are still

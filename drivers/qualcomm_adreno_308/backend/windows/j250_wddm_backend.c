@@ -116,9 +116,9 @@ static void jp_publish(J250_WDDM_BACKEND *b)
     p->frame.draws=b->Display->NativeDrawSuccess;
     out->seq=p->frame.id*2-1;
     J250MemoryBarrier();
-    out->magic=0x3650464a;out->hz=hz.LowPart;out->frames=p->frame.id;
+    out->magic=0x3950464a;out->hz=hz.LowPart;out->frames=p->frame.id;
     for(unsigned i=0;i<JP_COUNT;i++)out->stats[i]=p->stats[i];
-    out->ring[p->frame.id%9]=p->frame;
+    out->ring[p->frame.id%6u]=p->frame;
     out->triples=p->triples;
     for(unsigned i=0;i<4;i++)out->tile_cycles[i]=p->tile_cycles[i];
     for(unsigned i=0;i<6;i++)out->eligibility[i]=p->eligibility[i];
@@ -433,6 +433,7 @@ static void PaceFlip(J250_WDDM_BACKEND *b)
     J250_DEVICE *d=b->Display;
     const volatile ULONG *regs=d->Timing;
     if(!regs||KeGetCurrentIrql()!=PASSIVE_LEVEL||!(regs[0]&1u))return;
+    JP_SCOPE(pace,&b->profile,JP_PACE);
     ULONG start=KeQueryInterruptTime(),line=regs[0xb0/4],initial=line;
     for(unsigned tries=0;tries<8&&line<976u;tries++){
         if(line>=720u&&line<938u)break;
@@ -1013,6 +1014,9 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
     if(work->ExtraCount<2)JP_RUN(&b->profile,JP_SPAN,span=TargetSpan(b,work->Job,
         work->ExtraCount?work->ExtraJob[0]:NULL));
     if(span)spanToken=work->Job->command[0].word[2];
+#ifdef J250_WP81_TIMING
+    jp_start(&b->profile,JP_FLUSHLOOP);
+#endif
     for(i=0;i<b->BindingCount;++i){
         J250_PAGE_PIN *pin=FindPin(b,b->Bindings[i].CoreHandle,0U);
         /* Copy destinations and writable bindings cannot promise immutability. */
@@ -1033,6 +1037,9 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
         if(part&&part!=span)IoFreeMdl(part);
         if(isShader)pin->ShaderFlushed=TRUE;
     }
+#ifdef J250_WP81_TIMING
+    jp_stop(&b->profile);
+#endif
     J250MemoryBarrier();
     CHARGE(CacheTicks);
     {
@@ -1053,6 +1060,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
         if(!extras&&target!=b->PrimaryToken&&job->command[0].word[0]==J250_RENDER_CUSTOM_STATE){
             ULONG scenes=0;
             BOOLEAN open=FALSE;
+            JP_SCOPE(scan,&b->profile,JP_SCAN);
             for(i=0;i<job->command_count;i++){
                 const uint32_t *w=job->command[i].word;
                 if(w[0]==J250_RENDER_CUSTOM_STATE){
@@ -1087,8 +1095,8 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                 while(i+n<work->Job->command_count&&c[n].word[0]==c->word[0]&&
                       c[n].word[15]==c->word[15]&&c[n].word[11]==c->word[11]&&c[n].word[14]==c->word[14]&&
                       c[n].word[2]==c->word[2])++n;
-                status=J250ScheduledDraw(b->Display,Binding(b,c->word[2]),
-                    c->word[0]==J250_RENDER_TEXTURE_VERTEX?Binding(b,c->word[11]):NULL,c,n);
+                JP_RUN(&b->profile,JP_LEGACY,status=J250ScheduledDraw(b->Display,Binding(b,c->word[2]),
+                    c->word[0]==J250_RENDER_TEXTURE_VERTEX?Binding(b,c->word[11]):NULL,c,n));
                 i+=n-1;
             }else if(c->word[0]==J250_RENDER_CUSTOM_STATE){
                 RtlZeroMemory(custom_textures,sizeof(custom_textures));
@@ -1128,6 +1136,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
             }else if(c->word[0]==J250_RENDER_CUSTOM_DRAW){
                 if(!custom_state){status=STATUS_INVALID_PARAMETER;break;}
                 {
+                    JP_SCOPE(tilebody,&b->profile,JP_TILEBODY);
                     const J250_KMD_ALLOCATION_SNAPSHOT *dst=Binding(b,custom_state[2]);
                     const J250_KMD_ALLOCATION_SNAPSHOT *dep=custom_state[3]?Binding(b,custom_state[3]):NULL;
                     const J250_KMD_ALLOCATION_SNAPSHOT *vsb=Binding(b,custom_state[4]);

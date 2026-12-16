@@ -19,11 +19,16 @@
 #define J250_ENABLE_RASTER_SMOKE 0
 #endif
 #ifdef J250_TEST_CONTIGUOUS_TILES
-#define J250_GPU_TILE_BATCH 4u
+/* Two tiles per submission leaves room for two submissions in the ring at
+ * once, so the CPU builds the next batch while the GPU drains the previous
+ * one instead of rendezvousing with the command processor every batch. */
+#define J250_GPU_TILE_BATCH 2u
+#define J250_GPU_INFLIGHT 2u
 /* Keep the worst-case stream below half a ring including fence and wrap. */
 #define J250_GPU_RASTER_STAGING_DWORDS 4072u
 #else
 #define J250_GPU_TILE_BATCH 1u
+#define J250_GPU_INFLIGHT 1u
 /* One tile can contain up to three ordered scenes. This is separate
  * from the number of tiles queued per submission. */
 #define J250_GPU_RASTER_STAGING_DWORDS 3840u
@@ -86,6 +91,10 @@ struct j250_gpu {
     /* READY+submitted0 means exact fence/RPTR/idle completion. dma_quiesced
      * specifically means hardware ME and all VBIF clients remain halted. */
     uint32_t submitted, dma_quiesced, irq_status, platform_status, rbbm_status;
+    /* FIFO of the fences of up to J250_GPU_INFLIGHT submissions the command
+     * processor may still be consuming. Empty means fully drained. */
+    uint32_t inflight_fence[J250_GPU_INFLIGHT];
+    uint32_t inflight;
     int last_error;
 #if J250_ENABLE_RASTER_SMOKE
     /* Serialized kernel-owned PM4 staging. Keep tile packets out of the small

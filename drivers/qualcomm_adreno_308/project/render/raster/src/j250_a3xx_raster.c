@@ -6,6 +6,17 @@
 #include "j250_a3xx_raster.h"
 #include <stdbool.h>
 
+/* EXPERIMENT: blended draws normally go through the GMEM tile path, which
+ * needs one full pipeline drain per 192x160 tile because 128 KiB GMEM holds
+ * exactly one. Direct (GMEM bypass) mode programs the same blend state and
+ * lets the raster unit read the destination from memory instead, so a whole
+ * draw renders in a single submission. */
+#ifdef J250_TEST_DIRECT_BLEND
+#define J250_DIRECT_BLEND_OK 1
+#else
+#define J250_DIRECT_BLEND_OK 0
+#endif
+
 /* Used only by unused generated field helpers. Dynamic FP is not used here. */
 static inline uint32_t fui(float value)
 { union { float f; uint32_t u; } v; v.f=value; return v.u; }
@@ -103,7 +114,7 @@ static int validate(const struct j250_a3xx_draw *d,const struct j250_a3xx_textur
     uint32_t i,j,addresses[32],sizes[32],count=0;uint64_t pixels,vertices;
     const struct a3xx_fmt_info *tfi=NULL,*texfi=NULL;
     uint32_t mrt_n;
-    if(!d || d->blend>3u || (!gmem && d->blend && d->blend!=3u) || d->cull>6u || (d->cull&3u)==3u || d->clip>1u ||
+    if(!d || d->blend>3u || (!gmem && d->blend && d->blend!=3u && !J250_DIRECT_BLEND_OK) || d->cull>6u || (d->cull&3u)==3u || d->clip>1u ||
        (d->clip&&(d->left>d->right||d->top>d->bottom||d->right>=d->width||d->bottom>=d->height))||
         d->chip_id!=0x03000620u || !d->region_count ||
        d->region_count>J250_A3XX_RASTER_MAX_REGIONS ||
@@ -119,7 +130,7 @@ static int validate(const struct j250_a3xx_draw *d,const struct j250_a3xx_textur
        d->vtx_attr_count>J250_A3XX_MAX_VTX_ATTRS)return J250_A3XX_RASTER_INVALID;
     tfi=fmt_info(d->color_layout);
     if(!tfi || !tfi->rb_capable || d->pitch<d->width*tfi->bpp)return J250_A3XX_RASTER_INVALID;
-    if(!gmem && d->blend==3u && d->general_blend.enable)return J250_A3XX_RASTER_INVALID;
+    if(!gmem && d->blend==3u && d->general_blend.enable && !J250_DIRECT_BLEND_OK)return J250_A3XX_RASTER_INVALID;
     if(d->blend==3u) {
         const struct j250_a3xx_blend_desc *b=&d->general_blend;
         if(b->enable>1u || !valid_blend_factor(b->rgb_src) || !valid_blend_factor(b->rgb_dst) ||

@@ -1097,14 +1097,14 @@ NTSTATUS J250ScheduledDraw(J250_DEVICE *d,const J250_KMD_ALLOCATION_SNAPSHOT *t,
     clock=GpuRead(g,0x40U);
     if(clock==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
     GpuWrite(g,0x40U,0);
-    result=src?j250_gpu_raster_texture(&g->Core,&draw,&tex,J250_GPU_TIMEOUT_US):
-               j250_gpu_raster_triangle(&g->Core,&draw,J250_GPU_TIMEOUT_US);
-    halt=j250_gpu_quiesce(&g->Core,J250_GPU_TIMEOUT_US);
+    if(src)JP_RUN(g->Core.profile,JP_DRAW,result=j250_gpu_raster_texture(&g->Core,&draw,&tex,J250_GPU_TIMEOUT_US));
+    else JP_RUN(g->Core.profile,JP_DRAW,result=j250_gpu_raster_triangle(&g->Core,&draw,J250_GPU_TIMEOUT_US));
+    JP_RUN(g->Core.profile,JP_RESET,halt=j250_gpu_quiesce(&g->Core,J250_GPU_TIMEOUT_US));
     if(halt!=J250_GPU_OK)return CoreStatus(halt);
     GpuWrite(g,0x40U,clock);
     if(result!=J250_GPU_OK)return CoreStatus(result);
     if(g->Core.platform_status||g->Core.irq_status||d->SystemDisplay)return STATUS_DEVICE_HARDWARE_ERROR;
-    result=j250_gpu_restart(&g->Core,J250_GPU_TIMEOUT_US);
+    JP_RUN(g->Core.profile,JP_RESET,result=j250_gpu_restart(&g->Core,J250_GPU_TIMEOUT_US));
     if(result==J250_GPU_OK){++g->DrawSerial;g->DrawWord=n;g->DrawFence=g->DrawSerial;}
     return CoreStatus(result);
 }
