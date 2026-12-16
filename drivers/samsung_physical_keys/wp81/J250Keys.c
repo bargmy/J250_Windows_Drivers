@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <wdm.h>
+#include <acpiioct.h>
 #include "armddk.h"
 #include "hidport.h"
 #include "J250fButtonState.h"
@@ -102,6 +103,31 @@ static BOOLEAN ReportKeys(PKEYS_EXT ext, UCHAR id, UCHAR state)
     return TRUE;
 }
 
+/* The KEYS ACPI node owns the mailbox notification methods. Only this
+ * passive worker evaluates them; CPU1 alone touches the controller until
+ * it publishes UFN1 after stopping the endpoints. */
+static BOOLEAN UsbMethod(PKEYS_EXT ext, ULONG name)
+{
+    ACPI_EVAL_INPUT_BUFFER in = {0};
+    ACPI_EVAL_OUTPUT_BUFFER out = {0};
+    IO_STATUS_BLOCK ios;
+    KEVENT event;
+    in.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
+    in.MethodNameAsUlong = name;
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    PIRP irp = IoBuildDeviceIoControlRequest(IOCTL_ACPI_EVAL_METHOD,
+        ext->LowerDevice, &in, sizeof(in), &out, sizeof(out), FALSE, &event, &ios);
+    if (!irp) return FALSE;
+    NTSTATUS st = IoCallDriver(ext->LowerDevice, irp);
+    if (st == STATUS_PENDING) {
+        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+        st = ios.Status;
+    }
+    return NT_SUCCESS(st) && out.Signature == ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE &&
+        out.Count == 1 && out.Argument[0].Type == ACPI_METHOD_ARGUMENT_INTEGER &&
+        out.Argument[0].Argument == 0x31464E55;
+}
+
 static VOID NTAPI PollKeys(PVOID context)
 {
     PKEYS_EXT ext = context;
@@ -116,10 +142,21 @@ static VOID NTAPI PollKeys(PVOID context)
     if (page) {
         page[6] = 0x4b455953;
         page[7] = page[8] = page[9] = 0;
+        if (page[64] == 0x314E4F4D && UsbMethod(ext, 0x4B484355)) // UCHK
+            page[64] = 0x314D5241;
     }
     BOOLEAN armed = FALSE;
+    ULONG attempts = 0;
     while (KeWaitForSingleObject(&ext->StopEvent, Executive, KernelMode,
                                  FALSE, &delay) == STATUS_TIMEOUT) {
+        if (page && page[64] == 0x314E4655 && attempts < 3) {
+            ++attempts;
+            /* Leave a visible disconnect before Windows enables the pullup. */
+            LARGE_INTEGER detach;
+            detach.QuadPart = -1000000LL;
+            KeDelayExecutionThread(KernelMode, FALSE, &detach);
+            if (UsbMethod(ext, 0x304F4755)) page[64] = 0x314E4957; // UGO0
+        }
         ULONG word = *ext->Mailbox;
         if ((word & 0xFFFF0000U) != J250F_BUTTON_VALID)
             continue;
@@ -149,6 +186,7 @@ static VOID NTAPI PollKeys(PVOID context)
         }
         if (page) page[9] = reported;
     }
+    if (page && page[64] == 0x314D5241) page[64] = 0x314E4F4D;
     if (page) MmUnmapIoSpace((PVOID)page, 4096);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
