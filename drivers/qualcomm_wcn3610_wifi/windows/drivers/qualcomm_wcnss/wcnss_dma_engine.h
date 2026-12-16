@@ -27,7 +27,7 @@ struct wcnss_dma_engine {
     uintptr_t token[2][WCNSS_DMA_SLOTS];
     uint8_t occupied[2][WCNSS_DMA_SLOTS];
     int initialized,owned,started,quiescent,failed;
-    uint32_t dropped_rx, error_mask, error_channel, error_status;
+    uint32_t dropped_rx, error_mask, error_channel, error_status, stop_state;
 };
 /* No MMIO writes. The OS must supply one coherent common buffer. */
 int wcnss_dma_initialize(struct wcnss_dma_engine *,const struct wcnss_dma_ops *,

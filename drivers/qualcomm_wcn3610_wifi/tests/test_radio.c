@@ -480,7 +480,8 @@ static void test_open_and_restart(void)
     assert(m->commands[6]==3&&m->commands[8]==3&&m->commands[10]==1);
     assert(wcnss_radio_flush_bss(m->radio)==RADIO_OK);
     connect_ap(m);
-    assert(wcnss_radio_flush_bss(m->radio)==RADIO_NOT_READY);
+    assert(wcnss_radio_flush_bss(m->radio)==RADIO_OK);
+    assert(wcnss_radio_bss(m->radio)->count==1&&find_ap(m)->info.ies==find_ap(m)->ies);
     uint8_t p[48];size_t n=data_frame(p,1,0,0,0);
     assert(wcnss_radio_send(m->radio,p,n,17,1)==RADIO_OK);
     assert(m->completed==0); /* accepted DMA work is reclaimed only by poll */
@@ -776,6 +777,25 @@ static void test_handoff_and_emergency_stop(void)
     assert(wcnss_radio_stop(m->radio)==RADIO_OK&&wcnss_radio_dma_quiescent(m->radio));
     assert(m->now-begin<=2000&&wcnss_radio_restart(m->radio)==RADIO_RESET_REQUIRED);destroy(m);
 }
+static void test_ap_power_loss(void)
+{
+    struct machine *m=start(0);connect_ap(m);
+    for(unsigned i=0;i<3;i++){
+        m->now+=100;beacon(m,6);
+        assert(wcnss_radio_poll(m->radio)==RADIO_OK&&!m->disconnected);
+    }
+    m->now+=5500;
+    rx_data(m,0,0,0,0,0,1,0);
+    m->now+=5500;beacon(m,11);
+    assert(wcnss_radio_poll(m->radio)==RADIO_OK&&!m->disconnected);
+    m->now+=501;
+    assert(wcnss_radio_poll(m->radio)==RADIO_OK&&m->disconnected==1&&m->disconnect_reason==4);
+    assert(!wcnss_radio_bss(m->radio)->count);
+    assert(wcnss_radio_poll(m->radio)==RADIO_OK&&m->disconnected==1);
+    assert(scan_channel(m,2000)==RADIO_OK);
+    struct wcnss_radio_association a;assert(join_ap(m,&a)==RADIO_OK);
+    stop_and_destroy(m);
+}
 static void test_idle(void)
 {
     struct machine *m=start(0);connect_ap(m);
@@ -795,6 +815,7 @@ static void test_idle(void)
 int main(void)
 {
     test_idle();
+    test_ap_power_loss();
     test_open_and_restart();
     test_ccmp_keys_and_replay();
     test_receive_context_binding();

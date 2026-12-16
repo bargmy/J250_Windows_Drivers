@@ -198,17 +198,20 @@ int wcnss_dma_stop(struct wcnss_dma_engine *e,uint32_t timeout_ms)
     if(!e->owned)return e->quiescent?0:-1;
     if(!timeout_ms||timeout_ms>2000)timeout_ms=2000;
     e->started=0;
+    e->stop_state=0;
     reg_write(e,INTERRUPT_MASK,0);reg_write(e,STOP,CHANNELS);barrier(e);
     uint64_t start=e->ops.now_ms(e->ops.context);
     /* Iteration cap also protects against a broken/nonadvancing clock. */
     for(unsigned n=0;n<=timeout_ms;++n) {
         if(inactive(e,CHANNELS)) {
+            e->stop_state|=1u<<24;
             uint32_t csr=reg_read(e,CSR);
             if(csr==UINT32_MAX)break;
             reg_write(e,CSR,csr&~1u);barrier(e);
             csr=reg_read(e,CSR);
             if(csr==UINT32_MAX||(csr&1u)||!inactive(e,CHANNELS))break;
             barrier(e);e->quiescent=1;e->owned=0;e->failed=1;
+            e->stop_state|=1u<<25;
             for(unsigned i=0;i<2;++i)for(unsigned s=0;s<WCNSS_DMA_SLOTS;++s)
                 if(e->occupied[i][s]) {
                     uintptr_t token=e->token[i][s];
@@ -216,6 +219,25 @@ int wcnss_dma_stop(struct wcnss_dma_engine *e,uint32_t timeout_ms)
                     e->ops.complete(e->ops.context,token,-1);
                 }
             return 0;
+        }
+        /* Idle RX channels can remain enabled after the shared STOP.
+         * Request STOP at each still-active owned channel as well. Never
+         * release mappings until both status sources and CSR agree. */
+        if(n==2){
+            uint32_t enabled=reg_read(e,CHANNEL_ENABLED);
+            if(enabled==UINT32_MAX)break;
+            e->stop_state=enabled&CHANNELS;
+            for(unsigned i=0;i<4;i++){
+                unsigned ch=channels[i],base=channel_base(ch);
+                uint32_t status=reg_read(e,base+4),ctrl=reg_read(e,base);
+                if(status==UINT32_MAX||ctrl==UINT32_MAX)continue;
+                if(status&1u)e->stop_state|=1u<<(8+ch);
+                if((status&1u)||(enabled&(1u<<ch))){
+                    reg_write(e,base,(ctrl&~1u)|(1u<<16));
+                    e->stop_state|=1u<<(16+ch);
+                }
+            }
+            barrier(e);
         }
         uint64_t now=e->ops.now_ms(e->ops.context);
         if(now<start||now-start>=timeout_ms||e->ops.delay_ms(e->ops.context,1))break;

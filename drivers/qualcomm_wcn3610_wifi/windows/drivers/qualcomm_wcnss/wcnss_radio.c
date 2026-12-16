@@ -32,7 +32,8 @@ struct wcnss_radio {
     uint8_t receive_snapshot[WCNSS_DMA_STRIDE];
     uint8_t receive_frame[WCNSS_RADIO_MAX_FRAME];
     size_t reply_bytes;
-    uint64_t deadline,last_clock,last_tx_ms;
+    uint64_t deadline,last_clock,last_tx_ms,last_peer_ms;
+    unsigned peer_beacons;
     uint32_t avoided_channels,commands,received,transmitted,dropped,budget_ticks;
     uint32_t last_request,last_reply,firmware_status,scan_mask,last_channel;
     int initialized,consumed,mac_started,self_created,self_configured,bss_created,associated;
@@ -443,7 +444,18 @@ const struct wcnss_bss_cache *wcnss_radio_bss(const struct wcnss_radio *r)
 int wcnss_radio_flush_bss(struct wcnss_radio *r)
 {
     if(!r||!r->initialized)return RADIO_NOT_READY;
-    if(r->busy||r->associated)return RADIO_NOT_READY;
+    if(r->busy)return RADIO_NOT_READY;
+    /* Native Wi-Fi flushes before a network switch, even when associated.
+     * Keep only the current AP. Its IE pointer must follow the copied entry. */
+    if(r->associated){
+        for(size_t i=0;i<r->cache.count;i++){
+            if(memcmp(r->entries[i].info.bssid,r->station.profile.bssid,6))continue;
+            if(i)r->entries[0]=r->entries[i];
+            r->entries[0].info.ies=r->entries[0].ies;
+            r->cache.count=1;
+            return RADIO_OK;
+        }
+    }
     return wcnss_bss_cache_init(&r->cache,r->entries,WCNSS_RADIO_BSS_CAPACITY)?RADIO_BAD:RADIO_OK;
 }
 static int send_management(void *context,const uint8_t *frame,size_t bytes)
@@ -636,7 +648,8 @@ int wcnss_radio_join(struct wcnss_radio *r,const struct wcnss_radio_join *reques
     if(!rc&&!r->disconnect_pending&&r->station.phase==STATION_ASSOCIATED&&
        !(r->avoided_channels&(1u<<channel))) {
         r->associated=1;
-        r->last_tx_ms=now(r);
+        r->last_peer_ms=r->last_tx_ms=now(r);
+        r->peer_beacons=0;
     }
     else if(!rc)rc=RADIO_REJECTED;
 done:
@@ -808,6 +821,11 @@ static void dma_receive(void *context,const uint8_t *buffer,size_t bytes,
             if(left)goto drop;
         }
         if(!channel||channel>11||wcnss_bss_cache_insert(&r->cache,&mpdu,channel))goto drop;
+        if(r->associated&&(fc&0x00fcu)==0x0080u&&channel==r->station.profile.channel&&
+           !memcmp(frame+10,r->station.profile.bssid,6)&&!memcmp(frame+16,r->station.profile.bssid,6)){
+            r->last_peer_ms=now(r);
+            if(r->peer_beacons<3)++r->peer_beacons;
+        }
         for(size_t i=0;i<r->cache.count;++i) {
             struct wcnss_bss_entry *e=&r->entries[i];
             if(!memcmp(e->info.bssid,frame+16,6)) {
@@ -855,6 +873,7 @@ static void dma_receive(void *context,const uint8_t *buffer,size_t bytes,
         } else if(!eapol(frame,length,24))goto drop;
     } else if(fc&0x4000u)goto drop;
     increment(&r->received);
+    r->last_peer_ms=now(r);
     traffic(r,frame,length,906);
     r->ops.receive(r->ops.context,frame,length,channel,metadata.rssi,metadata.legacy_rate,decrypted);return;
 drop:
@@ -890,6 +909,18 @@ int wcnss_radio_poll(struct wcnss_radio *r)
     if(r->busy)return RADIO_BAD;
     if(wcnss_dma_poll(&r->dma))return poison(r,RADIO_IO);
     if(preflight(r))return RADIO_RESET_REQUIRED;
+    /* Some firmware never reports a missed beacon after AP power loss.
+     * Arm only after actual associated beacons (not scan results). Neither
+     * local TX completion nor traffic from a neighbour proves reachability. */
+    if(r->associated&&!r->disconnect_pending&&r->peer_beacons>=3){
+        uint64_t tick=now(r);
+        uint32_t limit=(uint32_t)r->station.profile.beacon_interval*12u;
+        if(limit<6000u)limit=6000u;
+        if(tick>=r->last_peer_ms&&tick-r->last_peer_ms>=limit){
+            r->disconnect_pending=1;r->disconnect_reason=4;
+            ++r->report[942];
+        }
+    }
     if(r->disconnect_pending) {
         uint16_t reason=r->disconnect_reason;
         int was_associated=r->associated;
@@ -928,6 +959,7 @@ int wcnss_radio_stop(struct wcnss_radio *r)
      * before sending HAL STOP. Do not access DXE after firmware may stop its
      * clocks, and never tell firmware to stop while DMA ownership is unknown. */
     rc=wcnss_dma_stop(&r->dma,2000)?RADIO_IO:RADIO_OK;
+    r->report[943]=r->dma.stop_state;
     if(!rc&&!control_result&&!r->poisoned&&r->mac_started) {
         static const uint8_t stop[12]={2,0,0,0,12};
         memcpy(r->command,stop,sizeof(stop));
