@@ -49,6 +49,10 @@ struct J250_WDDM_BACKEND {
     ULONG BindingCount;
 #ifdef J250_WP81_RENDER
     ULONG RasterContext;
+#ifdef J250_TEST_DIRECT_PIPE
+    ULONG SavedClock;
+    BOOLEAN ClockSaved;
+#endif
 #ifdef J250_WP81_TIMING
     ULONG ValidationTicks,CacheTicks,CommandTicks,FlipTicks;
     ULONG QueueWaitTicks,SwitchTicks;
@@ -852,6 +856,16 @@ static NTSTATUS ExecuteCommand(J250_WDDM_BACKEND *b,const struct j250_render_com
  * The worker holds Mutex and every submit has already proved fence + idle. */
 static NTSTATUS LeaveRaster(J250_WDDM_BACKEND *b)
 {
+#ifdef J250_TEST_DIRECT_PIPE
+    {
+        int drain=j250_gpu_pipeline_end(b->Lease.Core,GPU_WAIT_US);
+        if(drain){b->ClockSaved=FALSE;return GpuStatus(drain);}
+        if(b->ClockSaved){
+            b->Lease.Core->io.write32(b->Lease.Core->io.context,0x40U,b->SavedClock);
+            b->ClockSaved=FALSE;
+        }
+    }
+#endif
     if(!b->RasterContext)return STATUS_SUCCESS;
     JP_SCOPE(reset,b->Lease.Core->profile,JP_RESET);
 #ifdef J250_WP81_TIMING
@@ -1042,6 +1056,9 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
 #endif
     J250MemoryBarrier();
     CHARGE(CacheTicks);
+#ifdef J250_TEST_DIRECT_PIPE
+    j250_gpu_pipeline_begin(b->Lease.Core);
+#endif
     {
         const uint32_t *custom_state=NULL;
         const uint32_t *custom_consts=NULL;
@@ -1398,9 +1415,13 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                     }
                     struct j250_gpu *core=b->Lease.Core;
 #ifdef J250_WP81_RENDER
-                    /* Keep the raster units awake through fence and idle. */
                     ULONG clock=core->io.read32(core->io.context,0x40U);
                     if(clock==MAXULONG){status=STATUS_DEVICE_HARDWARE_ERROR;break;}
+#ifdef J250_TEST_DIRECT_PIPE
+                    /* Keep the saved value across queued draws; it is only
+                     * restored once the pipeline has fully retired. */
+                    if(!b->ClockSaved){b->SavedClock=clock;b->ClockSaved=TRUE;}
+#endif
                     core->io.write32(core->io.context,0x40U,0);
 #endif
 #ifdef J250_WP81_RENDER
@@ -1441,11 +1462,24 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                     }
 #endif
 #endif
-                    if(NT_SUCCESS(status)&&work->ContextId&&core->state==J250_GPU_READY&&
-                       !core->submitted&&!core->dma_quiesced){
-                        core->io.write32(core->io.context,0x40U,clock);
+                    BOOLEAN live=core->state==J250_GPU_READY&&!core->submitted&&!core->dma_quiesced;
+#ifdef J250_TEST_DIRECT_PIPE
+                    if(!live&&NT_SUCCESS(status)&&core->direct_pipe&&core->state==J250_GPU_BUSY&&
+                       core->inflight&&!core->dma_quiesced)live=TRUE;
+#endif
+                    if(NT_SUCCESS(status)&&work->ContextId&&live){
+#ifdef J250_TEST_DIRECT_PIPE
+                        if(!core->direct_pipe)
+#endif
+                        {
+                            core->io.write32(core->io.context,0x40U,clock);
+                            b->ClockSaved=FALSE;
+                        }
                         b->RasterContext=work->ContextId;
                     }else{
+#ifdef J250_TEST_DIRECT_PIPE
+                        b->ClockSaved=FALSE;
+#endif
                         NTSTATUS halt=GpuStatus(j250_gpu_quiesce(core,GPU_WAIT_US));
                         if(NT_SUCCESS(halt)){
                             core->io.write32(core->io.context,0x40U,clock);
@@ -1481,6 +1515,16 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
             if(!NT_SUCCESS(status))break;
         }
     }
+#if defined(J250_TEST_DIRECT_PIPE) && defined(J250_WP81_RENDER)
+    {
+        int finish=j250_gpu_pipeline_end(b->Lease.Core,GPU_WAIT_US);
+        if(NT_SUCCESS(status)&&finish)status=GpuStatus(finish);
+        if(NT_SUCCESS(status)&&b->ClockSaved){
+            b->Lease.Core->io.write32(b->Lease.Core->io.context,0x40U,b->SavedClock);
+            b->ClockSaved=FALSE;
+        }else if(!NT_SUCCESS(status))b->ClockSaved=FALSE;
+    }
+#endif
     CHARGE(CommandTicks);
     if(NT_SUCCESS(status)){
         JP_RUN(&b->profile,JP_POSTCACHE,for(i=0;i<b->BindingCount;++i)if(b->Bindings[i].WriteAccess)

@@ -67,6 +67,8 @@ def build(args, models=False):
                 flags.append('-DJ250_TEST_CONTIGUOUS_TILES=1')
             if getattr(args, 'test_direct_blend', False):
                 flags.append('-DJ250_TEST_DIRECT_BLEND=1')
+            if getattr(args, 'test_direct_pipe', False):
+                flags.append('-DJ250_TEST_DIRECT_PIPE=1')
             if args.wd_trace:flags.append('-DJ250_WD_TRACE=1')
             if args.wd_trace and not models:flags.append('-DJ250_WP81_TIMING=1')
         for source in sources:
@@ -166,6 +168,7 @@ def parser():
     p.add_argument('--wp81-render',action='store_true')
     p.add_argument('--test-contiguous-tiles',action='store_true')
     p.add_argument('--test-direct-blend',action='store_true')
+    p.add_argument('--test-direct-pipe',action='store_true')
     p.add_argument('--wd-trace',action='store_true')
     p.add_argument('--compact',action='store_true',help='Optimize for fixed-size installations')
     p.add_argument('--out', type=Path, default=ROOT/'verification/integration')

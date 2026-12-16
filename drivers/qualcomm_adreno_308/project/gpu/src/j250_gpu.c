@@ -55,7 +55,7 @@ static int good_ops(const struct j250_gpu_ops *o)
 { return o && o->read32 && o->write32 && o->barrier && o->now_us &&
          o->delay_us && o->platform_fault; }
 static int fail(struct j250_gpu *g, int error)
-{ g->last_error=error; g->state=J250_GPU_FAULT; return error; }
+{ g->direct_pipe=0; g->last_error=error; g->state=J250_GPU_FAULT; return error; }
 static int has_fault(struct j250_gpu *g)
 {
     g->irq_status=rd(g,INT_STATUS);
@@ -196,6 +196,7 @@ int j250_gpu_quiesce(struct j250_gpu *g, uint32_t timeout_us)
         if((ack&VBIF_CLIENTS)==VBIF_CLIENTS && (me&ME_HALT)) {
             barrier(g);
             g->dma_quiesced=1; g->submitted=0; g->state=J250_GPU_QUIESCED;
+            g->direct_pipe=0;
             g->inflight=0;g->inflight_fence[0]=0;g->inflight_fence[1]=0;
             g->last_error=J250_GPU_OK;
             return J250_GPU_OK;
@@ -823,6 +824,31 @@ static int save_window(struct j250_a3xx_gmem_draw *tile)
 #if defined(J250_TEST_DIRECT_BLEND) && defined(J250_WP81_RENDER)
 /* One validated scene rendered straight to memory: a single submission for
  * the whole surface, no GMEM tile passes and no drain between tiles. */
+static int direct_pipelined(struct j250_gpu *g,const uint32_t *cmd,size_t count,uint32_t timeout_us)
+{
+#ifdef J250_TEST_DIRECT_PIPE
+    if(g->direct_pipe)return kick(g,cmd,count,timeout_us);
+#endif
+    return submit(g,cmd,count,timeout_us);
+}
+#ifdef J250_TEST_DIRECT_PIPE
+void j250_gpu_pipeline_begin(struct j250_gpu *g)
+{
+    if(g&&g->state==J250_GPU_READY&&!g->submitted&&!g->inflight&&!g->dma_quiesced)
+        g->direct_pipe=1;
+}
+int j250_gpu_pipeline_end(struct j250_gpu *g,uint32_t timeout_us)
+{
+    int result;
+    if(!g)return J250_GPU_INVALID;
+    if(!g->direct_pipe)return J250_GPU_OK;
+    g->direct_pipe=0;
+    if(!g->inflight)return J250_GPU_OK;
+    JP_SCOPE(direct,g->profile,JP_DIRECT);
+    result=retire(g,timeout_us);
+    return result;
+}
+#endif
 static int direct_scene(struct j250_gpu *g,struct j250_a3xx_textured_draw *scene,
                         int textured,uint32_t timeout_us)
 {
@@ -834,16 +860,19 @@ static int direct_scene(struct j250_gpu *g,struct j250_a3xx_textured_draw *scene
                                      J250_GPU_RASTER_STAGING_DWORDS,&count);
     if(result!=J250_A3XX_RASTER_OK)return J250_GPU_INVALID;
     barrier(g);
-    return submit(g,g->raster_staging,count,timeout_us);
+    return direct_pipelined(g,g->raster_staging,count,timeout_us);
 }
 #endif
 int j250_gpu_custom_pair(struct j250_gpu *g,const struct j250_a3xx_textured_draw *full,
                          int textured,struct j250_a3xx_gmem_draw *next,uint32_t timeout_us)
 {
     size_t count=0;
-    int result;
+    int result, piped=0;
     if(!g || !full || !good_time(timeout_us))return J250_GPU_INVALID;
-    if(g->state!=J250_GPU_READY || g->submitted || g->dma_quiesced)return J250_GPU_NOT_READY;
+#ifdef J250_TEST_DIRECT_PIPE
+    piped=g->direct_pipe&&g->inflight&&g->state==J250_GPU_BUSY&&!g->dma_quiesced;
+#endif
+    if((g->state!=J250_GPU_READY || g->submitted) && !piped)return J250_GPU_NOT_READY;
     if(g->config.shader_bytes<8192u || g->config.private_bytes<16384u ||
        (g->config.private_gpu&4095u))return J250_GPU_UNSUPPORTED;
     struct j250_a3xx_textured_draw *local=&g->raster_tile.scene;
@@ -901,7 +930,7 @@ int j250_gpu_custom_pair(struct j250_gpu *g,const struct j250_a3xx_textured_draw
                                          J250_GPU_RASTER_STAGING_DWORDS,&count);
         if(result!=J250_A3XX_RASTER_OK)return J250_GPU_INVALID;
         barrier(g);
-        return submit(g,g->raster_staging,count,timeout_us);
+        return direct_pipelined(g,g->raster_staging,count,timeout_us);
     }
     return raster_gmem_submit(g,local,textured,timeout_us,next);
 }
@@ -969,6 +998,7 @@ int j250_gpu_start(struct j250_gpu *g,const struct j250_gpu_ops *ops,
     copy_program(g->config.shader_cpu+512,j250_shader_fill32,COUNT(j250_shader_fill32));
     copy_program(g->config.shader_cpu+768,j250_shader_fill24,COUNT(j250_shader_fill24));
     *g->config.fence_cpu=0;g->write_pointer=0;g->next_fence=0;g->completed_fence=0;
+    g->direct_pipe=0;
     g->inflight=0;g->inflight_fence[0]=0;g->inflight_fence[1]=0;
     wr(g,RB_CNTL,0x0800000c);wr(g,RB_BASE,g->config.ring_gpu);wr(g,RB_WPTR,0);
     barrier(g);

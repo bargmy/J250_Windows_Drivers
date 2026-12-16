@@ -95,6 +95,9 @@ struct j250_gpu {
      * processor may still be consuming. Empty means fully drained. */
     uint32_t inflight_fence[J250_GPU_INFLIGHT];
     uint32_t inflight;
+    /* Direct draws may be queued without waiting for each completion.
+     * Always drained before a transfer, quiesce or end of the work packet. */
+    uint32_t direct_pipe;
     int last_error;
 #if J250_ENABLE_RASTER_SMOKE
     /* Serialized kernel-owned PM4 staging. Keep tile packets out of the small
@@ -151,6 +154,10 @@ int j250_gpu_custom_draw(struct j250_gpu *, const struct j250_a3xx_textured_draw
                          int textured, uint32_t timeout_us);
 int j250_gpu_custom_pair(struct j250_gpu *,const struct j250_a3xx_textured_draw *,
                          int,struct j250_a3xx_gmem_draw *,uint32_t);
+#ifdef J250_TEST_DIRECT_PIPE
+void j250_gpu_pipeline_begin(struct j250_gpu *);
+int j250_gpu_pipeline_end(struct j250_gpu *, uint32_t timeout_us);
+#endif
 #endif
 /* Success requires ME halted and all A30x VBIF clients acknowledge halt.
  * Leaves VBIF halted. On failure dma_quiesced remains0: retain mappings,
