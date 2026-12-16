@@ -33,6 +33,12 @@
  * from the number of tiles queued per submission. */
 #define J250_GPU_RASTER_STAGING_DWORDS 3840u
 #endif
+#ifdef J250_TEST_DIRECT_PIPE
+/* Direct packets own their ring storage. GMEM still uses the tile bank limit. */
+#define J250_DIRECT_SLOTS 6u
+#else
+#define J250_DIRECT_SLOTS J250_GPU_INFLIGHT
+#endif
 #if J250_ENABLE_RASTER_SMOKE
 #include "j250_a3xx_raster.h"
 #endif
@@ -91,9 +97,9 @@ struct j250_gpu {
     /* READY+submitted0 means exact fence/RPTR/idle completion. dma_quiesced
      * specifically means hardware ME and all VBIF clients remain halted. */
     uint32_t submitted, dma_quiesced, irq_status, platform_status, rbbm_status;
-    /* FIFO of the fences of up to J250_GPU_INFLIGHT submissions the command
+    /* FIFO of the fences of up to J250_DIRECT_SLOTS submissions the command
      * processor may still be consuming. Empty means fully drained. */
-    uint32_t inflight_fence[J250_GPU_INFLIGHT];
+    uint32_t inflight_fence[J250_DIRECT_SLOTS];
     uint32_t inflight;
     /* Direct draws may be queued without waiting for each completion.
      * Always drained before a transfer, quiesce or end of the work packet. */

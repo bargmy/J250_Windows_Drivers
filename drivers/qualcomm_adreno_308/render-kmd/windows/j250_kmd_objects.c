@@ -1704,16 +1704,22 @@ static NTSTATUS notify_source(BOOLEAN worker,J250_RENDER_KMD_ADAPTER *a,DXGK_INT
 
 #define notify_scheduler(...) notify_source(FALSE,__VA_ARGS__)
 #if defined(J250_WP81_RENDER) || defined(J250_TEST_TILE_PAIR)
-/* Only pair two complete single-draw packets already owned by this queue.
+/* Only pair complete single-draw packets already owned by this queue.
  * The only write is the color target. The backend checks live scanout
- * under its mutex; primary-capable back buffers are not necessarily live. */
+ * under its mutex; primary-capable back buffers are not necessarily live.
+ * The direct path renders each scene as its own ordered submission, so it
+ * does not require shared tiles, blend mode or overlapping rectangles. */
 static const struct j250_render_job *tile_candidate(const J250_KMD_RENDER_PACKET *p)
 {
     if(p->Present||p->NullRendering||p->ContextSwitch||!p->Payload)return NULL;
     const struct j250_render_job *j=&p->Payload->Job;
     const uint32_t *s=j->command[0].word;
     if(j->command_count<2||s[0]!=J250_RENDER_CUSTOM_STATE||s[3]||s[7]==s[2]||
+#ifdef J250_TEST_DIRECT_BLEND
+       (s[15]&3u)==3u||
+#else
        !(s[15]&3u)||(s[15]&3u)==3u||
+#endif
        j->command[j->command_count-1].word[0]!=J250_RENDER_CUSTOM_DRAW)return NULL;
     for(ULONG i=1;i+1<j->command_count;i++){
         const uint32_t *w=j->command[i].word;
@@ -1722,6 +1728,7 @@ static const struct j250_render_job *tile_candidate(const J250_KMD_RENDER_PACKET
     }
     return j;
 }
+#ifndef J250_TEST_DIRECT_BLEND
 static BOOLEAN overlapping_draws(const struct j250_render_job *a,const struct j250_render_job *b)
 {
     if(!(a->command[0].word[15]&32u)||!(b->command[0].word[15]&32u))return TRUE;
@@ -1729,6 +1736,7 @@ static BOOLEAN overlapping_draws(const struct j250_render_job *a,const struct j2
     return (x[4]&65535u)<(y[5]&65535u)&&(y[4]&65535u)<(x[5]&65535u)&&
            (x[4]>>16)<(y[5]>>16)&&(y[4]>>16)<(x[5]>>16);
 }
+#endif
 #endif
 
 NTSTATUS J250RenderKmdDequeue(J250_RENDER_KMD_ADAPTER *a,J250_KMD_RENDER_WORK *work)
@@ -1788,8 +1796,11 @@ NTSTATUS J250RenderKmdDequeue(J250_RENDER_KMD_ADAPTER *a,J250_KMD_RENDER_WORK *w
             if(k)work->TileFlags|=16u;
             if(k&&j->command[0].word[2]==k->command[0].word[2])work->TileFlags|=32u;
             if(k&&q->Context==p->Context&&q->Epoch==p->Epoch&&q->Fence==p->Fence+1u+work->ExtraCount&&
-               j->command[0].word[2]==k->command[0].word[2]&&
-               overlapping_draws(j,k)){
+               j->command[0].word[2]==k->command[0].word[2]
+#ifndef J250_TEST_DIRECT_BLEND
+               &&overlapping_draws(j,k)
+#endif
+               ){
                 RemoveEntryList(&q->QueueLink);
                 q->State=PACKET_ACTIVE;a->Extra[a->ExtraCount++]=q;
                 for(i=0;i<q->BindingCount;++i)++q->Payload->Binding[i].Open->Allocation->Executing;

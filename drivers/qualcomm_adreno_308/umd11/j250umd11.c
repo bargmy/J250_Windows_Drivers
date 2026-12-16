@@ -1224,11 +1224,64 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
         if(indexed)rc->word[10]=(UINT)base;
     }
 
-    UINT ncmds=continuation?*pending+2u:3u+attrCount+extraCount;
-    if(ncmds>J250_RENDER_MAX_COMMANDS)IR3_REJECT();
-    UINT cmdsBytes=sizeof(struct j250_render_batch_header)+ncmds*sizeof(struct j250_render_command);
-    if(cmdsBytes>d->commandBytes||nalloc>d->listEntries)IR3_REJECT();
+    /* Coalesce consecutive draws into one batch/RenderCb while space allows.
+     * Multiple commands in one job execute in order under one binding
+     * capture, cache flush and fence; auto-drain only when a buffer fills.
+     * A split DrawIndexed chain starts with a clean batch and keeps the
+     * existing pending continuation layout (state shared across its quads). */
+    /* Slot zero is the color target, but means absent for optional inputs.
+     * Submit before a target switch so sampling the old target gets a real
+     * texture index and the producer retires before its consumer. */
+    if(d->stagedDraws && (d->list[0].hAllocation!=t->allocation || (pending&&!continuation))){
+        if(!drainDraws(d))IR3_REJECT();
+    }
+    /* A packed vertex upload can itself drain the previous range. */
+    if(!d->stagedDraws)continuation=FALSE;
+    UINT oldCmds=0u,oldEntries=0u,ncmds=0u,finalEntries=0u,newCount=0u;
+    UINT cmdsBytes=0u,addCmds=0u;
+    UINT remap[J250_RENDER_MAX_ALLOCATION_LIST];
+    UINT newAllocs[J250_RENDER_MAX_ALLOCATION_LIST];
     struct j250_render_batch_header hdr={0};
+    BOOL append=FALSE;
+    for(;;){
+        /* A continuation may need to restart with full state if its growing
+         * batch exhausts command or allocation-list space. */
+        addCmds=continuation?2u:3u+attrCount+extraCount;
+        append=d->stagedDraws!=0;
+        oldCmds=append?((struct j250_render_batch_header*)d->commands)->command_count:0u;
+        oldEntries=append?d->stagedEntries:0u;
+        ncmds=oldCmds+addCmds;
+        cmdsBytes=sizeof(struct j250_render_batch_header)+ncmds*sizeof(struct j250_render_command);
+        finalEntries=oldEntries;newCount=0u;
+        BOOL overflow=FALSE;
+        if(append){
+            for(UINT i=0;i<nalloc;i++){
+                UINT found=0xffffffffu;
+                for(UINT m=0;m<oldEntries;m++)if(d->list[m].hAllocation==allocs[i]){found=m;break;}
+                if(found==0xffffffffu){
+                    for(UINT m=0;m<newCount;m++)if(newAllocs[m]==allocs[i]){found=oldEntries+m;break;}
+                    if(found==0xffffffffu){
+                        if(finalEntries>=J250_RENDER_MAX_ALLOCATION_LIST||finalEntries>=d->listEntries){overflow=TRUE;break;}
+                        newAllocs[newCount++]=allocs[i];found=finalEntries++;
+                    }
+                }
+                remap[i]=found;
+            }
+        }else{
+            if(nalloc>d->listEntries||nalloc>J250_RENDER_MAX_ALLOCATION_LIST)overflow=TRUE;
+            else for(UINT i=0;i<nalloc;i++){remap[i]=i;newAllocs[i]=allocs[i];}
+            finalEntries=nalloc;newCount=nalloc;
+        }
+        if(!overflow&&ncmds<=J250_RENDER_MAX_COMMANDS&&cmdsBytes<=d->commandBytes&&
+           finalEntries<=d->listEntries)break;
+        if(append){
+            /* Flush the completed portion and retry in fresh buffers. */
+            if(!drainDraws(d))IR3_REJECT();
+            continuation=FALSE;
+            continue;
+        }
+        IR3_REJECT();
+    }
     hdr.magic=J250_RENDER_USER_BATCH_MAGIC;hdr.version=J250_RENDER_USER_ABI_VERSION;
     hdr.total_bytes=cmdsBytes;hdr.command_count=ncmds;
 
@@ -1295,37 +1348,59 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
         cmd[2].word[5]=((UINT)right&0xffffu)|(((UINT)bottom&0xffffu)<<16);
     }
 
-    /* Publish the target and its dependencies before returning from Draw.
-     * Only ranges within this same DrawIndexed may share runtime storage. */
-    BYTE *dst=(BYTE*)d->commands;
-    memcpy(dst,&hdr,sizeof(hdr));dst+=sizeof(hdr);
+    /* Rewrite local allocation-list indices to the coalesced batch list. */
+    cmd[0].word[2]=remap[0];
+    cmd[0].word[4]=remap[1];
+    cmd[0].word[5]=remap[2];
+    if(cmd[0].word[3])cmd[0].word[3]=remap[cmd[0].word[3]];
+    if(cmd[0].word[6])cmd[0].word[6]=remap[cmd[0].word[6]];
+    if(cmd[0].word[7])cmd[0].word[7]=remap[cmd[0].word[7]];
+    if(cmd[1].word[2])cmd[1].word[2]=remap[cmd[1].word[2]];
+    if(cmd[1].word[4])cmd[1].word[4]=remap[cmd[1].word[4]];
+    if(cmd[1].word[6])cmd[1].word[6]=remap[cmd[1].word[6]];
+    for(UINT a=0;a<attrCount;a++)attrCmds[a].word[2]=remap[attrCmds[a].word[2]];
+    for(UINT e=0;e<extraCount;e++)
+        if(extraCmds[e].word[0]==J250_RENDER_CUSTOM_TEXTURE&&extraCmds[e].word[3])
+            extraCmds[e].word[3]=remap[extraCmds[e].word[3]];
+
+    /* Append only complete records; drainDraws publishes the batch. */
+    memcpy(d->commands,&hdr,sizeof(hdr));
+    BYTE *dst=(BYTE*)d->commands+sizeof(hdr)+oldCmds*sizeof(struct j250_render_command);
     /* A single DrawIndexed has immutable bindings. Keep the initial state,
      * then append just the index range and scissor for each later quad. */
-    if(continuation)dst+=*pending*sizeof(cmd[0]);
-    else {memcpy(dst,&cmd[0],sizeof(cmd[0]));dst+=sizeof(cmd[0]);}
+    if(!continuation){memcpy(dst,&cmd[0],sizeof(cmd[0]));dst+=sizeof(cmd[0]);}
     memcpy(dst,&cmd[1],sizeof(cmd[1]));dst+=sizeof(cmd[1]);
     if(!continuation){
         for(UINT a=0;a<attrCount;a++){memcpy(dst,&attrCmds[a],sizeof(attrCmds[a]));dst+=sizeof(attrCmds[a]);}
         for(UINT e=0;e<extraCount;e++){memcpy(dst,&extraCmds[e],sizeof(extraCmds[e]));dst+=sizeof(extraCmds[e]);}
     }
     memcpy(dst,&cmd[2],sizeof(cmd[2]));
+
+    /* Merge allocations into the current batch list, preserving write flags. */
+    if(!append){
+        memset(d->list,0,finalEntries*sizeof(*d->list));
+        for(UINT i=0;i<finalEntries;i++)d->list[i].hAllocation=newAllocs[i];
+    }else{
+        for(UINT i=0;i<newCount;i++){
+            D3DDDI_ALLOCATIONLIST zero={0};
+            d->list[oldEntries+i]=zero;
+            d->list[oldEntries+i].hAllocation=newAllocs[i];
+        }
+    }
+    for(UINT i=0;i<nalloc;i++)
+        if(i==0||i==depIdx)d->list[remap[i]].WriteOperation=1;
+    d->stagedEntries=finalEntries;
+    d->stagedDraws=1;
+    d->nativeDrawsSubmitted++;
     if(pending){
-        if(!last && ncmds+2u<=J250_RENDER_MAX_COMMANDS && cmdsBytes+2u*sizeof(cmd[0])<=d->commandBytes){
+        if(!last && ncmds+2u<=J250_RENDER_MAX_COMMANDS &&
+           cmdsBytes+2u*sizeof(cmd[0])<=d->commandBytes){
             *pending=ncmds;
             return TRUE;
         }
         *pending=0;
+        drainDraws(d);
     }
-
-    memset(d->list,0,nalloc*sizeof(*d->list));
-    for(UINT i=0;i<nalloc;i++){
-        d->list[i].hAllocation=allocs[i];
-        if(i==0||i==depIdx)d->list[i].WriteOperation=1;
-    }
-    d->stagedEntries=nalloc;
-    d->stagedDraws=1;
-    drainDraws(d);
-    d->nativeDrawsSubmitted++;
     return TRUE;
     #undef vm
 }
@@ -2063,6 +2138,7 @@ static HRESULT APIENTRY rotateResources(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES 
            t->bind!=first->bind)return E_INVALIDARG;
         for(UINT j=0;j<i;j++)if(a->pResources[i]==a->pResources[j])return E_INVALIDARG;
     }
+    if(!drainDraws(d))return d->failure;
     D3DKMT_HANDLE saved=first->allocation;
     for(UINT i=0;i<a->Resources;i++){
         Texture *t=(Texture*)a->pResources[i];

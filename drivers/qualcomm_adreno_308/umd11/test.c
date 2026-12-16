@@ -81,7 +81,59 @@ UINT J250IntegrationError(void){return ITKmdError();}
 UINT J250IntegrationExecuted(void){return ITKmdExecuted();}
 UINT J250IntegrationAssertions(void){return checks+ITKmdAssertions();}
 #define T(x) do{++checks;if(!(x))return __LINE__;}while(0)
+#ifndef PHONE_TEST
+/* Capture native wire batches separately from the legacy CPU pixel model. */
+static UINT wire[2][8+8*16],published;
+static D3DDDI_ALLOCATIONLIST refs[2][6];
+static HRESULT APIENTRY captureDraws(HANDLE rt,D3DDDICB_RENDER *r){
+    (void)rt;
+    if(r->CommandLength!=wire[published&1][2]||r->NumAllocations>6)return E_FAIL;
+    published++;
+    r->pNewCommandBuffer=wire[published&1];r->NewCommandBufferSize=sizeof(wire[0]);
+    r->pNewAllocationList=refs[published&1];r->NewAllocationListSize=6;
+    return S_OK;
+}
+static UINT testNativeBatch(void){
+    static Device dev;
+    static Shader vs,ps;
+    static Texture a,b,vb,ib;
+    static Layout layout;
+    static BYTE data[64];
+    static D3DDDI_DEVICECALLBACKS callbacks;
+    D3D10DDI_HDEVICE h={&dev};
+    DXGI_DDI_ARG_RESOLVESHAREDRESOURCE shared={(UINT_PTR)&dev,(UINT_PTR)&b};
+    callbacks.pfnRenderCb=captureDraws;dev.cb=&callbacks;dev.error=setError;
+    T(buffers(&dev,wire[0],sizeof(wire[0]),refs[0],6));
+    a.owner=b.owner=&dev;a.allocation=10;b.allocation=11;
+    a.width=a.height=b.width=b.height=16;
+    dev.vs=&vs;dev.ps=&ps;vs.gpuAlloc=12;ps.gpuAlloc=13;
+    vs.ir3Bin.pipeline_ready=ps.ir3Bin.pipeline_ready=1;
+    vs.ir3Bin.inputs_count=1;vs.ir3Bin.inputs[0].slot=15;vs.ir3Bin.inputs[0].component_mask=15;
+    dev.layout=&layout;layout.mask=1;layout.element[0].format=J250_IA_FLOAT4;
+    dev.vb[0]=&vb;dev.stride[0]=16;vb.allocation=14;ib.allocation=15;
+    vb.gpuCurrent=ib.gpuCurrent=vb.isBuffer=ib.isBuffer=1;
+    vb.buffer=ib.buffer=data;vb.byteCount=ib.byteCount=sizeof(data);
+    dev.ib=&ib;dev.indexSize=2;
+    #define STAGE(dst,src) submitCustomIr3Draw(&dev,dst,src,3,0,0,FALSE,FALSE,1,0,0,0,16,16,NULL,TRUE)
+    T(STAGE(&a,NULL)&&STAGE(&a,NULL)&&!published&&dev.stagedEntries==4);
+    T(STAGE(&a,NULL)&&published==1&&refs[0][0].WriteOperation);
+    T(STAGE(&b,&a)&&published==2);
+    T(wire[0][8+7]==3&&refs[0][3].hAllocation==10&&!refs[0][3].WriteOperation);
+    resourceHazard(h,(D3D10DDI_HRESOURCE){&a});T(published==2);
+    resourceHazard(h,(D3D10DDI_HRESOURCE){&b});T(published==3);
+    T(STAGE(&b,NULL)&&!resolveShared(&shared)&&published==4);
+    UINT pending=0;
+    T(submitCustomIr3Draw(&dev,&a,NULL,3,0,0,TRUE,FALSE,1,0,0,0,16,16,&pending,FALSE)&&pending==4);
+    T(submitCustomIr3Draw(&dev,&a,NULL,3,3,0,TRUE,FALSE,1,0,0,0,16,16,&pending,TRUE)&&!pending);
+    T(published==5&&wire[0][8+4*16]==J250_RENDER_CUSTOM_CONSTANTS&&wire[0][8+4*16+8]==6);
+    #undef STAGE
+    return 0;
+}
+#endif
 UINT J250IntegrationResources(UINT bgra){
+#ifndef PHONE_TEST
+    if(!bgra){UINT line=testNativeBatch();if(line)return line;}
+#endif
     static D3D10_2DDI_ADAPTERFUNCS af;
     static D3DDDI_ADAPTERCALLBACKS ac;
     static D3DDDI_DEVICECALLBACKS cb;
@@ -284,7 +336,7 @@ UINT J250IntegrationResources(UINT bgra){
         D3D10_DDI_SAMPLER_DESC sd={0};
         sd.Filter=D3D10_DDI_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU=D3D10_DDI_TEXTURE_ADDRESS_BORDER;sd.AddressV=D3D10_DDI_TEXTURE_ADDRESS_MIRROR;
-        f.pfnCreateSampler(d,&sd,sh,(D3D10DDI_HRTSAMPLER){0});T(error==E_INVALIDARG);error=0;
+        f.pfnCreateSampler(d,&sd,sh,(D3D10DDI_HRTSAMPLER){0});T(!error&&sampler.bits==39);error=0;
         sd.AddressU=D3D10_DDI_TEXTURE_ADDRESS_WRAP;
         f.pfnCreateSampler(d,&sd,sh,(D3D10DDI_HRTSAMPLER){0});T(!error&&sampler.bits==39);
         f.pfnPsSetSamplers(d,0,1,&sh);

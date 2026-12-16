@@ -24,7 +24,9 @@ static uint32_t read32(void *context,uint32_t offset)
     struct model *p=context;uint32_t reg=offset/4u;
     assert(!(offset&3u) && reg<0x8000);
     if(reg==0x1c4){
-        if(p->gpu.submitted&&p->bank_words)
+        /* submitted remains set until final idle. A retired bank can be
+         * reused as soon as its timestamp leaves the in-flight FIFO. */
+        if(p->gpu.inflight&&p->bank_words)
             assert(!memcmp(p->snapshot,p->shader+p->bank_start,p->bank_words*4u));
         return p->read_pointer;
     }
@@ -74,7 +76,7 @@ static void write32(void *context,uint32_t offset,uint32_t value)
                 assert(p->ring[at]==4 && p->ring[at+1]==p->gpu.config.fence_gpu);
                 if(tiles){
                     assert(++drains==tiles);
-                    assert(p->ring[at+2]==(at+n+2==value?p->gpu.next_fence:0u));
+                    assert(p->ring[at+2]==(at+n==value?p->gpu.next_fence:0u));
                 }
                 if(!p->lose_fence_after || p->submissions<p->lose_fence_after)
                     p->fence=p->ring[at+2];
@@ -124,6 +126,20 @@ int main(void)
 {
     struct j250_gpu_raster r=reset_model();
     {
+        struct j250_gpu_copy op={0};
+        op.destination_gpu=0x20000000;op.destination_pitch=2176;
+        op.width=540;op.height=8;op.destination_bpp=4;
+        assert(j250_gpu_transfer_raw32(&m.gpu,&op,1,0x40123456,10000)==J250_GPU_OK);
+        assert(m.regs[0x220b]==135&&m.regs[0x22e3]==m.gpu.config.shader_gpu+2560);
+        op.destination_gpu+=4;
+        assert(j250_gpu_transfer_raw32(&m.gpu,&op,1,0,10000)==J250_GPU_OK);
+        assert(m.regs[0x220b]==540&&m.regs[0x22e3]==m.gpu.config.shader_gpu+2048);
+        op.width=539;op.destination_gpu-=4;
+        assert(j250_gpu_transfer_raw32(&m.gpu,&op,1,0,10000)==J250_GPU_OK);
+        assert(m.regs[0x220b]==539&&m.regs[0x22e3]==m.gpu.config.shader_gpu+2048);
+        r=reset_model();
+    }
+    {
         struct j250_a3xx_textured_draw first={0};
         struct j250_a3xx_draw *d=&first.draw;
         d->custom_shaders=1;d->blend=1;
@@ -138,6 +154,19 @@ int main(void)
         d->vs_meta=(struct j250_a3xx_shader_meta){4u,4u,0u,2u,0u,8u,0u,{252u,252u,252u,252u},252u,252u,252u,1u,{4u,252u,252u,252u},{15u},{8u,8u,8u,8u},{0u},0u};
         d->fs_meta=(struct j250_a3xx_shader_meta){3u,2u,0u,1u,0u,4u,252u,{0u,252u,252u,252u},252u,4u,252u,0u,{0u},{0u},{0u},{0u},0u};
         struct j250_a3xx_gmem_draw next={0};
+#if defined(J250_TEST_DIRECT_BLEND) && defined(J250_TEST_DIRECT_PIPE)
+        j250_gpu_pipeline_begin(&m.gpu);
+        for(unsigned i=0;i<32;i++){
+            next.scene=first;next.scene.draw.blend=i%3;
+            assert(j250_gpu_custom_pair(&m.gpu,&first,0,&next,10000)==J250_GPU_OK);
+            assert(m.gpu.inflight<=J250_DIRECT_SLOTS);
+        }
+        assert(m.gpu.inflight==J250_DIRECT_SLOTS&&m.submissions==64);
+        assert(j250_gpu_pipeline_end(&m.gpu,10000)==J250_GPU_OK);
+        assert(!m.gpu.inflight&&!m.gpu.submitted&&m.gpu.completed_fence==m.fence);
+        puts("Direct mixed scenes, FIFO retirement and ring wrap passed");
+        return 0;
+#endif
         next.scene=first;next.scene.draw.blend=2;
         next.scene.draw.vertex_address+=128;
         assert(j250_gpu_custom_pair(&m.gpu,&first,0,&next,10000)==J250_GPU_OK);

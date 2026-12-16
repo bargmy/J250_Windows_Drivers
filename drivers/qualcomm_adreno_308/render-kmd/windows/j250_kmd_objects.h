@@ -44,7 +44,13 @@ typedef struct J250_KMD_RENDER_WORK {
      * completing this ordered barrier, including when NullRendering was set.
      * No previous resource may remain bound to an asynchronous GPU DMA client. */
     const struct j250_render_job *Job;
+/* Consecutive direct draws run as one worker packet: bindings are validated
+ * and cache-flushed once, and a single fence retires the whole group. */
+#ifdef J250_TEST_DIRECT_BLEND
+#define J250_EXTRA_DRAWS 6u
+#else
 #define J250_EXTRA_DRAWS 2u
+#endif
     const struct j250_render_job *ExtraJob[J250_EXTRA_DRAWS];
     ULONG ExtraToken[J250_EXTRA_DRAWS],ExtraCount;
     ULONG TileFlags;

@@ -167,10 +167,13 @@ static void APIENTRY directFlip11_1(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE a,
 }
 static void APIENTRY resourceHazard(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r)
 {
-    /* Submitted jobs are ordered by one context and pin resource allocations.
-     * CPU access uses VidMm locks; each native batch flushes GPU caches. */
+    /* A staged write has no scheduler dependency until RenderCb. */
     Device *d=h.pDrvPrivate;Texture *t=r.pDrvPrivate;
     if(!t||t->owner!=d){fail(d,E_INVALIDARG);return;}
+    for(UINT i=0;i<d->stagedEntries;i++)
+        if(d->list[i].WriteOperation&&d->list[i].hAllocation==t->allocation){
+            drainDraws(d);return;
+        }
     if(FAILED(d->failure))fail(d,d->failure);
 }
 static void APIENTRY viewHazard(D3D10DDI_HDEVICE h,D3D10DDI_HSHADERRESOURCEVIEW r,
@@ -248,10 +251,8 @@ static HRESULT APIENTRY resolveShared(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *a)
     Device *d=a?(Device*)a->hDevice:NULL;
     Texture *t=a?surface(d,a->hResource):NULL;
     if(!t)return E_INVALIDARG;
-    /* Allocations already use the shared linear layout, and every operation
-     * is submitted before returning. GPU jobs, including GMEM resolves, retain
-     * the allocation until their completion fence. There is no private cache
-     * or deferred user-mode work to materialize here. */
+    /* Publish deferred writes before another device consumes the surface. */
+    drainDraws(d);
     return d->failure;
 }
 static HRESULT APIENTRY bltFrame11_1(DXGI_DDI_ARG_BLT1 *a)

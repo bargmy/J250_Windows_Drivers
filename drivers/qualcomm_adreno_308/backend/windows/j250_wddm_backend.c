@@ -120,7 +120,7 @@ static void jp_publish(J250_WDDM_BACKEND *b)
     p->frame.draws=b->Display->NativeDrawSuccess;
     out->seq=p->frame.id*2-1;
     J250MemoryBarrier();
-    out->magic=0x3950464a;out->hz=hz.LowPart;out->frames=p->frame.id;
+    out->magic=0x4150464a;out->hz=hz.LowPart;out->frames=p->frame.id;
     for(unsigned i=0;i<JP_COUNT;i++)out->stats[i]=p->stats[i];
     out->ring[p->frame.id%6u]=p->frame;
     out->triples=p->triples;
@@ -439,16 +439,23 @@ static void PaceFlip(J250_WDDM_BACKEND *b)
     if(!regs||KeGetCurrentIrql()!=PASSIVE_LEVEL||!(regs[0]&1u))return;
     JP_SCOPE(pace,&b->profile,JP_PACE);
     ULONG start=KeQueryInterruptTime(),line=regs[0xb0/4],initial=line;
-    for(unsigned tries=0;tries<8&&line<976u;tries++){
-        if(line>=720u&&line<938u)break;
-        /* Aim inside the window. Waking 700 us before the edge used up
-         * the retry budget in short stalls on the phone. */
-        ULONG lines=line<720u?784u-line:1760u-line;
+    /* A delayed worker may miss the window even after waking on time.
+     * Re-sample before release and allow one more scan only on a miss.
+     * Bound the wait if timing stops advancing during a power transition. */
+    for(unsigned tries=0;tries<16&&line<976u;tries++){
+        if(line>=720u&&line<938u){
+            line=regs[0xb0/4];
+            if(line>=720u&&line<938u)break;
+            if(line>=976u)break;
+        }
+        /* Aim eight lines inside the safe window. Starting the copy near
+         * its leading edge leaves more time for the following frame. */
+        ULONG lines=line<720u?728u-line:1704u-line;
         ULONG us=lines*17u;
         ULONG elapsed=(ULONG)KeQueryInterruptTime()-start;
-        if(elapsed>=200000u)break;
+        if(elapsed>=350000u)break;
         if(us>10000u)us=10000u;
-        if(elapsed+us*10u>200000u)break;
+        if(elapsed+us*10u>350000u)break;
         Delay(b,us);
         if(!(regs[0]&1u)||b->Stopping)break;
         line=regs[0xb0/4];
@@ -472,7 +479,8 @@ static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULO
        (ULONGLONG)pitch*h>(ULONGLONG)pin->Count*PAGE_SIZE)
         return STATUS_INVALID_PARAMETER;
     if(!d->Owned||!d->Started||d->SystemDisplay||!d->Framebuffer||
-       b->Lease.Core->submitted||b->Lease.Core->state!=J250_GPU_READY)return STATUS_DEVICE_NOT_READY;
+       b->Lease.Core->submitted||b->Lease.Core->inflight||
+       b->Lease.Core->state!=J250_GPU_READY)return STATUS_DEVICE_NOT_READY;
     if(!d->Visible||!d->ModeActive||d->PathPoweredOff||
        d->AdapterPower!=PowerDeviceD0||d->MonitorPower!=PowerDeviceD0)return STATUS_SUCCESS;
     if(w==J250_HEIGHT&&h==J250_WIDTH){
@@ -911,40 +919,39 @@ static PMDL TransferSpan(J250_WDDM_BACKEND *b,J250_KMD_ALLOCATION_SNAPSHOT *s,co
     return RowSpan(b,s,y,y+h);
 }
 
-/* Only narrow a single clipped target. Include the GMEM restore/resolve
- * fringe and whole pages; other resources retain their full DMA sync. */
-static PMDL TargetSpan(J250_WDDM_BACKEND *b,const struct j250_render_job *job,
-                      const struct j250_render_job *second)
+/* Only narrow clipped draws on one target. Include whole pages for every
+ * draw in the worker batch; other resources retain their full DMA sync. */
+static PMDL TargetSpan(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *work)
 {
-    const uint32_t *state=job->command[0].word;
+    const uint32_t *state=work->Job->command[0].word;
     ULONG lo=MAXULONG,hi=0;
     if(state[0]!=J250_RENDER_CUSTOM_STATE||!(state[15]&32u)||state[3])return NULL;
     J250_KMD_ALLOCATION_SNAPSHOT *s=Binding(b,state[2]);
     if(!s||!s->WriteAccess||s->Description.height>4096u)return NULL;
-    for(;;){
-    for(ULONG i=1;i<job->command_count;i++){
-        const uint32_t *w=job->command[i].word;
-        switch(w[0]){
-        case J250_RENDER_CUSTOM_DRAW:{
-            ULONG top=w[4]>>16,bottom=w[5]>>16;
-            if(top>=bottom||bottom>s->Description.height)return NULL;
-            if(top<lo)lo=top;
-            if(bottom>hi)hi=bottom;
-            break;
-        }
-        case J250_RENDER_CUSTOM_TEXTURE:if(w[3]==state[2])return NULL;break;
-        case J250_RENDER_CUSTOM_CONSTANTS:case J250_RENDER_CUSTOM_ATTR:
-        case J250_RENDER_CUSTOM_VARYINGS:case J250_RENDER_CUSTOM_BLEND:
-        case J250_RENDER_CUSTOM_RASTER:break;
-        default:return NULL;
+    for(unsigned pass=0;pass<=work->ExtraCount;pass++){
+        const struct j250_render_job *job=pass?work->ExtraJob[pass-1]:work->Job;
+        const uint32_t *other=job->command[0].word;
+        if(pass&&(other[0]!=J250_RENDER_CUSTOM_STATE||other[2]!=state[2]||other[3]||
+                  !(other[15]&32u)||other[7]==state[2]))return NULL;
+        for(ULONG i=1;i<job->command_count;i++){
+            const uint32_t *w=job->command[i].word;
+            switch(w[0]){
+            case J250_RENDER_CUSTOM_DRAW:{
+                ULONG top=w[4]>>16,bottom=w[5]>>16;
+                if(top>=bottom||bottom>s->Description.height)return NULL;
+                if(top<lo)lo=top;
+                if(bottom>hi)hi=bottom;
+                break;
+            }
+            case J250_RENDER_CUSTOM_TEXTURE:if(w[3]==state[2])return NULL;break;
+            case J250_RENDER_CUSTOM_CONSTANTS:case J250_RENDER_CUSTOM_ATTR:
+            case J250_RENDER_CUSTOM_VARYINGS:case J250_RENDER_CUSTOM_BLEND:
+            case J250_RENDER_CUSTOM_RASTER:break;
+            default:return NULL;
+            }
         }
     }
-    if(!second)break;
-    job=second;second=NULL;
-    const uint32_t *other=job->command[0].word;
-    if(other[0]!=J250_RENDER_CUSTOM_STATE||other[2]!=state[2]||other[3]||
-       !(other[15]&32u)||other[7]==state[2])return NULL;
-    }
+    if(lo>=hi)return NULL;
     return RowSpan(b,s,lo&~31u,(hi+31u)&~31u);
 }
 
@@ -1025,8 +1032,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
         goto done;
     }
 #endif
-    if(work->ExtraCount<2)JP_RUN(&b->profile,JP_SPAN,span=TargetSpan(b,work->Job,
-        work->ExtraCount?work->ExtraJob[0]:NULL));
+    JP_RUN(&b->profile,JP_SPAN,span=TargetSpan(b,work));
     if(span)spanToken=work->Job->command[0].word[2];
 #ifdef J250_WP81_TIMING
     jp_start(&b->profile,JP_FLUSHLOOP);
