@@ -128,6 +128,23 @@ static BOOLEAN UsbMethod(PKEYS_EXT ext, ULONG name)
         out.Argument[0].Argument == 0x31464E55;
 }
 
+extern POBJECT_TYPE NTSYSAPI *IoDriverObjectType;
+NTKERNELAPI NTSTATUS NTAPI ObReferenceObjectByName(PUNICODE_STRING, ULONG,
+    PVOID, ACCESS_MASK, POBJECT_TYPE, KPROCESSOR_MODE, PVOID, PVOID *);
+
+/* Notify(BusCheck) queues work; it is not itself a release acknowledgement.
+ * The WP8.1 ChipIdea service is demand-loaded for this single controller.
+ * Fail closed on any lookup error other than a missing driver object. */
+static BOOLEAN UsbDriverGone(void)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Driver\\usbfnchipidea");
+    PVOID object;
+    NTSTATUS st = ObReferenceObjectByName(&name, OBJ_CASE_INSENSITIVE, NULL,
+        0, *IoDriverObjectType, KernelMode, NULL, &object);
+    if (NT_SUCCESS(st)) ObDereferenceObject(object);
+    return st == STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
 static VOID NTAPI PollKeys(PVOID context)
 {
     PKEYS_EXT ext = context;
@@ -147,9 +164,23 @@ static VOID NTAPI PollKeys(PVOID context)
     }
     BOOLEAN armed = FALSE;
     ULONG attempts = 0;
+    ULONG rundown = 0;
     while (KeWaitForSingleObject(&ext->StopEvent, Executive, KernelMode,
                                  FALSE, &delay) == STATUS_TIMEOUT) {
-        if (page && page[64] == 0x314E4655 && attempts < 3) {
+        if (page && page[64] == 0x314D5241) {
+            attempts = rundown = 0;
+        } else if (page && page[65] == 0x454D4954 &&
+                   (page[64] == 0x314E4957 || page[64] == 0x314E4655)) {
+            /* TIME: no host address for 60 s. Withdraw UFN0, then require
+             * a full second of driver absence before granting ownership. */
+            if (!rundown) {
+                if (UsbMethod(ext, 0x46464F55)) rundown = 1; // UOFF
+            } else if (!UsbDriverGone()) {
+                rundown = 1;
+            } else if (++rundown > 100) {
+                page[64] = 0x314B4342; // BCK1
+            }
+        } else if (page && page[64] == 0x314E4655 && attempts < 3) {
             ++attempts;
             /* Leave a visible disconnect before Windows enables the pullup. */
             LARGE_INTEGER detach;

@@ -21,7 +21,7 @@ foreach ($lib in 'hidclass') {
 }
 $flags = @(
     '--target=armv7-w64-windows-gnu', '-std=c11', '-ffreestanding', '-fno-builtin',
-    '-fno-stack-protector', '-O2', '-Wall', '-Wextra', '-Werror',
+    '-fno-stack-protector', '-Oz', '-Wall', '-Wextra', '-Werror',
     '-D_WIN32_WINNT=0x0603', '-DNTDDI_VERSION=0x06030000', '-D_ARM_',
     '-I', $source, '-isystem', $headerDirectory, '-isystem', $ddk
 )
@@ -30,7 +30,7 @@ if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 $linkArgs = @(
     '-flavor', 'link', '/machine:arm', '/driver', '/subsystem:native,6.03',
-    '/entry:DriverEntry', '/nodefaultlib', "/out:$target/J250Keys.sys",
+    '/entry:DriverEntry', '/nodefaultlib', '/merge:.rdata=.text', "/out:$target/J250Keys.sys",
     "$target/keys.obj", "$target/hidclass.lib", $kernel
 )
 & $linker @linkArgs
