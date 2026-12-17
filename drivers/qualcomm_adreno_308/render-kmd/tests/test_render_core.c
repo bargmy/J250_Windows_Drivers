@@ -207,10 +207,10 @@ static void test_slots_and_generation(void)
     a = buffer(1u, 1u, 3u); CHECK(a != handles[10]);
     OK(j250_rm_lookup(&manager, 1u, a, &r)); CHECK(r->segment_offset == 10u * 4096u);
     fixture(0x00100000u);
-    manager.resource[0].generation = 0x003ffffeu;
-    a = buffer(1u, 1u, 3u); CHECK(a == 0xfffffc01u);
+    manager.resource[0].generation = (UINT32_MAX >> J250_RENDER_SLOT_BITS) - 1u;
+    a = buffer(1u, 1u, 3u); CHECK(a == ((UINT32_MAX ^ J250_RENDER_MAX_RESOURCES) | 1u));
     OK(j250_rm_destroy(&manager, 1u, a)); CHECK(manager.resource[0].state == J250_RESOURCE_RETIRED);
-    a = buffer(1u, 1u, 3u); CHECK((a & 1023u) == 2u);
+    a = buffer(1u, 1u, 3u); CHECK((a & J250_RENDER_MAX_RESOURCES) == 2u);
     manager.resource[1].references = UINT32_MAX;
     CHECK(j250_rm_acquire(&manager, 1u, a) == J250_RENDER_EXHAUSTED);
     manager.resource[1].references = 0u;

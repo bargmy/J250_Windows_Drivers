@@ -8,7 +8,8 @@
 #include <stdint.h>
 #include "j250_render_wire.h"
 
-#define J250_RENDER_MAX_RESOURCES 1023u /* all nonzero ten-bit slots */
+#define J250_RENDER_SLOT_BITS 11u
+#define J250_RENDER_MAX_RESOURCES ((1u << J250_RENDER_SLOT_BITS) - 1u)
 #define J250_RENDER_MAX_ALLOCATION_BATCH 512u
 #define J250_RENDER_QUEUE_DEPTH 16u
 #define J250_RENDER_MAX_JOB_REFS 128u
@@ -39,6 +40,9 @@ struct j250_render_resource {
 struct j250_resource_manager {
     uint32_t capacity_bytes, max_dimension, live_count, external_placement;
     uint32_t live_pages;
+    /* Reset runs under the manager lock. Keep the per-slot reference tally
+     * off the small ARM kernel stack as the table grows. */
+    uint16_t reset_counts[J250_RENDER_MAX_RESOURCES];
     struct j250_render_resource resource[J250_RENDER_MAX_RESOURCES];
 };
 enum j250_scheduler_state {

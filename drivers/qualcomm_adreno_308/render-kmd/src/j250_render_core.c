@@ -2,7 +2,7 @@
 #include "j250_render_core.h"
 #include <string.h>
 
-#define SLOT_BITS 10u
+#define SLOT_BITS J250_RENDER_SLOT_BITS
 #define SLOT_MASK ((1u << SLOT_BITS) - 1u)
 #define GENERATION_MAX (UINT32_MAX >> SLOT_BITS)
 #define ALL_BINDS 0x000001ffu
@@ -751,12 +751,14 @@ int j250_sched_reset_after_halt(struct j250_render_scheduler *s, int quiesced,
                                struct j250_render_abort_report *report)
 {
     _Static_assert(J250_RENDER_QUEUE_DEPTH*J250_RENDER_MAX_JOB_REFS<=UINT16_MAX,"reset counts fit");
-    uint16_t counts[J250_RENDER_MAX_RESOURCES] = {0};
+    uint16_t *counts;
     uint32_t i, j, slot;
     int exhausted;
     if (!s || !s->manager || !report) return J250_RENDER_INVALID;
     if (s->state != J250_SCHED_RESETTING) return J250_RENDER_NOT_READY;
     if (!quiesced) return J250_RENDER_NEEDS_QUIESCE;
+    counts = s->manager->reset_counts;
+    memset(counts, 0, sizeof(s->manager->reset_counts));
     /* Validate all release obligations before mutating even the first one. */
     for (i = 0; i < s->count; ++i) {
         const struct j250_render_job *job = &s->queue[(s->head + i) % J250_RENDER_QUEUE_DEPTH];
