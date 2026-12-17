@@ -268,7 +268,7 @@ static int validate(const struct j250_a3xx_draw *d,const struct j250_a3xx_textur
         uint32_t priv_base = mrt_n + (d->custom_shaders && d->vtx_attr_count ? 0u : 1u) + 2u;
         for(i=0;i<count;i++) {
             uint32_t access;
-            if(i<mrt_n) access=(d->blend || (d->depth.format && d->depth.test_enable))?3u:2u;
+            if(i<mrt_n) access=j250_a3xx_target_access(d);
             else if(d->depth.format && i==count-1u) access=d->depth.write_enable?3u:1u;
             else if(i==priv_base || i==priv_base+1u) access=3u;
             else access=1u;

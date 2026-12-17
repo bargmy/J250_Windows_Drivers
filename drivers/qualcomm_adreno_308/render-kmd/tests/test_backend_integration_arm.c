@@ -402,17 +402,19 @@ static ULONG Setup(VOID)
         Display.Rotation=D3DKMDT_VPPR_IDENTITY;
         scan[960*2160]=0x77;source[0]=0x20;source[2176]=0x40;
         source[2160]=0x55;source[959*2176+2156]=0x66;
-        T(NT_SUCCESS(BindPrimary(Backend,pin.Token,540,960,2176)));
+        J250_BIND_CONTEXT binding={Backend,J250_VM_BASE};
+        T(NT_SUCCESS(BindPrimary(&binding,pin.Token,540,960,2176)));
         T(scan[0]==0x20&&scan[2160]==0x40&&scan[960*2160-4]==0x66&&scan[960*2160]==0x77);
         T(NT_SUCCESS(J250WddmRefresh(&Display,TRUE))&&!scan[0]);
         T(NT_SUCCESS(J250WddmRefresh(&Display,FALSE))&&scan[0]==0x20);
         pin.Count--;
-        T(BindPrimary(Backend,pin.Token,540,960,2176)==STATUS_INVALID_PARAMETER);
+        T(BindPrimary(&binding,pin.Token,540,960,2176)==STATUS_INVALID_PARAMETER);
         pin.Count++;
         Display.Rotation=D3DKMDT_VPPR_ROTATE270;
-        T(NT_SUCCESS(BindPrimary(Backend,pin.Token,960,540,3840)));
+        T(NT_SUCCESS(BindPrimary(&binding,pin.Token,960,540,3840)));
         T(scan[2156]==0x20&&scan[960*2160]==0x77);
-        T(NT_SUCCESS(BindPrimary(Backend,0,0,0,0))&&!Backend->PrimaryToken);
+        binding.Address=0;
+        T(NT_SUCCESS(BindPrimary(&binding,0,0,0,0))&&!Backend->PrimaryToken);
         RemoveEntryList(&pin.Link);Display.DirectWrites=FALSE;Display.Framebuffer=NULL;Display.FramebufferBytes=0;
         Display.ModeActive=FALSE;Display.Rotation=D3DKMDT_VPPR_IDENTITY;
     }

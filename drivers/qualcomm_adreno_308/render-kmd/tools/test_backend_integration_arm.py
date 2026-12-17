@@ -153,6 +153,10 @@ def main():
                     assert state.get('present')==r[0] and state['irql']==1 and not state['mutexes']
                     state['present']=0;state['irql']=0
                 elif symbol=='KeGetCurrentIrql':value=state['irql']
+                elif symbol=='KeGetCurrentThread':value=0x70001000
+                elif symbol=='KeSetPriorityThread':
+                    assert r[0]==0x70001000 and r[1]==12
+                    value=8
                 elif symbol=='KeInitializeSpinLock':put(r[0],0)
                 elif symbol=='KeAcquireSpinLockRaiseToDpc':
                     assert state['irql']<=2 and r[0] not in state['spins']

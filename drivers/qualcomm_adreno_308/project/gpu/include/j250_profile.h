@@ -16,6 +16,10 @@ enum j250_stage {
 };
 struct jp_stat { uint32_t calls,self,total,peak; };
 struct jp_frame { uint32_t id,end,draws,self[JP_COUNT]; };
+struct jp_scan {
+    uint32_t id,token,source,scanout,nonblack[2],different[2];
+};
+struct jp_input { uint32_t size,token,coverage; };
 struct jp_page {
     uint32_t magic,seq,hz,frames;
     struct jp_stat stats[JP_COUNT];
@@ -24,8 +28,15 @@ struct jp_page {
     uint32_t failure[6];
     uint32_t triples;
     uint32_t tile_cycles[4];
+    struct jp_scan scan[6];
+    struct jp_input inputs[12];
+    uint32_t input_count,lines;
 };
 struct jp_state {
+    struct jp_scan scan;
+    struct jp_input inputs[12];
+    uint32_t next_writer;
+    uint32_t input_count,lines;
     uint32_t ring_start;
     uint32_t triples;
     uint32_t tile_cycles[4];

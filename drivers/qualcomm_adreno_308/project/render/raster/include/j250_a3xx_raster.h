@@ -103,6 +103,11 @@ struct j250_a3xx_draw {
     uint32_t has_viewport, vp_x, vp_y, vp_w, vp_h, vp_zmin, vp_zmax;
     uint32_t poly_offset_scale, poly_offset_offset, depth_clip_disable;
 };
+static inline uint32_t j250_a3xx_target_access(const struct j250_a3xx_draw *d)
+{
+    return J250_A3XX_RASTER_WRITE |
+        ((d->blend || (d->depth.format && d->depth.test_enable)) ? J250_A3XX_RASTER_READ : 0u);
+}
 enum j250_a3xx_filter { J250_A3XX_POINT=0, J250_A3XX_LINEAR=1 };
 enum j250_a3xx_address_mode { J250_A3XX_CLAMP=0, J250_A3XX_REPEAT=1, J250_A3XX_MIRROR=2 };
 struct j250_a3xx_tex_binding {

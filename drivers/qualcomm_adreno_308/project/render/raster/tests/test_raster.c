@@ -433,6 +433,19 @@ static void fl93_features(void)
     d.regions[1]=(struct j250_a3xx_raster_region){0x10050000u,0x40000u,3u};
     d.region_count=2u;
     assert(j250_a3xx_build_draw(&d,words,J250_A3XX_RASTER_WORDS,&n)==J250_A3XX_RASTER_OK);
+    /* Match the WDDM backend: distinct color, shader/vertex and depth ranges.
+     * An opaque depth-tested draw must preserve pixels that fail Z. */
+    d.regions[2]=(struct j250_a3xx_raster_region){d.vertex_address,0x30000u,3u};
+    d.region_count=3u;
+    d.regions[0].bytes=d.target_bytes;
+    d.regions[0].access=j250_a3xx_target_access(&d);
+    assert(j250_a3xx_build_draw(&d,words,J250_A3XX_RASTER_WORDS,&n)==J250_A3XX_RASTER_OK);
+    d.regions[0].access=J250_A3XX_RASTER_WRITE;
+    rejects(d,J250_A3XX_RASTER_ADDRESS);
+    d.depth.test_enable=0;
+    assert(j250_a3xx_target_access(&d)==J250_A3XX_RASTER_WRITE);
+    d.depth.test_enable=1;
+    d.regions[0].access=j250_a3xx_target_access(&d);
     d.depth.address+=32u;rejects(d,J250_A3XX_RASTER_INVALID); /* must be 4096-aligned */
     d.depth.format=0u;
 

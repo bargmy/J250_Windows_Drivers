@@ -70,6 +70,22 @@ struct J250_WDDM_BACKEND {
 };
 #ifdef J250_WP81_TIMING
 _Static_assert(0x500+sizeof(struct jp_page)<=0xfe8 && 0xfe8+24<=J250_DISPLAY_HANDOFF_BYTES,"profile exceeds handoff");
+/* JFPB: keep cumulative clear/copy/draw counts for six recent large
+ * offscreen destinations across flips. Count commands, not completions. */
+static void TraceWriter(struct jp_state *p,const J250_KMD_ALLOCATION_SNAPSHOT *dst,ULONG shift)
+{
+    ULONG w=dst->Description.width,h=dst->Description.height;
+    if(w<256||h<256||(w==540&&h==960))return;
+    struct jp_input *v=p->inputs+6;
+    unsigned i=0;
+    while(i<6&&v[i].token!=dst->CoreHandle)i++;
+    if(i==6){
+        i=p->next_writer++%6;
+        v[i]=(struct jp_input){(w<<16)|h,dst->CoreHandle,0};
+    }
+    ULONG mask=1023u<<shift;
+    v[i].coverage=(v[i].coverage&~mask)|((v[i].coverage+(1u<<shift))&mask);
+}
 static void jp_charge(struct jp_state *p,uint32_t now)
 {
     if(p->depth){
@@ -120,9 +136,14 @@ static void jp_publish(J250_WDDM_BACKEND *b)
     p->frame.draws=b->Display->NativeDrawSuccess;
     out->seq=p->frame.id*2-1;
     J250MemoryBarrier();
-    out->magic=0x4150464a;out->hz=hz.LowPart;out->frames=p->frame.id;
+    out->magic=0x4250464a;out->hz=hz.LowPart;out->frames=p->frame.id;
     for(unsigned i=0;i<JP_COUNT;i++)out->stats[i]=p->stats[i];
     out->ring[p->frame.id%6u]=p->frame;
+    out->scan[p->frame.id%6u]=p->scan;
+    for(unsigned i=0;i<12;i++)out->inputs[i]=p->inputs[i];
+    out->input_count=p->input_count;
+    out->lines=p->lines;
+    p->input_count=0;
     out->triples=p->triples;
     for(unsigned i=0;i<4;i++)out->tile_cycles[i]=p->tile_cycles[i];
     for(unsigned i=0;i<6;i++)out->eligibility[i]=p->eligibility[i];
@@ -427,7 +448,6 @@ static void TracePixels(J250_WDDM_BACKEND *b,J250_PAGE_PIN *pin,ULONG bytes,ULON
 #endif
 #ifdef J250_WP81_RENDER
 static NTSTATUS LeaveRaster(J250_WDDM_BACKEND *b);
-#ifdef J250_WP81_TIMING
 /* The inherited panel scans the same BGRX surface we write. Start the
  * top-down transfer behind the beam, leaving time to write the first rows
  * before scan wraps. The validated 710 x 976 timing is ~17 us per line.
@@ -438,14 +458,17 @@ static void PaceFlip(J250_WDDM_BACKEND *b)
     const volatile ULONG *regs=d->Timing;
     if(!regs||KeGetCurrentIrql()!=PASSIVE_LEVEL||!(regs[0]&1u))return;
     JP_SCOPE(pace,&b->profile,JP_PACE);
-    ULONG start=KeQueryInterruptTime(),line=regs[0xb0/4],initial=line;
+    ULONG start=KeQueryInterruptTime(),line=regs[0xb0/4];
+#ifdef J250_WP81_TIMING
+    ULONG initial=line;
+#endif
     /* A delayed worker may miss the window even after waking on time.
      * Re-sample before release and allow one more scan only on a miss.
      * Bound the wait if timing stops advancing during a power transition. */
     for(unsigned tries=0;tries<16&&line<976u;tries++){
-        if(line>=720u&&line<938u){
+        if(line>=720u&&line<816u){
             line=regs[0xb0/4];
-            if(line>=720u&&line<938u)break;
+            if(line>=720u&&line<816u)break;
             if(line>=976u)break;
         }
         /* Aim eight lines inside the safe window. Starting the copy near
@@ -460,14 +483,15 @@ static void PaceFlip(J250_WDDM_BACKEND *b)
         if(!(regs[0]&1u)||b->Stopping)break;
         line=regs[0xb0/4];
     }
+#ifdef J250_WP81_TIMING
     if(d->Handoff){
         volatile ULONG *p=(volatile ULONG *)((volatile UCHAR *)d->Handoff+0x1f4);
         p[0]=(initial<<16)|(line&65535u);
         p[1]++;
-        if(line<720u||line>=938u)p[2]++;
+        if(line<720u||line>=816u)p[2]++;
     }
-}
 #endif
+}
 #endif
 static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULONG pitch,ULONG flipGpu)
 {
@@ -501,11 +525,34 @@ static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULO
             op.destination_gpu=d->Snapshot.FramebufferAddress;
             op.destination_pitch=d->Snapshot.Pitch;
             op.width=w;op.height=h;op.destination_bpp=4;
-#ifdef J250_WP81_TIMING
             PaceFlip(b);
+#ifdef J250_WP81_TIMING
+            if(d->Timing)b->profile.lines=d->Timing[0xb0/4]<<16;
 #endif
             JP_RUN(b->Lease.Core->profile,JP_FLIP,status=GpuStatus(j250_gpu_transfer_raw32(b->Lease.Core,&op,0,0,GPU_WAIT_US)));
             if(!NT_SUCCESS(status))return status;
+#ifdef J250_WP81_TIMING
+            /* Sample only completed, pinned portrait flips. Ignore the panel's
+             * unused alpha byte. Publish with the matching worker frame. */
+            if(b->Lease.Core->profile){
+                JP_SCOPE(compare,&b->profile,JP_TRACE);
+                if(d->Timing)b->profile.lines|=d->Timing[0xb0/4]&65535u;
+                struct jp_scan s={0};
+                s.id=b->profile.frame.id+1;
+                s.token=token;
+                J250MemoryBarrier();
+                for(ULONG i=0;i<64;i++){
+                    ULONG x=((i%8)*2+1)*w/16,y=((i/8)*2+1)*h/16;
+                    ULONG a=((const volatile ULONG *)((const UCHAR *)pin->Cpu+y*pitch))[x]&0xffffffu;
+                    ULONG z=((const volatile ULONG *)(d->Framebuffer+y*d->Snapshot.Pitch))[x]&0xffffffu;
+                    s.source=s.source*16777619u^a;
+                    s.scanout=s.scanout*16777619u^z;
+                    if(a)s.nonblack[i/32]|=1u<<(i%32);
+                    if(a!=z)s.different[i/32]|=1u<<(i%32);
+                }
+                b->profile.scan=s;
+            }
+#endif
         }else
 #else
         UNREFERENCED_PARAMETER(flipGpu);
@@ -810,6 +857,9 @@ static NTSTATUS ExecuteCommand(J250_WDDM_BACKEND *b,const struct j250_render_com
        dx>ds->width||width>ds->width-dx||dy>ds->height||height>ds->height-dy||
        (!fill&&(sx>ss->width||width>ss->width-sx||sy>ss->height||height>ss->height-sy)))
         return STATUS_INVALID_PARAMETER;
+#ifdef J250_WP81_TIMING
+    TraceWriter(&b->profile,dst,fill?0u:10u);
+#endif
     /* Narrow clears already require CPU access. Quiesce once per rectangle. */
     if(fill&&bpp<4U)
         return CpuRows(b,NULL,0,dst,ds->offset+dy*ds->row_pitch+dx*bpp,
@@ -1074,7 +1124,9 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
         const uint32_t *custom_textures[J250_A3XX_MAX_TEXTURES]={0};
         const uint32_t *custom_attrs[J250_A3XX_MAX_VTX_ATTRS]={0};
         uint32_t custom_attr_count=0u, custom_var_cmds=0u, custom_tex_count=0u;
+#ifdef J250_WP81_RENDER
         unsigned firstTextured=0;
+#endif
         ULONG pass=0,extras=work->ExtraCount;
         const struct j250_render_job *job=work->Job;
         /* Share a tile only across complete independent scenes. A repeated
@@ -1321,7 +1373,8 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                         dr->poly_offset_offset=custom_raster[9];
                         dr->base_vertex_offset=(int32_t)custom_raster[10];
                     }
-                    dr->regions[rc++]=(struct j250_a3xx_raster_region){dr->target_address,dr->target_bytes,dr->blend?3u:2u};
+                    dr->regions[rc++]=(struct j250_a3xx_raster_region){
+                        dr->target_address,dr->target_bytes,j250_a3xx_target_access(dr)};
                     if(vbb)dr->regions[rc++]=(struct j250_a3xx_raster_region){dr->vertex_address,dr->vertex_bytes,1u};
                     for(k=0;k<custom_attr_count;k++){
                         const J250_KMD_ALLOCATION_SNAPSHOT *avb=Binding(b,custom_attrs[k][2]);
@@ -1409,12 +1462,41 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                         if(!NT_SUCCESS(status))break;
                     }
                     dr->region_count=rc;
+#ifdef J250_WP81_TIMING
+                    TraceWriter(&b->profile,dst,20u);
+                    /* Sample large color layers while their read bindings
+                     * are pinned, before dispatch. Record coverage only. */
+                    if(tex && tex->Description.width>=256 && tex->Description.height>=256 &&
+                       PixelBytes(tex->Description.format)==4 && tex->SubresourceCount){
+                        J250_PAGE_PIN *pin=FindPin(b,tex->CoreHandle,0);
+                        ULONG w=tex->Description.width,h=tex->Description.height;
+                        ULONG pitch=tex->Subresource[0].row_pitch;
+                        if(pin&&pin->Cpu&&pitch>=4u*w&&(ULONGLONG)pitch*h<=(ULONGLONG)pin->Count*PAGE_SIZE){
+                            JP_SCOPE(layer,&b->profile,JP_TRACE);
+                            ULONG rgb=0,alpha=0;
+                            for(ULONG j=0;j<16;j++){
+                                ULONG x=(2*(j%4)+1)*w/8,y=(2*(j/4)+1)*h/8;
+                                ULONG v=((const volatile ULONG *)((const UCHAR *)pin->Cpu+y*pitch))[x];
+                                rgb+=!!(v&0xffffffu);alpha+=!!(v>>24);
+                            }
+                            struct jp_input *prev=&b->profile.inputs[(b->profile.input_count+5u)%6u];
+                            if(!b->profile.input_count||prev->token!=tex->CoreHandle||
+                               (prev->coverage>>16)!=(dst->CoreHandle&65535u))
+                            b->profile.inputs[b->profile.input_count++%6u]=(struct jp_input){
+                                (w<<16)|h,tex->CoreHandle,(dst->CoreHandle<<16)|(dr->blend<<14)|
+                                ((tex->Description.format&15u)<<10)|(alpha<<5)|rgb};
+                        }
+                    }
+#endif
                     ++b->Display->NativeDrawAttempts;
                     unsigned textured=tex!=NULL||custom_tex_count!=0u;
                     if(pass){
                         b->ExtraTile[pass-1].textured=textured;
                         b->ExtraTile[pass-1].second=pass<extras?&b->ExtraTile[pass]:NULL;
-                    }else firstTextured=textured;
+                    }
+#ifdef J250_WP81_RENDER
+                    else firstTextured=textured;
+#endif
                     if(pass<extras){
                         if(!work->ExtraCount)++pass;
                         continue;
@@ -1479,7 +1561,9 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
 #endif
                         {
                             core->io.write32(core->io.context,0x40U,clock);
+#ifdef J250_TEST_DIRECT_PIPE
                             b->ClockSaved=FALSE;
+#endif
                         }
                         b->RasterContext=work->ContextId;
                     }else{
@@ -1553,6 +1637,14 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                 if((c[0]==J250_RENDER_COPY_TEXTURE2D&&c[3]==b->PrimaryToken)||
                    ((c[0]==J250_RENDER_CLEAR_TEXTURE2D||c[0]==J250_RENDER_COLOR_VERTEX||
                      c[0]==J250_RENDER_TEXTURE_VERTEX||c[0]==J250_RENDER_CUSTOM_STATE)&&c[2]==b->PrimaryToken)){
+#ifdef J250_WP81_RENDER
+                    /* The passive worker also publishes direct front-buffer
+                     * writes. Keep power and source-binding callbacks nonwaiting. */
+                    J250_DEVICE *d=b->Display;
+                    if(d->Visible&&d->ModeActive&&!d->PathPoweredOff&&
+                       d->AdapterPower==PowerDeviceD0&&d->MonitorPower==PowerDeviceD0)
+                        PaceFlip(b);
+#endif
                     status=CopyPrimary(b,b->PrimaryToken,b->PrimaryWidth,b->PrimaryHeight,b->PrimaryPitch,0);
                     CHARGE(FlipTicks);
                     break;
