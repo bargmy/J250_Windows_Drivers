@@ -473,12 +473,18 @@ static NTSTATUS pnp(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION stack)
 }
 
 
+/* ResetApp needs exclusive access to Data. The RAM disk must not start
+ * MainOS workers that open DPP.img and MMOS.img on that volume. */
+#ifndef J250F_UPDATE_OS
 #include "J250fImages.h"
+#endif
 
 static NTSTATUS NTAPI dispatch(PDEVICE_OBJECT device, PIRP irp)
 {
+#ifndef J250F_UPDATE_OS
     if (device == Images[0].Device || device == Images[1].Device)
         return image_dispatch(*(WP_IMAGE **)device->DeviceExtension, irp);
+#endif
     FILTER *filter = device->DeviceExtension;
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
     trace(1, irp, stack->MajorFunction | ((ULONG)stack->MinorFunction << 8) |
@@ -605,7 +611,11 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path)
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i)
         driver->MajorFunction[i] = dispatch;
     driver->DriverExtension->AddDevice = add_device;
+#ifdef J250F_UPDATE_OS
+    driver->DriverUnload = unload;
+#else
     (void)unload; /* Image threads live until shutdown. */
     IoRegisterDriverReinitialization(driver, start_images, NULL);
+#endif
     return STATUS_SUCCESS;
 }

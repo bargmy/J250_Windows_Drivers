@@ -276,8 +276,13 @@ enum j250f_view_status j250f_view_select_os(struct j250f_storage_view *view,
         ++matches;
     }
     if (!matches) {
+#ifdef J250F_UPDATE_OS
+        /* Never expose the RT layout to the WP reset formatter. */
+        return J250F_VIEW_BAD_GPT;
+#else
         view->sectors = SYNTHETIC_SECTORS;
         return J250F_VIEW_OK;
+#endif
     }
     if (matches != WP_COUNT || !valid_partition(entries, &system_part) ||
         !equal_bytes(entries + 44U * ENTRY_SIZE, system_part.type, 16))

@@ -1,4 +1,4 @@
-param([string]$Output = "build", [switch]$Trace)
+param([string]$Output = "build", [switch]$Trace, [switch]$UpdateOS)
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -25,6 +25,7 @@ $flags = @(
     '-isystem', $headerDirectory, '-isystem', $ddk, '-I', $source
 )
 if ($Trace) { $flags += '-DJ250F_FILTER_TRACE=1' }
+if ($UpdateOS) { $flags += '-DJ250F_UPDATE_OS=1' }
 & $clang @flags -c "$source/J250fStorageFilter.c" -o "$target/storage-filter.obj"
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 & $clang @flags -c "$core/j250f_storage_view.c" -o "$target/storage-view.obj"

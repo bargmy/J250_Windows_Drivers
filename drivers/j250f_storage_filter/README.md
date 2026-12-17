@@ -25,6 +25,18 @@ Run in this directory with PowerShell and LLVM-MinGW on PATH. The toolchain must
 
 The unsigned output is build/J250fStorageFilter.sys. The script adjusts a local copy of wdm.h for the 0x28-byte ARM32 IO_STACK_LOCATION. The filter checks the expected IRP and stack offsets at compile time. The default build leaves firmware-specific tracing disabled.
 
+For **WP8.1 UpdateOS only**, use `.\build.ps1 -UpdateOS -Output build/update`.
+This variant requires the WP signatures on p46, p45 and p48, rejects RT
+fallback, and leaves Data free of open DPP/MMOS image handles for ResetApp.
+Keep the regular image-enabled filter in MainOS. The WP view maps EFIESP,
+MainOS and Data at virtual LBAs 131072, 442368 and 5373952 respectively,
+with lengths 131072, 4925792 and 16777216 sectors. The two-volume table
+above describes the RT view only.
+
+Compile `tests/update_os.c` with `core/j250f_storage_view.c`, `-I core`
+and `-DJ250F_UPDATE_OS=1`. Pass a local 69-sector fixture as described
+in the test header. The test only reads the fixture.
+
 ## Host regression test
 
 ```powershell
