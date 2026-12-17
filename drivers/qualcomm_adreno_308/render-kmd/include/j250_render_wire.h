@@ -11,6 +11,14 @@
 #define J250_RENDER_BATCH_MAGIC 0x3142524au /* JRB1 */
 #define J250_RENDER_USER_ABI_VERSION 0x00020002u
 #define J250_RENDER_USER_BATCH_MAGIC 0x3242524au /* JRB2 */
+/* Negotiated diagnostic packets only. The two metadata words have no
+ * effect on command validation, resource access or execution. */
+#define J250_RENDER_DIAG_MAGIC 0x3244524au /* JRD2 */
+enum j250_batch_reason {
+    JBR_OTHER, JBR_CLEAR, JBR_MAP, JBR_TARGET, JBR_CONSTANT, JBR_VERTEX,
+    JBR_INDEX, JBR_REPACK, JBR_CHAIN, JBR_COMMANDS, JBR_LIST, JBR_SHARED,
+    JBR_FRONT, JBR_PRESENT, JBR_FLUSH, JBR_HAZARD, JBR_COUNT
+};
 #define J250_RENDER_ADAPTER_MAGIC 0x3241524au /* JRA2 */
 #define J250_RENDER_ADAPTER_INFO_BYTES 32u
 #define J250_RENDER_MAX_ALLOCATION_LIST 128u

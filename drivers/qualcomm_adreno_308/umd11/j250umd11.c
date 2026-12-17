@@ -71,13 +71,24 @@ static int buffers(Device *d,void *cmd,UINT bytes,D3DDDI_ALLOCATIONLIST *list,UI
 }
 /* Only complete draw records may survive a DDI return. The runtime owns the
  * command and allocation buffers until RenderCb exchanges them. */
-static BOOL drainDraws(Device *d)
+static BOOL drainBatch(Device *d,UINT reason)
 {
     if(!d->stagedDraws)return TRUE;
     if(FAILED(d->failure))return FALSE;
     D3DDDICB_RENDER r={0};
     r.NumAllocations=d->stagedEntries;r.hContext=d->context;
-    r.CommandLength=((struct j250_render_batch_header*)d->commands)->total_bytes;
+    struct j250_render_batch_header *header=d->commands;
+    r.CommandLength=header->total_bytes;
+#ifdef J250_TRACE_FRAME
+    if(d->batchTrace){
+        header->magic=J250_RENDER_DIAG_MAGIC;
+        header->reserved[0]=reason;
+        header->reserved[1]=d->uploadBytes;
+        d->uploadBytes=0;
+    }
+#else
+    (void)reason;
+#endif
     d->stagedDraws=d->stagedEntries=0;
     d->failure=d->cb->pfnRenderCb(d->rt,&r);
     if(SUCCEEDED(d->failure)&&!buffers(d,r.pNewCommandBuffer,r.NewCommandBufferSize,
@@ -85,9 +96,10 @@ static BOOL drainDraws(Device *d)
     if(FAILED(d->failure)){fail(d,d->failure);return FALSE;}
     return TRUE;
 }
+static BOOL drainDraws(Device *d){return drainBatch(d,JBR_OTHER);}
 static void submitRect(Device *d,Texture *dst,Texture *src,UINT pixel,UINT x,UINT y,UINT dx,UINT dy,UINT wdt,UINT hgt)
 {
-    if(!drainDraws(d))return;
+    if(!drainBatch(d,JBR_CLEAR))return;
     Batch batch={0};
     D3DDDICB_RENDER request={0};
     UINT *w=batch.command.word;
@@ -179,7 +191,7 @@ static BOOL dxgiToWireFormat(DXGI_FORMAT f,UINT *wire,UINT *bpp,UINT *isBc);
 static HRESULT lockTexture(Device *d,Texture *t,UINT access,UINT flags,D3D10DDI_MAPPED_SUBRESOURCE *out)
 {
     D3DDDICB_LOCK lock={0};
-    if(!drainDraws(d))return d->failure;
+    if(!drainBatch(d,JBR_MAP))return d->failure;
     if(FAILED(d->failure))return d->failure;
     if(!d->cb->pfnLockCb||!d->cb->pfnUnlockCb)return DXGI_ERROR_UNSUPPORTED;
     if(t->mapped||t->offered||!t->allocation)return E_INVALIDARG;
@@ -719,7 +731,7 @@ static void APIENTRY bindTargets(D3D10DDI_HDEVICE h,const D3D10DDI_HRENDERTARGET
     Device *d=h.pDrvPrivate;
     (void)unbind;(void)uavs;(void)counts;(void)start;(void)first;
     if(d->stagedDraws&&d->target&&(!n||!views||views->pDrvPrivate!=d->target))
-        if(!drainDraws(d))return;
+        if(!drainBatch(d,JBR_TARGET))return;
     d->target=NULL;d->depthView=NULL;
     View *dv=depth.pDrvPrivate;
     if(n>1 || (n && !views) || nu || updated||
@@ -920,7 +932,9 @@ static BOOL uploadBuffer(Device *d,const void *data,UINT len,UINT bindFlags,D3DK
 {
     if(*allocOut && !refresh)return TRUE;
     for(UINT i=0;i<d->stagedEntries;i++)
-        if(d->list[i].hAllocation==*allocOut&&!drainDraws(d))return FALSE;
+        if(d->list[i].hAllocation==*allocOut&&!drainBatch(d,attr?JBR_REPACK:
+            bindFlags==J250_RENDER_BIND_CONSTANT_BUFFER?JBR_CONSTANT:
+            bindFlags==J250_RENDER_BIND_INDEX_BUFFER?JBR_INDEX:JBR_VERTEX))return FALSE;
     if(!d->cb->pfnAllocateCb||!d->cb->pfnLockCb||!d->cb->pfnUnlockCb||!len)return FALSE;
     D3DKMT_HANDLE h=*allocOut;
     BOOL newlyAllocated=FALSE;
@@ -949,6 +963,9 @@ static BOOL uploadBuffer(Device *d,const void *data,UINT len,UINT bindFlags,D3DK
         return FALSE;
     }
     *allocOut=lk.hAllocation;
+#ifdef J250_TRACE_FRAME
+    d->uploadBytes+=len;
+#endif
     return TRUE;
 }
 static BOOL ensureBufferGpu(Device *d,const void *data,UINT len,UINT bindFlags,D3DKMT_HANDLE *allocOut,BOOL refresh)
@@ -1264,7 +1281,7 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
      * Submit before a target switch so sampling the old target gets a real
      * texture index and the producer retires before its consumer. */
     if(d->stagedDraws && (d->list[0].hAllocation!=t->allocation || (pending&&!continuation))){
-        if(!drainDraws(d))IR3_REJECT();
+        if(!drainBatch(d,pending?JBR_CHAIN:JBR_TARGET))IR3_REJECT();
     }
     /* A packed vertex upload can itself drain the previous range. */
     if(!d->stagedDraws)continuation=FALSE;
@@ -1307,7 +1324,7 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
            finalEntries<=d->listEntries)break;
         if(append){
             /* Flush the completed portion and retry in fresh buffers. */
-            if(!drainDraws(d))IR3_REJECT();
+            if(!drainBatch(d,overflow?JBR_LIST:JBR_COMMANDS))IR3_REJECT();
             continuation=FALSE;
             continue;
         }
@@ -1432,11 +1449,13 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
             return TRUE;
         }
         *pending=0;
-        drainDraws(d);
-    }else if((t->misc&D3D10_DDI_RESOURCE_MISC_SHARED)||(t->bind&D3D10_DDI_BIND_PRESENT)){
-        /* A presentable surface can be consumed outside this context even
-         * without MISC_SHARED. Publish its producer before returning. */
-        drainDraws(d);
+        drainBatch(d,JBR_CHAIN);
+    }else if((t->misc&D3D10_DDI_RESOURCE_MISC_SHARED)||
+             ((t->bind&D3D10_DDI_BIND_PRESENT)&&!depIdx)){
+        /* Private depth draws use the ordered batch until Present, Flush,
+         * a binding hazard or an upload. Publish shared and compositor
+         * surfaces immediately, including depth-free front-buffer draws. */
+        drainBatch(d,(t->misc&D3D10_DDI_RESOURCE_MISC_SHARED)?JBR_SHARED:JBR_FRONT);
     }
     return TRUE;
     #undef vm
@@ -2106,7 +2125,7 @@ static HRESULT APIENTRY presentFrame(DXGI_DDI_ARG_PRESENT *a)
     presentStep(d,7);
     if(a->Flags.Flip&&!(src->bind&D3D10_DDI_BIND_PRESENT))return DXGI_ERROR_UNSUPPORTED;
     presentStep(d,8);
-    if(!drainDraws(d))return d->failure;
+    if(!drainBatch(d,JBR_PRESENT))return d->failure;
     if(FAILED(d->failure))return d->failure;
     p.hContext=d->context;p.pDXGIContext=a->pDXGIContext;
     p.hSrcAllocation=src->allocation;p.hDstAllocation=dst?dst->allocation:0;
@@ -2249,7 +2268,7 @@ static void APIENTRY flushImmediate(D3D10DDI_HDEVICE h)
 {
     frameStep(((Device*)h.pDrvPrivate),26);
     Device *d=h.pDrvPrivate;
-    if(!drainDraws(d))return;
+    if(!drainBatch(d,JBR_FLUSH))return;
     if(FAILED(d->failure))fail(d,d->failure);
 }
 static SIZE_T APIENTRY layoutSize(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATEELEMENTLAYOUT *a)
@@ -2626,6 +2645,16 @@ static HRESULT APIENTRY createDevice(D3D10DDI_HADAPTER h,D3D10DDIARG_CREATEDEVIC
     memset(d,0,sizeof(*d));d->ddiInterface=a->Interface;d->cb=a->pKTCallbacks;d->rt=a->hRTDevice.handle;
 #ifdef J250_WP81_TRACE
     d->traceHandle=h;
+#ifdef J250_TRACE_FRAME
+    /* Probe once per device. Older drivers keep receiving ordinary JRB2. */
+    TraceAdapter *trace=traceAdapter(h);
+    if(trace){
+        UINT probe[48]={0};
+        D3DDDICB_QUERYADAPTERINFO q={0};
+        q.pPrivateDriverData=probe;q.PrivateDriverDataSize=sizeof(probe);
+        d->batchTrace=SUCCEEDED(trace->query(trace->rt,&q))&&probe[0]==J250_RENDER_DIAG_MAGIC;
+    }
+#endif
 #endif
     {
         WCHAR strictVal[8]={0};

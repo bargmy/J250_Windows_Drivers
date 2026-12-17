@@ -138,6 +138,18 @@ static UINT testNativeBatch(void){
     T(submitCustomIr3Draw(&dev,&b,NULL,4,12,0,FALSE,TRUE,1,0,0,0,16,16,NULL,TRUE));
     T(published==9&&wire[0][8+16]==J250_RENDER_CUSTOM_CONSTANTS);
     T(wire[0][8+16+11]==12&&wire[0][8+16+13]==12&&wire[0][8+16+14]==15);
+    /* A private swap-chain buffer with depth can defer publication until
+     * a hazard or presentation. Both targets must remain writable. */
+    static Texture z;static View depth;
+    z.owner=&dev;z.allocation=16;z.isDepth=1;depth.resource=&z;dev.depthView=&depth;
+    T(STAGE(&b,NULL)&&STAGE(&b,NULL)&&published==9&&dev.stagedEntries==5);
+    T(refs[1][0].WriteOperation&&refs[1][3].WriteOperation&&refs[1][3].hAllocation==16);
+    T(wire[1][8+3]==3&&wire[1][8+4*16+3]==3);
+    resourceHazard(h,(D3D10DDI_HRESOURCE){&z});
+    T(published==10&&!dev.stagedDraws);
+    b.misc=D3D10_DDI_RESOURCE_MISC_SHARED;
+    T(STAGE(&b,NULL)&&published==11&&!dev.stagedDraws);
+    dev.depthView=NULL;
     #undef STAGE
     return 0;
 }

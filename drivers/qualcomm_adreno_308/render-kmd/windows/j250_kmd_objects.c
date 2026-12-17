@@ -1060,6 +1060,15 @@ static NTSTATUS prepare_packet(CONST HANDLE handle,DXGKARG_RENDER *args,BOOLEAN 
     }else status=J250SafeCopyCommand(p->Payload->Wire,args->pCommand,args->CommandLength);
     if(!NT_SUCCESS(status)){ExFreePoolWithTag(p,OBJECT_TAG);return STATUS_INVALID_USER_BUFFER;}
     h=(struct j250_render_batch_header *)p->Payload->Wire;
+#ifdef J250_WP81_TIMING
+    ULONG drainTag=0,uploadBytes=0;
+    if(!present&&!gdi&&h->magic==J250_RENDER_DIAG_MAGIC&&h->reserved[0]<JBR_COUNT){
+        drainTag=h->reserved[0]+1u;
+        uploadBytes=h->reserved[1];
+        h->magic=J250_RENDER_USER_BATCH_MAGIC;
+        h->reserved[0]=h->reserved[1]=0;
+    }
+#endif
     if(h->magic!=J250_RENDER_USER_BATCH_MAGIC||h->version!=J250_RENDER_USER_ABI_VERSION){
         ExFreePoolWithTag(p,OBJECT_TAG);return STATUS_GRAPHICS_DRIVER_MISMATCH;
     }
@@ -1161,6 +1170,10 @@ static NTSTATUS prepare_packet(CONST HANDLE handle,DXGKARG_RENDER *args,BOOLEAN 
 #endif
     status=status_of(j250_prepare_job(a->Manager,CORE_OWNER,c->Identifier,p->Payload->Wire,args->CommandLength,&p->Payload->Job));
     if(!NT_SUCCESS(status))goto fail;
+#ifdef J250_WP81_TIMING
+    p->Payload->Job.drain_tag=drainTag;
+    p->Payload->Job.upload_bytes=uploadBytes;
+#endif
     pinned=TRUE;
     KeAcquireSpinLock(&a->RenderLock,&old);
     if(a->RenderState!=RENDER_RUNNING){
@@ -1708,7 +1721,8 @@ static NTSTATUS notify_source(BOOLEAN worker,J250_RENDER_KMD_ADAPTER *a,DXGK_INT
 #define notify_scheduler(...) notify_source(FALSE,__VA_ARGS__)
 #if defined(J250_WP81_RENDER) || defined(J250_TEST_TILE_PAIR)
 /* Only pair complete single-draw packets already owned by this queue.
- * The only write is the color target. The backend checks live scanout
+ * Direct draws must share both color and depth targets and may not
+ * sample either writable attachment. The backend checks live scanout
  * under its mutex; primary-capable back buffers are not necessarily live.
  * The direct path renders each scene as its own ordered submission, so it
  * does not require shared tiles, blend mode or overlapping rectangles. */
@@ -1717,17 +1731,17 @@ static const struct j250_render_job *tile_candidate(const J250_KMD_RENDER_PACKET
     if(p->Present||p->NullRendering||p->ContextSwitch||!p->Payload)return NULL;
     const struct j250_render_job *j=&p->Payload->Job;
     const uint32_t *s=j->command[0].word;
-    if(j->command_count<2||s[0]!=J250_RENDER_CUSTOM_STATE||s[3]||s[7]==s[2]||
+    if(j->command_count<2||s[0]!=J250_RENDER_CUSTOM_STATE||s[7]==s[2]||
 #ifdef J250_TEST_DIRECT_BLEND
-       (s[15]&3u)==3u||
+       (s[3]&&s[7]==s[3])||
 #else
-       !(s[15]&3u)||(s[15]&3u)==3u||
+       s[3]||!(s[15]&3u)||(s[15]&3u)==3u||
 #endif
        j->command[j->command_count-1].word[0]!=J250_RENDER_CUSTOM_DRAW)return NULL;
     for(ULONG i=1;i+1<j->command_count;i++){
         const uint32_t *w=j->command[i].word;
         if(w[0]<J250_RENDER_CUSTOM_CONSTANTS||w[0]>J250_RENDER_CUSTOM_RASTER||
-           (w[0]==J250_RENDER_CUSTOM_TEXTURE&&w[3]==s[2]))return NULL;
+           (w[0]==J250_RENDER_CUSTOM_TEXTURE&&(w[3]==s[2]||(s[3]&&w[3]==s[3]))))return NULL;
     }
     return j;
 }
@@ -1799,7 +1813,8 @@ NTSTATUS J250RenderKmdDequeue(J250_RENDER_KMD_ADAPTER *a,J250_KMD_RENDER_WORK *w
             if(k)work->TileFlags|=16u;
             if(k&&j->command[0].word[2]==k->command[0].word[2])work->TileFlags|=32u;
             if(k&&q->Context==p->Context&&q->Epoch==p->Epoch&&q->Fence==p->Fence+1u+work->ExtraCount&&
-               j->command[0].word[2]==k->command[0].word[2]
+               j->command[0].word[2]==k->command[0].word[2]&&
+               j->command[0].word[3]==k->command[0].word[3]
 #ifndef J250_TEST_DIRECT_BLEND
                &&overlapping_draws(j,k)
 #endif

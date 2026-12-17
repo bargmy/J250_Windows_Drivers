@@ -145,6 +145,13 @@ static NTSTATUS APIENTRY DisplayQuerySegments(CONST HANDLE handle, CONST DXGKARG
     if(!args)return STATUS_INVALID_PARAMETER;
 #ifdef J250_WP81_RENDER
     if(args->Type==DXGKQAITYPE_UMDRIVERPRIVATE && a){
+#ifdef J250_WP81_TIMING
+        if(!args->InputDataSize && args->pOutputData && args->OutputDataSize==192){
+            RtlZeroMemory(args->pOutputData,192);
+            *(ULONG *)args->pOutputData=J250_RENDER_DIAG_MAGIC;
+            return STATUS_SUCCESS;
+        }
+#endif
         if(!args->InputDataSize && args->pOutputData && args->OutputDataSize>=64 &&
            args->OutputDataSize<192 && !(args->OutputDataSize&3)){
             J250_DEVICE *d=handle;

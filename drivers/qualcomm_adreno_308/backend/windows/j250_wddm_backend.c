@@ -136,9 +136,10 @@ static void jp_publish(J250_WDDM_BACKEND *b)
     p->frame.draws=b->Display->NativeDrawSuccess;
     out->seq=p->frame.id*2-1;
     J250MemoryBarrier();
-    out->magic=0x4250464a;out->hz=hz.LowPart;out->frames=p->frame.id;
+    out->magic=0x4350464a;out->hz=hz.LowPart;out->frames=p->frame.id;
     for(unsigned i=0;i<JP_COUNT;i++)out->stats[i]=p->stats[i];
-    out->ring[p->frame.id%6u]=p->frame;
+    out->ring[p->frame.id%5u]=p->frame;
+    out->detail=p->detail;
     out->scan[p->frame.id%6u]=p->scan;
     for(unsigned i=0;i<12;i++)out->inputs[i]=p->inputs[i];
     out->input_count=p->input_count;
@@ -1005,6 +1006,31 @@ static PMDL TargetSpan(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *work)
     return RowSpan(b,s,lo&~31u,(hi+31u)&~31u);
 }
 
+#ifdef J250_WP81_TIMING
+static void ProfileJob(struct jp_detail *d,const struct j250_render_job *j)
+{
+    unsigned draws=0,depth=0,hasDepth=0;
+    _Static_assert(JBR_COUNT==16,"profile drain histogram");
+    for(unsigned i=0;i<j->command_count;i++){
+        const uint32_t *w=j->command[i].word;
+        switch(w[0]){
+        case J250_RENDER_CUSTOM_STATE:depth=!!w[3];break;
+        case J250_RENDER_CUSTOM_DRAW:
+            ++draws;d->vertices+=w[2];d->depth_draws+=depth;hasDepth|=depth;break;
+        case J250_RENDER_CLEAR_TEXTURE2D:++d->clears;break;
+        case J250_RENDER_COPY_TEXTURE2D:++d->copies;break;
+        }
+    }
+    if(!draws)return;
+    d->commands+=j->command_count;d->refs+=j->reference_count;
+    d->depth_jobs+=hasDepth;d->uploads+=j->upload_bytes;
+    ++d->batches[draws==1?0:draws==2?1:draws<=4?2:draws<=8?3:4];
+    if(j->drain_tag && j->drain_tag<=JBR_COUNT){
+        ++d->drains[j->drain_tag-1];
+        if(hasDepth)++d->depth_drains[j->drain_tag-1];
+    }else ++d->untagged;
+}
+#endif
 static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *work,BOOLEAN *split)
 {
     PMDL span=NULL;
@@ -1101,9 +1127,17 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
                 span=part;spanToken=b->Bindings[i].CoreHandle;
             }
         }
+        PMDL flush=part?part:span&&b->Bindings[i].CoreHandle==spanToken?span:pin->Mdl;
+#ifdef J250_WP81_TIMING
+        ULONG flags=b->Bindings[i].Description.bind_flags;
+        unsigned kind=b->Bindings[i].WriteAccess?((flags&J250_RENDER_BIND_DEPTH_STENCIL)?1:0):
+            (flags&J250_RENDER_BIND_VERTEX_BUFFER)?2:(flags&J250_RENDER_BIND_INDEX_BUFFER)?3:
+            (flags&J250_RENDER_BIND_CONSTANT_BUFFER)?4:(flags&J250_RENDER_BIND_SHADER_BINARY)?5:6;
+        ++b->profile.detail.cache_calls[kind];
+        b->profile.detail.cache_kib[kind]+=MmGetMdlByteCount(flush)>>10;
+#endif
         JP_RUN(&b->profile,b->Bindings[i].WriteAccess?JP_WRITE_FLUSH:JP_READ_FLUSH,
-        KeFlushIoBuffers(part?part:span&&b->Bindings[i].CoreHandle==spanToken?
-            span:pin->Mdl,FALSE,TRUE));
+            KeFlushIoBuffers(flush,FALSE,TRUE));
         if(part&&part!=span)IoFreeMdl(part);
         if(isShader)pin->ShaderFlushed=TRUE;
     }
@@ -1729,6 +1763,10 @@ static VOID NTAPI Worker(PVOID context)
         if(!NT_SUCCESS(status)){FaultBackend(b);break;}
 #ifdef J250_WP81_TIMING
         for(unsigned i=0;i<6;i++)b->profile.eligibility[i]+=(work.TileFlags>>i)&1u;
+        if(!work.ContextSwitch&&!work.NullRendering){
+            ProfileJob(&b->profile.detail,work.Job);
+            for(unsigned i=0;i<work.ExtraCount;i++)ProfileJob(&b->profile.detail,work.ExtraJob[i]);
+        }
 #endif
         JP_RUN(&b->profile,JP_DECODE,status=RunWork(b,&work));
         /* No GPU mutex is held while acquiring KMD ownership or notifying

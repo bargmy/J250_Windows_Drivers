@@ -13,4 +13,9 @@ void ModelTileDraw(J250_RENDER_KMD_ADAPTER *a,ULONG token)
     job->command[0].word[2]=job->references[0];
     job->command[0].word[15]=1;
     job->command[1].word[0]=J250_RENDER_CUSTOM_DRAW;
+#ifdef J250_TEST_DIRECT_BLEND
+    /* Synthetic attachment tokens only: no backend consumes this fixture. */
+    job->command[0].word[3]=0x12345678;
+    job->command[0].word[15]=3;
+#endif
 }

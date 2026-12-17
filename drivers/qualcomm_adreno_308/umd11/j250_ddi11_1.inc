@@ -172,7 +172,7 @@ static void APIENTRY resourceHazard(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r)
     if(!t||t->owner!=d){fail(d,E_INVALIDARG);return;}
     for(UINT i=0;i<d->stagedEntries;i++)
         if(d->list[i].WriteOperation&&d->list[i].hAllocation==t->allocation){
-            drainDraws(d);return;
+            drainBatch(d,JBR_HAZARD);return;
         }
     if(FAILED(d->failure))fail(d,d->failure);
 }

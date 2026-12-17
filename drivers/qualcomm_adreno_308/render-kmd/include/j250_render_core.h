@@ -59,6 +59,9 @@ enum j250_scheduler_state {
     J250_SCHED_STOPPED = 5
 };
 struct j250_render_job {
+#ifdef J250_WP81_TIMING
+    uint32_t drain_tag, upload_bytes;
+#endif
     uint32_t owner_id, context_id, fence, epoch, command_count;
     uint32_t reference_count, references[J250_RENDER_MAX_JOB_REFS];
     struct j250_render_command command[J250_RENDER_MAX_COMMANDS];

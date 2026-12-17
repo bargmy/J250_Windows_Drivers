@@ -60,6 +60,9 @@ typedef struct Device {
     void *commands;
     UINT commandBytes,listEntries;
     UINT stagedDraws,stagedEntries;
+#ifdef J250_WP81_TRACE
+    UINT batchTrace,uploadBytes;
+#endif
     D3DDDI_ALLOCATIONLIST *list;
     HRESULT failure;
 #ifdef J250_WP81_TRACE
