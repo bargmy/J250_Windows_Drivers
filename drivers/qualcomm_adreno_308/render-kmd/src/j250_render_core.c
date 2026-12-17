@@ -155,7 +155,7 @@ static int make_layout(const struct j250_resource_manager *m,
     largest = d->width > d->height ? d->width : d->height;
     max_levels = 1u;
     while (largest > 1u) { largest >>= 1; ++max_levels; }
-    if (d->levels > max_levels || d->array_size * d->levels > J250_RENDER_MAX_SUBRESOURCES)
+    if (d->levels > max_levels || d->array_size * d->levels > J250_RESOURCE_LAYOUT_COUNT)
         return J250_RENDER_INVALID;
     for (face = 0; face < d->array_size; ++face) {
         width = d->width; height = d->height;
@@ -219,9 +219,14 @@ int j250_rm_create(struct j250_resource_manager *m, uint32_t owner,
     memcpy(&made.desc, descriptor_words, sizeof(made.desc));
     result = make_layout(m, &made);
     if (result != J250_RENDER_OK) return result;
-    for (slot = 0; slot < J250_RENDER_MAX_RESOURCES; ++slot)
+    /* VidMm placement is independent of slot order. Rotate to avoid scanning
+     * thousands of live resources and repeatedly aging the same handle. */
+    slot = m->external_placement ? m->next_slot : 0u;
+    for (uint32_t i = 0; ; ++i) {
+        if (i == J250_RENDER_MAX_RESOURCES) return J250_RENDER_NO_MEMORY;
         if (m->resource[slot].state == J250_RESOURCE_FREE) break;
-    if (slot == J250_RENDER_MAX_RESOURCES) return J250_RENDER_NO_MEMORY;
+        if (++slot == J250_RENDER_MAX_RESOURCES) slot = 0u;
+    }
     /* VidMm assigns the actual segment range at page-in. A second permanent
      * reservation here would charge evicted resources against the aperture. */
     if (m->external_placement) offset=UINT32_MAX;
@@ -234,6 +239,8 @@ int j250_rm_create(struct j250_resource_manager *m, uint32_t owner,
     made.owner = owner;
     made.segment_offset = offset;
     m->resource[slot] = made;
+    if (m->external_placement)
+        m->next_slot = slot + 1u == J250_RENDER_MAX_RESOURCES ? 0u : slot + 1u;
     ++m->live_count;
     m->live_pages+=made.allocation_bytes/J250_RENDER_PAGE_BYTES;
     *handle = handle_of(slot, &m->resource[slot]);

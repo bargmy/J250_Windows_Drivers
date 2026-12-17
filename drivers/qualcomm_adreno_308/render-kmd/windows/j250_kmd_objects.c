@@ -186,7 +186,10 @@ static VOID unlock_adapter(J250_RENDER_KMD_ADAPTER *a)
     volatile ULONG *p=a->Pressure;
     if(p){
         p[0]=a->Manager->live_count;p[1]=a->Manager->live_pages;
-        if(p[0]>p[2])p[2]=p[0];
+        if(p[0]>p[2]){
+            p[2]=p[0];
+            if(p[0]>=1024u && !(p[0]&255u))lifetime_locked(a);
+        }
         if(p[1]>p[3])p[3]=p[1];
     }
 #endif
