@@ -21,7 +21,7 @@ typedef struct Shader {
     BOOL compilePending;
     D3DKMT_HANDLE gpuAlloc;
     D3DKMT_HANDLE gatheredAlloc;
-    D3DKMT_HANDLE constAlloc[4];
+    D3DKMT_HANDLE constAlloc[8];
     UINT constSlot;
     UINT uploadedVec4s;
     uint32_t uploadedConstants[512];
@@ -60,6 +60,9 @@ typedef struct Device {
     void *commands;
     UINT commandBytes,listEntries;
     UINT stagedDraws,stagedEntries;
+    /* Small rotating snapshots for frequently rewritten IA streams. */
+    D3DKMT_HANDLE streamPool[2][4][8];
+    UINT streamNext[2][4];
 #ifdef J250_WP81_TRACE
     UINT batchTrace,uploadBytes;
 #endif

@@ -148,7 +148,26 @@ static UINT testNativeBatch(void){
     resourceHazard(h,(D3D10DDI_HRESOURCE){&z});
     T(published==10&&!dev.stagedDraws);
     b.misc=D3D10_DDI_RESOURCE_MISC_SHARED;
-    T(STAGE(&b,NULL)&&published==11&&!dev.stagedDraws);
+    T(STAGE(&b,NULL)&&STAGE(&b,NULL)&&published==10&&dev.stagedDraws);
+    T(!resolveShared(&shared)&&published==11&&!dev.stagedDraws);
+    T(STAGE(&b,NULL)&&published==11);
+    flushImmediate(h);
+    T(published==12&&!dev.stagedDraws);
+    /* A large dynamic stream may supply just a few records. A nonzero
+     * IA offset and an indexed draw with a base vertex must apply once. */
+    dev.rt=(HANDLE)1;callbacks.pfnLockCb=mockLock;callbacks.pfnUnlockCb=mockUnlock;
+    callbacks.pfnAllocateCb=allocate;callbacks.pfnDeallocateCb=release;
+    dev.streamPool[0][0][0]=14;dev.streamPool[1][0][0]=10;
+    vb.usage=ib.usage=D3D10_DDI_USAGE_DYNAMIC;
+    dev.vertexOffset[0]=16;
+    data[4]=1;data[6]=2;data[8]=3;
+    data[16]=42;data[95]=73;data[96]=99;
+    T(submitCustomIr3Draw(&dev,&b,NULL,3,2,1,TRUE,FALSE,1,0,0,0,16,16,NULL,TRUE));
+    T(wire[0][8+16+8]==0&&wire[0][8+16+13]==1&&wire[0][8+16+14]==3);
+    T(wire[0][8+32+3]==0&&pixels[0][0]==0x20001&&pixels[0][1]==3);
+    T(((BYTE*)pixels[3])[0]==42&&((BYTE*)pixels[3])[79]==73&&!pixels[3][20]);
+    T(!resolveShared(&shared)&&published==13&&!mapped);
+    memset(pixels,0,sizeof(pixels));
     dev.depthView=NULL;
     #undef STAGE
     return 0;

@@ -903,7 +903,7 @@ static void APIENTRY destroyShader(D3D10DDI_HDEVICE h,D3D10DDI_HSHADER s)
             de.NumAllocations=1;de.HandleList=&shader->gatheredAlloc;
             d->cb->pfnDeallocateCb(d->rt,&de);
         }
-        for(UINT i=0;i<4u;i++)if(shader->constAlloc[i]){
+        for(UINT i=0;i<8u;i++)if(shader->constAlloc[i]){
             D3DDDICB_DEALLOCATE de={0};
             de.NumAllocations=1;de.HandleList=&shader->constAlloc[i];
             d->cb->pfnDeallocateCb(d->rt,&de);
@@ -927,7 +927,7 @@ static Sampler *drawSampler(Device *d)
 {
     return d->samplers[d->ps->programmable?d->ps->program.sampler_slot:0];
 }
-static BOOL uploadBuffer(Device *d,const void *data,UINT len,UINT bindFlags,D3DKMT_HANDLE *allocOut,BOOL refresh,
+static BOOL uploadBuffer(Device *d,const void *data,UINT len,UINT capacity,UINT bindFlags,D3DKMT_HANDLE *allocOut,BOOL refresh,
                          const J250InputElement *attr,UINT step)
 {
     if(*allocOut && !refresh)return TRUE;
@@ -943,7 +943,7 @@ static BOOL uploadBuffer(Device *d,const void *data,UINT len,UINT bindFlags,D3DK
         desc.size=sizeof(desc);desc.version=J250_RENDER_ABI_VERSION;
         desc.kind=J250_RENDER_BUFFER;desc.format=J250_RENDER_FORMAT_RAW;
         desc.bind_flags=bindFlags|J250_RENDER_BIND_COPY_DESTINATION;
-        desc.byte_length=(len+31u)&~31u;
+        desc.byte_length=(capacity+31u)&~31u;
         D3DDDICB_ALLOCATE alloc={0};D3DDDI_ALLOCATIONINFO info={0};
         info.pPrivateDriverData=&desc;info.PrivateDriverDataSize=sizeof(desc);
         alloc.pAllocationInfo=&info;alloc.NumAllocations=1;
@@ -969,13 +969,28 @@ static BOOL uploadBuffer(Device *d,const void *data,UINT len,UINT bindFlags,D3DK
     return TRUE;
 }
 static BOOL ensureBufferGpu(Device *d,const void *data,UINT len,UINT bindFlags,D3DKMT_HANDLE *allocOut,BOOL refresh)
-{return uploadBuffer(d,data,len,bindFlags,allocOut,refresh,NULL,0);}
+{return uploadBuffer(d,data,len,len,bindFlags,allocOut,refresh,NULL,0);}
 static BOOL freePacked(Device *d,D3DKMT_HANDLE *handle)
 {
     if(!*handle)return TRUE;
     D3DDDICB_DEALLOCATE de={0};de.NumAllocations=1;de.HandleList=handle;
     if(FAILED(d->cb->pfnDeallocateCb(d->rt,&de)))return FALSE;
     *handle=0;return TRUE;
+}
+/* Keep the original vertex/index numbering. Copy only the referenced prefix
+ * after the IA offset. Reuse still goes through drainBatch and VidMm Lock. */
+static BOOL snapshotStream(Device *d,const BYTE *data,UINT bytes,UINT index,D3DKMT_HANDLE *out)
+{
+    UINT bin=0,capacity=4096u;
+    if(!bytes||bytes>262144u||!d->cb->pfnDeallocateCb)return FALSE;
+    while(capacity<bytes){capacity*=4u;++bin;}
+    UINT slot=d->streamNext[index][bin];
+    D3DKMT_HANDLE *handle=&d->streamPool[index][bin][slot];
+    if(!uploadBuffer(d,data,bytes,capacity,index?J250_RENDER_BIND_INDEX_BUFFER:
+                     J250_RENDER_BIND_VERTEX_BUFFER,handle,TRUE,NULL,0))return FALSE;
+    d->streamNext[index][bin]=(slot+1u)&7u;
+    *out=*handle;
+    return TRUE;
 }
 static BOOL syncStream(Device *d,Texture *t,UINT bind)
 {
@@ -993,7 +1008,7 @@ static BOOL syncConstants(Device *d,Shader *s,const uint32_t *data,UINT vectors)
         while(i<vectors*4u&&s->uploadedConstants[i]==data[i])++i;
         if(i==vectors*4u)return TRUE;
     }
-    UINT next=(s->constSlot+1u)&3u;
+    UINT next=(s->constSlot+1u)&7u;
     s->uploadedVec4s=0;
     /* Each slot can later grow to 128 vectors. Allocate and upload once. */
     if(!ensureBufferGpu(d,data,2048u,J250_RENDER_BIND_CONSTANT_BUFFER,&s->constAlloc[next],TRUE))return FALSE;
@@ -1087,7 +1102,30 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
      * serialize every quad against the preceding GPU read. */
     if(!syncConstants(d,d->vs,d->vsConstDwords,vsConstVec4s)||
        !syncConstants(d,d->ps,d->fsConstDwords,fsConstVec4s))IR3_REJECT();
-    if(indexed&&!syncStream(d,d->ib,J250_RENDER_BIND_INDEX_BUFFER))IR3_REJECT();
+    UINT ibMin=start,ibMax=start+count-1u,ibOffset=0;
+    D3DKMT_HANDLE indexHandle=0;
+    if(indexed){
+        Texture *ib=d->ib;
+        if(ib->mapped||ib->offered||d->indexOffset>ib->byteCount)IR3_REJECT();
+        UINT limit=(ib->byteCount-d->indexOffset)>>(d->indexSize==2u?1:2);
+        if(start>limit||count>limit-start)IR3_REJECT();
+        ibOffset=d->indexOffset+start*d->indexSize;
+        const BYTE *ip=ib->buffer+ibOffset;
+        ibMin=0xffffffffu;ibMax=0u;
+        for(UINT q=0;q<count;q++){
+            UINT v=d->indexSize==2u?((UINT)ip[q*2u]|((UINT)ip[q*2u+1u]<<8)):
+                ((UINT)ip[q*4u]|((UINT)ip[q*4u+1u]<<8)|((UINT)ip[q*4u+2u]<<16)|((UINT)ip[q*4u+3u]<<24));
+            if(v<ibMin)ibMin=v;
+            if(v>ibMax)ibMax=v;
+        }
+        if(d->depthView&&!pending&&ib->usage==D3D10_DDI_USAGE_DYNAMIC&&count*d->indexSize<=262144u){
+            if(!snapshotStream(d,ip,count*d->indexSize,1,&indexHandle))IR3_REJECT();
+            ibOffset=0;
+        }else{
+            if(!syncStream(d,ib,J250_RENDER_BIND_INDEX_BUFFER))IR3_REJECT();
+            indexHandle=ib->allocation;
+        }
+    }
 
     D3DKMT_HANDLE allocs[J250_RENDER_MAX_ALLOCATION_LIST];
     UINT nalloc=0u;
@@ -1099,12 +1137,41 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
     if(d->depthView&&d->depthView->resource&&d->depthView->resource->allocation){depIdx=nalloc;allocs[nalloc++]=d->depthView->resource->allocation;}
     if(vsConstVec4s){vsCbIdx=nalloc;allocs[nalloc++]=d->vs->constAlloc[d->vs->constSlot];}
     if(fsConstVec4s){fsCbIdx=nalloc;allocs[nalloc++]=d->ps->constAlloc[d->ps->constSlot];}
-    if(indexed){ibIdx=nalloc;allocs[nalloc++]=d->ib->allocation;}
+    if(indexed){ibIdx=nalloc;allocs[nalloc++]=indexHandle;}
 
     struct j250_render_command *attrCmds=d->attrCmds;
     memset(attrCmds,0,sizeof(d->attrCmds));
     UINT attrCount=0u,vbIdx0=0u;
     BOOL gathered=d->vs->program.gather;
+    UINT snapshotSlot=J250_IA_SLOTS,snapshotIdx=0;
+    /* The common interleaved dynamic stream. Only use the compact path
+     * when every element fits a record and the entire last record exists. */
+    if(!gathered&&d->depthView&&!pending&&!strip&&instances==1&&d->layout->mask){
+        UINT slot=J250_IA_SLOTS;
+        for(UINT r=0;r<J250_IA_REGS;r++)if(d->layout->mask&(1u<<r)){
+            const J250InputElement *e=&d->layout->element[r];
+            if(slot==J250_IA_SLOTS)slot=e->slot;
+            if(slot>=J250_IA_SLOTS||slot!=e->slot||e->per_instance||
+               e->format==DXGI_FORMAT_R11G11B10_FLOAT||(e->offset&3u)||
+               e->offset>d->stride[slot]||j250_input_size(e->format)>d->stride[slot]-e->offset){
+                slot=J250_IA_SLOTS;break;
+            }
+        }
+        if(slot<J250_IA_SLOTS){
+            Texture *vb=d->vb[slot];
+            UINT stride=d->stride[slot],off=d->vertexOffset[slot];
+            INT64 lastVertex=(INT64)ibMax+(indexed?base:0);
+            if(vb&&vb->isBuffer&&vb->buffer&&!vb->mapped&&!vb->offered&&
+               vb->usage==D3D10_DDI_USAGE_DYNAMIC&&stride&&stride<=256u&&!(stride&3u)&&
+               lastVertex>=0&&off<=vb->byteCount&&nalloc<J250_RENDER_MAX_ALLOCATION_LIST){
+                UINT64 bytes=(lastVertex+1)*stride;
+                if(bytes<=262144u&&bytes<=vb->byteCount-off){
+                    if(!snapshotStream(d,vb->buffer+off,(UINT)bytes,0,&allocs[nalloc]))IR3_REJECT();
+                    snapshotIdx=nalloc++;snapshotSlot=slot;
+                }
+            }
+        }
+    }
     if(gathered){
         if(count>96||!d->cb->pfnDeallocateCb||nalloc>=J250_RENDER_MAX_ALLOCATION_LIST)IR3_REJECT();
         if(!ensureBufferGpu(d,d->gathered,sizeof(d->gathered),J250_RENDER_BIND_VERTEX_BUFFER,&d->vs->gatheredAlloc,TRUE))IR3_REJECT();
@@ -1142,7 +1209,9 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
         UINT vfmt,shift,swap,isInt;
         mapIaToA3xxVfd(el->format,&vfmt,&shift,&swap,&isInt);
         UINT idx=nalloc;
-        if(el->format==DXGI_FORMAT_R11G11B10_FLOAT||((stride|voff)&3u)||stride>256u){
+        if(el->slot==snapshotSlot){
+            idx=snapshotIdx;voff=el->offset;
+        }else if(el->format==DXGI_FORMAT_R11G11B10_FLOAT||((stride|voff)&3u)||stride>256u){
             Layout *layout=d->layout;
             if(nalloc>=J250_RENDER_MAX_ALLOCATION_LIST||!d->cb->pfnDeallocateCb)IR3_REJECT();
             if(el->format==DXGI_FORMAT_R11G11B10_FLOAT)shift=12;
@@ -1153,7 +1222,7 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
                 if(!drainDraws(d)||!freePacked(d,&layout->packed[r]))IR3_REJECT();
                 layout->capacity[r]=0;
             }
-            if(!uploadBuffer(d,&source,(UINT)bytes,J250_RENDER_BIND_VERTEX_BUFFER,&layout->packed[r],TRUE,el,step))IR3_REJECT();
+            if(!uploadBuffer(d,&source,(UINT)bytes,(UINT)bytes,J250_RENDER_BIND_VERTEX_BUFFER,&layout->packed[r],TRUE,el,step))IR3_REJECT();
             if(!layout->capacity[r])layout->capacity[r]=(UINT)bytes;
             allocs[nalloc++]=layout->packed[r];
             voff=0;stride=stride?step:0;
@@ -1365,7 +1434,7 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
     cmd[1].word[2]=vsCbIdx;cmd[1].word[3]=vsConstVec4s;
     cmd[1].word[4]=fsCbIdx;cmd[1].word[5]=fsConstVec4s;
     cmd[1].word[6]=ibIdx;cmd[1].word[7]=indexed?d->indexSize:0u;
-    cmd[1].word[8]=indexed?(d->indexOffset+start*d->indexSize):0u;
+    cmd[1].word[8]=ibOffset;
     cmd[1].word[9]=(vm.total_input_components&255u)|((fm->total_input_components&255u)<<8)|
                    ((fm->barycentric_regid&255u)<<16)|((vm.point_size_regid&255u)<<24);
     cmd[1].word[10]=((strip?6u:4u)&255u)|((instances&0xffffu)<<8);
@@ -1373,18 +1442,6 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
      * VFD_INSTANCEID_OFFSET and VFD_INDEX_OFFSET). */
     /* Auto-index bounds include StartVertexLocation. Indexed bounds below
      * instead come from the index data, before applying BaseVertexLocation. */
-    UINT ibMin=start,ibMax=start+count-1u;
-    if(indexed){
-        const BYTE *ip=d->ib->buffer+d->indexOffset+start*d->indexSize;
-        ibMin=0xffffffffu;ibMax=0u;
-        for(UINT q=0;q<count;q++){
-            UINT v=d->indexSize==2u?((UINT)ip[q*2u]|((UINT)ip[q*2u+1u]<<8)):
-                ((UINT)ip[q*4u]|((UINT)ip[q*4u+1u]<<8)|((UINT)ip[q*4u+2u]<<16)|((UINT)ip[q*4u+3u]<<24));
-            if(v<ibMin)ibMin=v;
-            if(v>ibMax)ibMax=v;
-        }
-        if(!count)ibMin=ibMax=0u;
-    }
     cmd[1].word[11]=start;
     cmd[1].word[12]=first;
     cmd[1].word[13]=ibMin;
@@ -1450,11 +1507,9 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
         }
         *pending=0;
         drainBatch(d,JBR_CHAIN);
-    }else if((t->misc&D3D10_DDI_RESOURCE_MISC_SHARED)||
-             ((t->bind&D3D10_DDI_BIND_PRESENT)&&!depIdx)){
-        /* Private depth draws use the ordered batch until Present, Flush,
-         * a binding hazard or an upload. Publish shared and compositor
-         * surfaces immediately, including depth-free front-buffer draws. */
+    }else if(!depIdx&&((t->misc&D3D10_DDI_RESOURCE_MISC_SHARED)||(t->bind&D3D10_DDI_BIND_PRESENT))){
+        /* Depth passes publish at ResolveSharedResource, Flush, Present,
+         * target changes and hazards. Keep immediate compositor publication. */
         drainBatch(d,(t->misc&D3D10_DDI_RESOURCE_MISC_SHARED)?JBR_SHARED:JBR_FRONT);
     }
     return TRUE;
@@ -2089,6 +2144,8 @@ static void APIENTRY destroyDevice(D3D10DDI_HDEVICE h)
 {
     Device *d=h.pDrvPrivate;D3DDDICB_DESTROYCONTEXT a={0};a.hContext=d->context;
     drainDraws(d);
+    for(UINT i=0;i<2;i++)for(UINT b=0;b<4;b++)for(UINT j=0;j<8;j++)
+        if(!freePacked(d,&d->streamPool[i][b][j]))fail(d,E_FAIL);
     HRESULT hr=d->cb->pfnDestroyContextCb(d->rt,&a);
     if(FAILED(hr))fail(d,hr);
     else memset(d,0,sizeof(*d));
