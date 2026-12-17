@@ -298,6 +298,19 @@ UINT J250IntegrationResources(UINT bgra){
     {
         UINT input[6]={1,2,0xfeed,3,4,0xbeef};
         D3D10_DDI_BOX box={1,2,0,3,4,1};
+        /* Model a 16x16 chain in the 4 KiB mock allocation. Mip 2 starts
+         * after 16+8 aligned rows, and its own bounds are only 4x4. */
+        tex[0].levels=3;
+        f.pfnResourceUpdateSubresourceUP(d,src,2,&box,input,12,0);
+        T(!error&&!mapped&&pixels[0][TEST_PIXEL(1,26)]==1&&pixels[0][TEST_PIXEL(2,27)]==4);
+        T(pixels[0][TEST_PIXEL(1,2)]==color&&pixels[0][TEST_PIXEL(3,26)]==0);
+        box.bottom=5;
+        f.pfnResourceUpdateSubresourceUP(d,src,2,&box,input,12,0);
+        T(error==E_INVALIDARG&&!mapped);error=0;
+        box.bottom=4;
+        f.pfnResourceUpdateSubresourceUP(d,src,3,&box,input,12,0);
+        T(error==E_INVALIDARG&&!mapped);error=0;
+        tex[0].levels=1;
         f.pfnResourceUpdateSubresourceUP(d,src,0,&box,input,12,0);
         T(!error&&!mapped&&pixels[0][TEST_PIXEL(1,2)]==1&&pixels[0][TEST_PIXEL(2,2)]==2&&pixels[0][TEST_PIXEL(1,3)]==3&&pixels[0][TEST_PIXEL(2,3)]==4);
         f.pfnResourceCopyRegion(d,dst,0,4,5,0,src,0,&box);

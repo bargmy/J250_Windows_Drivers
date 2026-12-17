@@ -131,11 +131,13 @@ static BOOL bufferRange(const Texture *t,const D3D10_DDI_BOX *b,UINT *offset,UIN
        (UINT)b->right>t->byteCount)return FALSE;
     *offset=(UINT)b->left;*bytes=(UINT)b->right-*offset;return TRUE;
 }
-static BOOL box2D(const Texture *t,const D3D10_DDI_BOX *b)
+static BOOL boxFits(UINT width,UINT height,const D3D10_DDI_BOX *b)
 {
     return !b||(!b->front&&b->back==1&&b->left>=0&&b->top>=0&&b->left<b->right&&b->top<b->bottom&&
-           (UINT)b->right<=t->width&&(UINT)b->bottom<=t->height);
+           (UINT)b->right<=width&&(UINT)b->bottom<=height);
 }
+static BOOL box2D(const Texture *t,const D3D10_DDI_BOX *b)
+{return boxFits(t->width,t->height,b);}
 static void APIENTRY copyRegion(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE dest,UINT ds,
     UINT dx,UINT dy,UINT dz,D3D10DDI_HRESOURCE source,UINT ss,const D3D10_DDI_BOX *box)
 {
@@ -239,15 +241,27 @@ static void APIENTRY unmapTexture(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT s
     if(FAILED(hr))fail(d,hr);
 }
 static BOOL dxgiToWireFormat(DXGI_FORMAT f,UINT *wire,UINT *bpp,UINT *isBc);
-static HRESULT uploadPixels(Device *d,Texture *t,const D3D10_DDI_BOX *box,const void *pixels,UINT stride)
+static HRESULT uploadPixels(Device *d,Texture *t,UINT sub,const D3D10_DDI_BOX *box,const void *pixels,UINT stride)
 {
     D3D10DDI_MAPPED_SUBRESOURCE map={0};
     UINT bpp=4u,isBc=0u;
-    if(!t||t->owner!=d||!pixels||!box2D(t,box)||!t->allocation||t->mapped)return E_INVALIDARG;
+    if(!t||t->owner!=d||!pixels||sub>=t->levels||!t->allocation||t->mapped)return E_INVALIDARG;
     if(!dxgiToWireFormat(t->format,NULL,&bpp,&isBc))return E_INVALIDARG;
+    /* Single-slice texture layout matches make_layout in the render core.
+     * LockEntire returns the allocation base, not the selected mip. */
+    UINT width=t->width,height=t->height,offset=0,pitch;
+    for(UINT level=0;;level++){
+        UINT cols=isBc?(width+3u)>>2:width;
+        pitch=(cols*bpp+J250_RENDER_ROW_ALIGNMENT-1u)&~(J250_RENDER_ROW_ALIGNMENT-1u);
+        if(level==sub)break;
+        offset+=pitch*(isBc?(height+3u)>>2:height);
+        if(width>1)width>>=1;
+        if(height>1)height>>=1;
+    }
+    if(!boxFits(width,height,box))return E_INVALIDARG;
     UINT x=box?box->left:0,y=box?box->top:0;
-    UINT w=box?(UINT)box->right-x:t->width,h=box?(UINT)box->bottom-y:t->height;
-    if(isBc&&((x&3u)||(y&3u)))return E_INVALIDARG;
+    UINT w=box?(UINT)box->right-x:width,h=box?(UINT)box->bottom-y:height;
+    if(isBc&&((x&3u)||(y&3u)||((w&3u)&&x+w!=width)||((h&3u)&&y+h!=height)))return E_INVALIDARG;
     UINT rowElems=isBc?((w+3u)>>2):w, rowCount=isBc?((h+3u)>>2):h;
     UINT xOff=isBc?((x>>2)*bpp):(x*bpp), yOff=isBc?(y>>2):y;
     UINT bytes=bpp*rowElems;
@@ -255,7 +269,7 @@ static HRESULT uploadPixels(Device *d,Texture *t,const D3D10_DDI_BOX *box,const 
     HRESULT hr=lockTexture(d,t,D3D10_DDI_CPU_ACCESS_WRITE,0,&map);
     if(FAILED(hr))return hr;
     if(t->width==1024)frameStep(d,21);
-    for(UINT i=0;i<rowCount;i++)memcpy((BYTE*)map.pData+(yOff+i)*map.RowPitch+xOff,(const BYTE*)pixels+i*stride,bytes);
+    for(UINT i=0;i<rowCount;i++)memcpy((BYTE*)map.pData+offset+(yOff+i)*pitch+xOff,(const BYTE*)pixels+i*stride,bytes);
     if(t->width==1024)frameStep(d,22);
     return releaseMap(d,t);
 }
@@ -271,8 +285,8 @@ static void APIENTRY updatePixels(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE r,UINT s
             fail(d,E_INVALIDARG);return;}
         memcpy(t->buffer+off,pixels,bytes);t->gpuCurrent=0;return;
     }
-    if(!t||sub||t->usage!=D3D10_DDI_USAGE_DEFAULT){fail(d,E_INVALIDARG);return;}
-    HRESULT hr=uploadPixels(d,t,box,pixels,stride);
+    if(!t||t->usage!=D3D10_DDI_USAGE_DEFAULT){fail(d,E_INVALIDARG);return;}
+    HRESULT hr=uploadPixels(d,t,sub,box,pixels,stride);
     if(FAILED(hr))fail(d,hr);
 }
 /* Storage for typeless color resources. The view validators still require
@@ -530,7 +544,10 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
     t->misc=a->MiscFlags;
     if(a->pInitialDataUP){
         if(t->width==1024)frameStep(d,18);
-        hr=uploadPixels(d,t,NULL,a->pInitialDataUP->pSysMem,a->pInitialDataUP->SysMemPitch);
+        for(UINT level=0;level<t->levels;level++){
+            hr=uploadPixels(d,t,level,NULL,a->pInitialDataUP[level].pSysMem,a->pInitialDataUP[level].SysMemPitch);
+            if(FAILED(hr))break;
+        }
         if(FAILED(hr)){
             /* An ambiguous unlock failure is latched; retain the allocation
              * for device teardown rather than pretending a successful create. */
