@@ -771,12 +771,12 @@ static void createShader(Device *d,Shader *s,const UINT *code,UINT stage)
         if(j==program[1]){s->textured=1;s->position=s->color=0xe4;}
     }
     BOOL simple=s->textured||lowerMoves(s,code,stage);
-    /* Simple color and sampled PS programs can be paired with a native VS. */
-    if(!simple
-#ifdef J250_WP81
-       ||stage==2
+    /* A passthrough VS can feed an IR3 pixel shader sampling A8/R8.
+     * Keep the simple evaluator available if compilation is unavailable. */
+#ifndef J250_WP81
+    if(!simple)
 #endif
-    ){
+    {
         uint32_t opcode;
         if(!j250_program_trace(&s->program,code,code[1],stage,&opcode)){
             if(simple){s->owner=d;s->stage=stage;return;}
@@ -1331,7 +1331,9 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
     cmd[1].word[10]=((strip?6u:4u)&255u)|((instances&0xffffu)<<8);
     /* Draw bases and the real index bounds (fd3_draw.c VFD_INDEX_MIN/MAX,
      * VFD_INSTANCEID_OFFSET and VFD_INDEX_OFFSET). */
-    UINT ibMin=0u,ibMax=count?count-1u:0u;
+    /* Auto-index bounds include StartVertexLocation. Indexed bounds below
+     * instead come from the index data, before applying BaseVertexLocation. */
+    UINT ibMin=start,ibMax=start+count-1u;
     if(indexed){
         const BYTE *ip=d->ib->buffer+d->indexOffset+start*d->indexSize;
         ibMin=0xffffffffu;ibMax=0u;

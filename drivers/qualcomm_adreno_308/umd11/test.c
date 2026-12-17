@@ -98,7 +98,7 @@ static UINT testNativeBatch(void){
     static Shader vs,ps;
     static Texture a,b,vb,ib;
     static Layout layout;
-    static BYTE data[64];
+    static BYTE data[16*16];
     static D3DDDI_DEVICECALLBACKS callbacks;
     D3D10DDI_HDEVICE h={&dev};
     DXGI_DDI_ARG_RESOLVESHAREDRESOURCE shared={(UINT_PTR)&dev,(UINT_PTR)&b};
@@ -134,6 +134,10 @@ static UINT testNativeBatch(void){
     T(published==7&&!dev.stagedDraws&&!dev.target);
     b.misc=0;b.bind=D3D10_DDI_BIND_PRESENT|D3D10_DDI_BIND_RENDER_TARGET;
     T(STAGE(&b,NULL)&&published==8&&!dev.stagedDraws);
+    /* A second quad can start well beyond count in a shared stream. */
+    T(submitCustomIr3Draw(&dev,&b,NULL,4,12,0,FALSE,TRUE,1,0,0,0,16,16,NULL,TRUE));
+    T(published==9&&wire[0][8+16]==J250_RENDER_CUSTOM_CONSTANTS);
+    T(wire[0][8+16+11]==12&&wire[0][8+16+13]==12&&wire[0][8+16+14]==15);
     #undef STAGE
     return 0;
 }
@@ -215,6 +219,26 @@ UINT J250IntegrationResources(UINT bgra){
     f.pfnCheckCounterInfo(d,&counters);
     T(!counters.LastDeviceDependentCounter&&!counters.NumSimultaneousCounters&&!counters.NumDetectableParallelUnits);
     T(dx13.pfnPresent1&&dx13.pfnPresent1(NULL)==E_INVALIDARG);
+    {
+        static Texture primary[2];
+        BOOL direct=TRUE;
+        for(UINT i=0;i<2;i++){
+            primary[i].owner=&storage;primary[i].allocation=i+1;
+            primary[i].width=540;primary[i].height=960;
+            primary[i].format=DXGI_FORMAT_B8G8R8A8_UNORM;
+            primary[i].bind=D3D10_DDI_BIND_PRESENT;
+        }
+        D3D10DDI_HRESOURCE a={primary},b={primary+1};
+        f.pfnCheckDirectFlipSupport(d,a,b,0,&direct);
+#ifdef J250_FORCE_COMPOSITION
+        T(!direct);
+#else
+        T(direct);
+#endif
+        primary[0].height=783;
+        f.pfnCheckDirectFlipSupport(d,a,b,0,&direct);
+        T(!direct);
+    }
     f.pfnCheckMultisampleQualityLevels(d,DXGI_FORMAT_B8G8R8A8_UNORM,1,0,&quality);
     T(quality==1);
     f.pfnCheckMultisampleQualityLevels(d,DXGI_FORMAT_B8G8R8A8_UNORM,1,1,&quality);

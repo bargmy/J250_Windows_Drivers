@@ -119,6 +119,8 @@ def build(args):
             umd_defines = ['-fno-math-errno']
             if args.wp81_lib:
                 umd_defines.extend(['-DJ250_WP81=1', '-Os'])
+                if args.force_composition:
+                    umd_defines.append('-DJ250_FORCE_COMPOSITION=1')
             if args.wp81_trace:
                 umd_defines.append('-DJ250_WP81_TRACE=1')
                 if args.trace_alloc:
@@ -148,6 +150,7 @@ def build(args):
                      ['/entry:mainCRTStartup'])
             phone = compile_source(ROOT / 'phone.c', fixture=True,
                                    defines=(['-DJ250_PHONE13=1'] if args.wp81_lib and not args.wp81_probe else [])+
+                                           (['-DJ250_FORCE_COMPOSITION=1'] if args.force_composition else [])+
                                            (['-DJ250_WP81_TRACE=1'] if args.wp81_trace else []))
             link('test11.exe', [memory, phone], [out / 'j250umd11.lib', kernel32],
                  ['/entry:mainCRTStartup', '/subsystem:console,6.3'])
@@ -201,6 +204,7 @@ def main():
     p.add_argument('--wp81-trace',action='store_true')
     p.add_argument('--trace-alloc',action='store_true')
     p.add_argument('--trace-frame',action='store_true')
+    p.add_argument('--force-composition',action='store_true',help='Decline DirectFlip promotion on WP8.1')
     p.add_argument('--wp81-probe',action='store_true')
     p.add_argument('--fixtures', action='store_true', help='Also build the standalone callback test executable')
     p.add_argument('--scratch-fixture', action='store_true',

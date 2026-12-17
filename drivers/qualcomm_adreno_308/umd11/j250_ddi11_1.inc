@@ -153,7 +153,7 @@ static void APIENTRY directFlip11_1(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE a,
     if(!supported)return;
     frameStep(((Device*)h.pDrvPrivate),27);
     *supported=FALSE;
-#ifdef J250_WP81
+#if defined(J250_WP81) && !defined(J250_FORCE_COMPOSITION)
     Texture *src=a.pDrvPrivate,*dst=b.pDrvPrivate;
     if(!flags && src && dst && src->owner==h.pDrvPrivate && dst->owner==h.pDrvPrivate &&
        src->allocation && dst->allocation && (src->bind&D3D10_DDI_BIND_PRESENT) &&
