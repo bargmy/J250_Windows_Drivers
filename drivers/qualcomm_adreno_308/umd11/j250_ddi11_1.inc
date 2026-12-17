@@ -47,10 +47,11 @@ static HRESULT overlapCopy11_1(Device *d,Texture *dst,Texture *src,UINT dx,UINT 
     const D3D10_DDI_BOX *box)
 {
     D3D10DDI_MAPPED_SUBRESOURCE map={0};
+    UINT bpp,bc;
     if(!src||!dst||src->owner!=d||dst->owner!=d||!src->allocation||
        src->allocation!=dst->allocation||src->mapped||dst->mapped||src->offered||dst->offered||
        dst->usage==D3D10_DDI_USAGE_IMMUTABLE||src->format!=dst->format||
-       !colorFormat(src->format)||src->width!=dst->width||src->height!=dst->height)
+       !dxgiToWireFormat(src->format,NULL,&bpp,&bc)||src->width!=dst->width||src->height!=dst->height)
         return E_INVALIDARG;
     if(FAILED(d->failure))return d->failure;
     if(emptyBox11_1(box))return S_OK;
@@ -61,12 +62,13 @@ static HRESULT overlapCopy11_1(Device *d,Texture *dst,Texture *src,UINT dx,UINT 
     if(dx>dst->width||dy>dst->height||w>dst->width-dx||rows>dst->height-dy)
         return E_INVALIDARG;
     if(dx==sx&&dy==sy)return S_OK;
+    if(bc)return DXGI_ERROR_UNSUPPORTED;
     HRESULT hr=lockTexture(d,dst,D3D10_DDI_CPU_ACCESS_READ|D3D10_DDI_CPU_ACCESS_WRITE,0,&map);
     if(FAILED(hr))return hr;
     for(UINT j=0;j<rows;j++){
         UINT row=dy>sy?rows-1u-j:j;
-        memmove((BYTE*)map.pData+(dy+row)*map.RowPitch+dx*4u,
-                (BYTE*)map.pData+(sy+row)*map.RowPitch+sx*4u,w*4u);
+        memmove((BYTE*)map.pData+(dy+row)*map.RowPitch+dx*bpp,
+                (BYTE*)map.pData+(sy+row)*map.RowPitch+sx*bpp,w*bpp);
     }
     src->history=src->cleared=dst->history=dst->cleared=0;
     return releaseMap(d,dst);
@@ -113,9 +115,7 @@ static void APIENTRY clearView11_1(D3D10DDI_HDEVICE h,D3D11DDI_HANDLETYPE type,
     if(!t||t->owner!=d||!t->allocation||t->mapped||t->offered||!colorFormat(t->format)){
         fail(d,E_INVALIDARG);return;
     }
-    UINT first=t->format==DXGI_FORMAT_R8G8B8A8_UNORM?0:2;
-    UINT pixel=unorm(color[first])|(unorm(color[1])<<8)|(unorm(color[2-first])<<16)|
-        ((t->format==DXGI_FORMAT_B8G8R8X8_UNORM?255u:unorm(color[3]))<<24);
+    UINT pixel=clearPixel(t->format,color);
     if(!count){
         send(d,t,NULL,pixel);
         if(SUCCEEDED(d->failure)){t->background=pixel;t->cleared=1;t->history=0;}

@@ -527,6 +527,7 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
     if(a->pPrimaryDesc)frameStep(d,0);
     t->width=desc.width;t->height=desc.height;t->levels=desc.levels;t->arraySize=desc.array_size;
     t->format=storage;t->bind=a->BindFlags;t->access=a->MapFlags;t->usage=a->Usage;
+    t->misc=a->MiscFlags;
     if(a->pInitialDataUP){
         if(t->width==1024)frameStep(d,18);
         hr=uploadPixels(d,t,NULL,a->pInitialDataUP->pSysMem,a->pInitialDataUP->SysMemPitch);
@@ -568,6 +569,7 @@ static void APIENTRY openTexture(D3D10DDI_HDEVICE h,const D3D10DDIARG_OPENRESOUR
     t->format=wireToDxgiFormat(r->format);
     if(t->format==DXGI_FORMAT_UNKNOWN){fail(d,DXGI_ERROR_UNSUPPORTED);return;}
     t->allocation=info->hAllocation;t->rt=rt.handle;t->owner=d;t->width=r->width;t->height=r->height;
+    t->misc=D3D10_DDI_RESOURCE_MISC_SHARED;
     if(r->bind_flags&J250_RENDER_BIND_RENDER_TARGET)t->bind=D3D10_DDI_BIND_RENDER_TARGET;
     if(r->bind_flags&J250_RENDER_BIND_SHADER_RESOURCE)t->bind|=D3D10_DDI_BIND_SHADER_RESOURCE;
     if(data.Tag==PRIMARY_TAG)t->bind|=D3D10_DDI_BIND_PRESENT;
@@ -629,15 +631,19 @@ static UINT unorm(float x)
     f=x*255.0f;n=(UINT)f;f-=n;
     return n+(f>0.5f || (f==0.5f && (n&1)));
 }
+static UINT clearPixel(DXGI_FORMAT format,const FLOAT c[4])
+{
+    if(format==DXGI_FORMAT_A8_UNORM)return unorm(c[3]);
+    UINT first=format==DXGI_FORMAT_R8G8B8A8_UNORM?0:2;
+    return unorm(c[first])|(unorm(c[1])<<8)|(unorm(c[2-first])<<16)|
+        ((format==DXGI_FORMAT_B8G8R8X8_UNORM?255u:unorm(c[3]))<<24);
+}
 static void APIENTRY clear(D3D10DDI_HDEVICE h,D3D10DDI_HRENDERTARGETVIEW view,FLOAT c[4])
 {
     frameStep(((Device*)h.pDrvPrivate),20);
     Device *d=h.pDrvPrivate;View *v=view.pDrvPrivate;
     if(!v || !v->resource || v->resource->owner!=d || v->resource->mapped || v->resource->offered || !c){fail(d,E_INVALIDARG);return;}
-    UINT first=v->resource->format==DXGI_FORMAT_R8G8B8A8_UNORM?0:2;
-    UINT color=unorm(c[first])|(unorm(c[1])<<8)|(unorm(c[2-first])<<16)|((v->resource->format==DXGI_FORMAT_B8G8R8X8_UNORM?255u:unorm(c[3]))<<24);
-    /* The transfer command consumes the low byte for one-byte pixels. */
-    if(v->resource->format==DXGI_FORMAT_A8_UNORM)color>>=24;
+    UINT color=clearPixel(v->resource->format,c);
     send(d,v->resource,NULL,color);
     if(SUCCEEDED(d->failure)){v->resource->background=color;v->resource->cleared=1;v->resource->history=0;}
 }
@@ -695,6 +701,8 @@ static void APIENTRY bindTargets(D3D10DDI_HDEVICE h,const D3D10DDI_HRENDERTARGET
 {
     Device *d=h.pDrvPrivate;
     (void)unbind;(void)uavs;(void)counts;(void)start;(void)first;
+    if(d->stagedDraws&&d->target&&(!n||!views||views->pDrvPrivate!=d->target))
+        if(!drainDraws(d))return;
     d->target=NULL;d->depthView=NULL;
     View *dv=depth.pDrvPrivate;
     if(n>1 || (n && !views) || nu || updated||
@@ -1399,6 +1407,10 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
             return TRUE;
         }
         *pending=0;
+        drainDraws(d);
+    }else if((t->misc&D3D10_DDI_RESOURCE_MISC_SHARED)||(t->bind&D3D10_DDI_BIND_PRESENT)){
+        /* A presentable surface can be consumed outside this context even
+         * without MISC_SHARED. Publish its producer before returning. */
         drainDraws(d);
     }
     return TRUE;
@@ -2152,11 +2164,17 @@ static HRESULT APIENTRY bltFrame(DXGI_DDI_ARG_BLT *a)
     if(!a)return E_INVALIDARG;
     Device *d=(Device*)a->hDevice;
     Texture *src=surface(d,a->hSrcResource),*dst=surface(d,a->hDstResource);
-    if(!src||!dst||src==dst)return E_INVALIDARG;
-    if(a->Flags.Value||a->Rotate>DXGI_DDI_MODE_ROTATION_IDENTITY||a->SrcSubresource||
-       a->DstSubresource||a->DstLeft||a->DstTop||a->DstRight!=dst->width||a->DstBottom!=dst->height||
-       src->width!=dst->width||src->height!=dst->height||src->format!=dst->format)return DXGI_ERROR_UNSUPPORTED;
-    copy((D3D10DDI_HDEVICE){d},(D3D10DDI_HRESOURCE){dst},(D3D10DDI_HRESOURCE){src});
+    if(!src||!dst||src->allocation==dst->allocation||dst->usage==D3D10_DDI_USAGE_IMMUTABLE||
+       a->DstLeft>a->DstRight||a->DstTop>a->DstBottom||
+       a->DstRight>dst->width||a->DstBottom>dst->height)return E_INVALIDARG;
+    /* Legacy Blt always consumes the entire source, even for an inset destination. */
+    if((a->Flags.Value&~8u)||a->Rotate>DXGI_DDI_MODE_ROTATION_IDENTITY||a->SrcSubresource||
+       a->DstSubresource||a->DstRight-a->DstLeft!=src->width||a->DstBottom-a->DstTop!=src->height||
+       src->format!=dst->format)return DXGI_ERROR_UNSUPPORTED;
+    if(src->width==dst->width&&src->height==dst->height)
+        copy((D3D10DDI_HDEVICE){d},(D3D10DDI_HRESOURCE){dst},(D3D10DDI_HRESOURCE){src});
+    else copyRegion((D3D10DDI_HDEVICE){d},(D3D10DDI_HRESOURCE){dst},0,a->DstLeft,a->DstTop,0,
+                    (D3D10DDI_HRESOURCE){src},0,NULL);
     return d->failure;
 }
 static void APIENTRY checkFormat(D3D10DDI_HDEVICE h,DXGI_FORMAT format,UINT *out)

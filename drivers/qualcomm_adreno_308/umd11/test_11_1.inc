@@ -237,6 +237,37 @@ UINT J250Integration11_1(UINT unused)
     }
     blt.DstRight=16;T(dxgi.table.pfnBlt1(&blt)==DXGI_ERROR_UNSUPPORTED);
 
+    /* Exercise the mapped path with padded rows and a snapshot oracle. */
+    static Texture mask;
+    mask.owner=&storage;mask.allocation=10;mask.width=mask.height=16;
+    blt.hSrcResource=blt.hDstResource=(UINT_PTR)&mask;
+    blt.SrcRight=13;blt.SrcBottom=12;blt.DstLeft=3;blt.DstTop=4;blt.DstRight=15;blt.DstBottom=15;
+    for(UINT bytes=1;bytes<=2;bytes++){
+        mask.format=bytes==1?DXGI_FORMAT_A8_UNORM:DXGI_FORMAT_B5G6R5_UNORM;
+        BYTE *data=(BYTE*)pixels[0],*expected=(BYTE*)beforeFailedBlt;
+        for(UINT i=0;i<sizeof(pixels[0]);i++)data[i]=expected[i]=(BYTE)(i+17*(i/J250_RENDER_ROW_ALIGNMENT));
+        for(UINT y=0;y<11;y++)
+            memcpy(expected+(y+4)*J250_RENDER_ROW_ALIGNMENT+3*bytes,
+                   data+(y+1)*J250_RENDER_ROW_ALIGNMENT+bytes,12*bytes);
+        T(!dxgi.table.pfnBlt1(&blt)&&!mapped&&!error);
+        T(!memcmp(data,expected,sizeof(pixels[0])));
+    }
+    mask.format=DXGI_FORMAT_BC1_UNORM;beforeLock=lockCalls;
+    T(dxgi.table.pfnBlt1(&blt)==DXGI_ERROR_UNSUPPORTED&&lockCalls==beforeLock);
+    /* Inspect the transfer words: the KMD test renderer models only 32-bit clears. */
+    mask.format=DXGI_FORMAT_A8_UNORM;
+    View maskView={0};maskView.resource=&mask;
+    FLOAT alpha[4]={1.f,0.f,0.5f,0.25f};
+    UINT batch=published&1;
+    cb.pfnRenderCb=captureDraws;
+    T(buffers(&storage,wire[batch],sizeof(wire[0]),refs[batch],6));
+    f->pfnClearView(d,D3D10DDI_HT_RENDERTARGETVIEW,&maskView,alpha,rects,1);
+    T(!error&&wire[batch][8]==J250_RENDER_CLEAR_TEXTURE2D&&wire[batch][8+8]==64&&!mask.cleared);
+    f->pfnClearView(d,D3D10DDI_HT_RENDERTARGETVIEW,&maskView,alpha,NULL,0);
+    T(!error&&wire[batch^1][8+8]==64&&mask.cleared&&mask.background==64);
+    cb.pfnRenderCb=render;
+    T(buffers(&storage,commands[slot],sizeof(commands[slot]),lists[slot],2));
+
     DXGI_DDI_HRESOURCE offered=(UINT_PTR)&colorTexture;
     DXGI_DDI_ARG_OFFERRESOURCES offer={(UINT_PTR)&storage,&offered,1,D3DDDI_OFFER_PRIORITY_NORMAL};
     BOOL discarded=FALSE;

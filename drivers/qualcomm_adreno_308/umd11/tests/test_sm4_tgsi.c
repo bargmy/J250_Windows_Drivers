@@ -38,7 +38,7 @@ static void test_vs_lowering(void)
     assert(j250_sm4_to_tgsi(&p, buf, sizeof(buf), &len) == 1);
     assert(len > 0 && strstr(buf, "VERT\n") == buf);
     assert(strstr(buf, "DCL OUT[0], POSITION\n") != NULL);
-    assert(strstr(buf, "DCL OUT[1], GENERIC[0]\n") != NULL);
+    assert(strstr(buf, "DCL OUT[1], GENERIC[1]\n") != NULL);
     assert(strstr(buf, "DCL CONST[0][0..3]\n") != NULL);
     assert(strstr(buf, "DP4 OUT[0].x, IN[0], CONST[0][0]") != NULL);
     assert(strstr(buf, "MOV OUT[1], IN[1]") != NULL);
@@ -49,7 +49,7 @@ static void test_vs_lowering(void)
     p.gather=1;
     p.outputs[5]=15;
     assert(j250_sm4_to_tgsi(&p,buf,sizeof(buf),&len));
-    assert(strstr(buf,"DCL OUT[5], GENERIC[4]")&&strstr(buf,"MOV OUT[5], IN[5]"));
+    assert(strstr(buf,"DCL OUT[5], GENERIC[5]")&&strstr(buf,"MOV OUT[5], IN[5]"));
     assert(!strstr(buf,"CONST["));
     assert(!j250_sm4_to_tgsi(&p,buf,16,&len));
     p.gather=0;
@@ -76,7 +76,8 @@ static void test_ps_lowering(void)
 
     /* SAMPLE r0, v2, t0, s0 */
     p.ins[0].op = 69u;
-    p.ins[0].sources = 2u;
+    p.ins[0].sources = 1u;
+    p.ins[0].a[2].swizzle = 0xe4u;
     p.ins[0].a[0] = (J250Operand){0u, 0u, 0u, 0u, 15u, 0u, {0}};
     p.ins[0].a[1] = (J250Operand){1u, 2u, 0u, 0xe4u, 0u, 0u, {0}};
 
@@ -99,6 +100,19 @@ static void test_ps_lowering(void)
     assert(strstr(buf, "TEX TEMP[0], IN[2], SAMP[0], 2D") != NULL);
     assert(!strstr(buf, "  RET") && strstr(buf, "  END\n"));
     assert(strstr(buf, "MUL_SAT OUT[0], TEMP[0], IMM[0]") != NULL);
+    /* Replicate an A8 glyph's alpha into red without clobbering yzw. */
+    p.ins[0].a[2].swizzle = 0xffu;
+    p.position_reg=1u;
+    p.inputs[0]=3u;
+    p.ins[0].a[0].mask = 1u;
+    assert(j250_sm4_to_tgsi(&p,buf,sizeof(buf),&len));
+    assert(strstr(buf,"TEX TEMP[2], IN[2], SAMP[0], 2D\n  MOV TEMP[0].x, TEMP[2].wwww\n"));
+    assert(strstr(buf,"DCL IN[0], GENERIC[0], PERSPECTIVE\n"));
+    assert(strstr(buf,"DCL IN[1], POSITION\n"));
+    p.ins[0].op=72u;p.ins[0].sources=2u;p.ins[0].a[3]=p.ins[0].a[1];
+    p.ins[0].a[2].swizzle=0u;
+    assert(j250_sm4_to_tgsi(&p,buf,sizeof(buf),&len));
+    assert(strstr(buf,"TXL TEMP[2], TEMP[1], SAMP[0], 2D\n  MOV TEMP[0].x, TEMP[2].xxxx\n"));
     assert(strcmp(j250_sm4_op_to_tgsi(36u), "IMAX") == 0);
     assert(strcmp(j250_sm4_op_to_tgsi(40u), "INEG") == 0);
     assert(strcmp(j250_sm4_op_to_tgsi(41u), "SHL") == 0);
@@ -146,6 +160,17 @@ static void test_ir3_linkage(void)
     assert(meta.varying_count == 2u && meta.varying_regids[0] == 4u && meta.varying_locs[0] == 8u);
     assert(meta.varying_regids[1] == 8u && meta.varying_locs[1] == 12u);
     assert(meta.color_regid[1] == 4u && meta.depth_regid == 252u);
+    struct j250_ir3_binary fs={0};
+    uint8_t interp[16]={0};
+    bin.outputs[2].slot=37;
+    fs.inputs_count=1;
+    fs.inputs[0].slot=37;
+    fs.inputs[0].component_mask=3;
+    fs.inputs[0].input_location=0;
+    interp[5]=1;
+    j250_ir3_link_varyings_interp(&bin,&fs,interp,&meta);
+    assert(meta.varying_count==1 && meta.varying_regids[0]==8);
+    assert(meta.varying_locs[0]==8 && meta.varying_interp[0]==1);
 
     bin.chip_id = 0xdeadbeefu;
     assert(j250_ir3_to_raster_meta(&bin, &meta) == 0);

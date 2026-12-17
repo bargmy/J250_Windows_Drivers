@@ -140,6 +140,7 @@ static inline int j250_program_trace(J250Program *p,const uint32_t *code,uint32_
     if(!code||words<3||words>J250_VM_WORDS||code[1]!=words||stage<1||stage>2||
        (code[0]>>16)!=(stage==1?1u:0u)||((code[0]&0xffffu)!=0x40u&&(code[0]&0xffffu)!=0x41u&&(code[0]&0xffffu)!=0x50u))return 0;
     p->stage=stage;
+    if(stage==2u)p->position_reg=J250_VM_IO; /* PS may not consume SV_Position. */
     for(uint32_t i=2;i<words;){
         uint32_t t=code[i], op=t&2047u, len=(t>>24)&127u;
         if(opcode)*opcode=op<1023u?op:1022u;
@@ -223,6 +224,7 @@ static inline int j250_program_trace(J250Program *p,const uint32_t *code,uint32_
                     uint32_t interp=(t>>11)&15u;
                     if(stage==1&&(op!=95u||(t&0x00fff800u)))return 0;
                     if(stage==2&&((op!=98u&&op!=100u)||interp<1u||interp>5u))return 0;
+                    if(op==100u&&a[2]==1u)p->position_reg=a[1];
                     uint32_t mask=(a[0]>>4)&15u;
                     if(((p->vertex_id|p->instance_id)>>a[1])&1u)return 0;
                     if(p->inputs[a[1]] && (p->interp[a[1]]!=interp || (p->inputs[a[1]]&mask)))return 0;

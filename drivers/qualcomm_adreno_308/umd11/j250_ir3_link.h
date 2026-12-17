@@ -66,7 +66,9 @@ static inline void j250_ir3_link_varyings_interp(const struct j250_ir3_binary *v
         loc = inloc + 8u;
         if (ps_interp) {
             /* SM4: 1=constant(flat), 2/3=linear(persp), 4/5=noperspective */
-            uint32_t in_reg = inloc / 4u + 1u;
+            /* Mesa VARYING_SLOT_VAR0 is 32. inloc is a packed component
+             * offset, not the original SM4 input register. */
+            uint32_t in_reg = in->slot - 32u;
             if (in_reg < 16u) {
                 uint8_t m = ps_interp[in_reg];
                 if (m == 1u) interp = 1u;

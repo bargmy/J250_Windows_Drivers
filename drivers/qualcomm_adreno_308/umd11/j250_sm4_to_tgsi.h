@@ -250,7 +250,7 @@ static inline int j250_sm4_to_tgsi(const J250Program *p, char *out, size_t capac
             j250_tgsi_put(&w,"]\nDCL OUT[");j250_tgsi_uint(&w,r);
             if(r==p->position_reg)j250_tgsi_put(&w,"], POSITION\n");
             else{
-                j250_tgsi_put(&w,"], GENERIC[");j250_tgsi_uint(&w,r-(r>p->position_reg));
+                j250_tgsi_put(&w,"], GENERIC[");j250_tgsi_uint(&w,r);
                 j250_tgsi_put(&w,"]\n");
             }
         }
@@ -286,6 +286,8 @@ static inline int j250_sm4_to_tgsi(const J250Program *p, char *out, size_t capac
         if ((ins->op == 31u && !ins->nonzero) || ins->op == 70u || ins->op == 71u || ins->op == 72u || ins->op == 74u) {
             if(!need_scratch)need_scratch = 1u;
         }
+        if (j250_tex_op(ins->op) && ins->a[2].swizzle != 0xe4u && need_scratch < 2u)
+            need_scratch = 2u;
         if (ins->op == 31u && !ins->nonzero && !has_zero_imm) {
             uint32_t z[4] = { 0u, 0u, 0u, 0u };
             if (!j250_tgsi_find_or_add_imm(&imms, z, &zero_imm)) return 0;
@@ -299,10 +301,10 @@ static inline int j250_sm4_to_tgsi(const J250Program *p, char *out, size_t capac
         if (p->inputs[i]) {
             j250_tgsi_put(&w, "DCL IN["); j250_tgsi_uint(&w, i); j250_tgsi_put(&w, "]");
             if (p->stage == 2u) {
-                if (i == 0u) {
+                if (i == p->position_reg) {
                     j250_tgsi_put(&w, ", POSITION\n");
                 } else {
-                    j250_tgsi_put(&w, ", GENERIC["); j250_tgsi_uint(&w, i - 1u); j250_tgsi_put(&w, "], ");
+                    j250_tgsi_put(&w, ", GENERIC["); j250_tgsi_uint(&w, i); j250_tgsi_put(&w, "], ");
                     switch (p->interp[i]) {
                     case 1u: j250_tgsi_put(&w, "CONSTANT\n"); break;
                     case 3u: j250_tgsi_put(&w, "PERSPECTIVE, CENTROID\n"); break;
@@ -322,8 +324,9 @@ static inline int j250_sm4_to_tgsi(const J250Program *p, char *out, size_t capac
             if (p->stage == 1u) {
                 if (i == p->position_reg) j250_tgsi_put(&w, ", POSITION\n");
                 else {
-                    uint32_t g = (i > p->position_reg) ? (i - 1u) : i;
-                    j250_tgsi_put(&w, ", GENERIC["); j250_tgsi_uint(&w, g); j250_tgsi_put(&w, "]\n");
+                    /* Keep the DXBC register as the linkage key. The PS may
+                     * omit position or use only a sparse subset of outputs. */
+                    j250_tgsi_put(&w, ", GENERIC["); j250_tgsi_uint(&w, i); j250_tgsi_put(&w, "]\n");
                 }
             } else {
                 j250_tgsi_put(&w, ", COLOR["); j250_tgsi_uint(&w, i); j250_tgsi_put(&w, "]\n");
@@ -420,54 +423,43 @@ static inline int j250_sm4_to_tgsi(const J250Program *p, char *out, size_t capac
             if (ins->tex_slot >= 16u) return 0;
             if (ins->op == 70u || ins->op == 71u) return 0; /* comparison requires separate reference packing */
             const char *dim = j250_tgsi_tex_dim_str(ins->tex_dim, (ins->op == 70u || ins->op == 71u));
-            if (ins->op == 45u) {
-                j250_tgsi_put(&w, "  TXF ");
-                if (!j250_tgsi_emit_operand(&w, &ins->a[0], &imms, 1)) return 0;
-                j250_tgsi_put(&w, ", ");
-                if (!j250_tgsi_emit_operand(&w, &ins->a[1], &imms, 0)) return 0;
-                j250_tgsi_put(&w, ", SAMP["); j250_tgsi_uint(&w, ins->tex_slot); j250_tgsi_put(&w, "], ");
-                j250_tgsi_put(&w, dim); j250_tgsi_put(&w, "\n");
-                continue;
-            }
-            if (ins->op == 72u || ins->op == 74u) {
+            const uint32_t packed = ins->op == 72u || ins->op == 74u;
+            const uint32_t swiz = ins->a[2].swizzle;
+            if (packed) {
                 j250_tgsi_put(&w, "  MOV TEMP["); j250_tgsi_uint(&w, scratch_temp); j250_tgsi_put(&w, "].xyz, ");
                 if (!j250_tgsi_emit_operand(&w, &ins->a[1], &imms, 0)) return 0;
                 j250_tgsi_put(&w, "\n  MOV TEMP["); j250_tgsi_uint(&w, scratch_temp); j250_tgsi_put(&w, "].w, ");
                 if (!j250_tgsi_emit_operand(&w, &ins->a[3], &imms, 0)) return 0;
-                j250_tgsi_put(&w, "\n  ");
-                j250_tgsi_put(&w, (ins->op == 74u) ? "TXB" : "TXL");
-                if (ins->sat) j250_tgsi_put(&w, "_SAT");
-                j250_tgsi_put(&w, " ");
-                if (!j250_tgsi_emit_operand(&w, &ins->a[0], &imms, 1)) return 0;
-                j250_tgsi_put(&w, ", TEMP["); j250_tgsi_uint(&w, scratch_temp); j250_tgsi_put(&w, "]");
-                j250_tgsi_put(&w, ", SAMP["); j250_tgsi_uint(&w, ins->tex_slot);
-                j250_tgsi_put(&w, "], "); j250_tgsi_put(&w, dim); j250_tgsi_put(&w, "\n");
-                continue;
+                j250_tgsi_put(&w, "\n");
             }
+            /* SM4 swizzles the fetched vector before applying the destination
+             * mask. In particular a .x write can consume an A8 mask's .w. */
+            j250_tgsi_put(&w, ins->op == 45u ? "  TXF" : ins->op == 72u ? "  TXL" :
+                              ins->op == 73u ? "  TXD" : ins->op == 74u ? "  TXB" : "  TEX");
+            if (ins->sat) j250_tgsi_put(&w, "_SAT");
+            j250_tgsi_put(&w, " ");
+            if (swiz != 0xe4u) {
+                j250_tgsi_put(&w, "TEMP["); j250_tgsi_uint(&w, scratch_temp+1u); j250_tgsi_put(&w, "]");
+            } else if (!j250_tgsi_emit_operand(&w, &ins->a[0], &imms, 1)) return 0;
+            j250_tgsi_put(&w, ", ");
+            if (packed) {
+                j250_tgsi_put(&w, "TEMP["); j250_tgsi_uint(&w, scratch_temp); j250_tgsi_put(&w, "]");
+            } else if (!j250_tgsi_emit_operand(&w, &ins->a[1], &imms, 0)) return 0;
             if (ins->op == 73u) {
-                j250_tgsi_put(&w, "  TXD");
-                if (ins->sat) j250_tgsi_put(&w, "_SAT");
-                j250_tgsi_put(&w, " ");
-                if (!j250_tgsi_emit_operand(&w, &ins->a[0], &imms, 1)) return 0;
-                j250_tgsi_put(&w, ", ");
-                if (!j250_tgsi_emit_operand(&w, &ins->a[1], &imms, 0)) return 0;
                 j250_tgsi_put(&w, ", ");
                 if (!j250_tgsi_emit_operand(&w, &ins->a[3], &imms, 0)) return 0;
                 j250_tgsi_put(&w, ", ");
                 if (!j250_tgsi_emit_operand(&w, &ins->a[4], &imms, 0)) return 0;
-                j250_tgsi_put(&w, ", SAMP["); j250_tgsi_uint(&w, ins->tex_slot);
-                j250_tgsi_put(&w, "], "); j250_tgsi_put(&w, dim); j250_tgsi_put(&w, "\n");
-                continue;
             }
-            /* SAMPLE (69) */
-            j250_tgsi_put(&w, "  TEX");
-            if (ins->sat) j250_tgsi_put(&w, "_SAT");
-            j250_tgsi_put(&w, " ");
-            if (!j250_tgsi_emit_operand(&w, &ins->a[0], &imms, 1)) return 0;
-            j250_tgsi_put(&w, ", ");
-            if (!j250_tgsi_emit_operand(&w, &ins->a[1], &imms, 0)) return 0;
             j250_tgsi_put(&w, ", SAMP["); j250_tgsi_uint(&w, ins->tex_slot);
             j250_tgsi_put(&w, "], "); j250_tgsi_put(&w, dim); j250_tgsi_put(&w, "\n");
+            if (swiz != 0xe4u) {
+                j250_tgsi_put(&w, "  MOV ");
+                if (!j250_tgsi_emit_operand(&w, &ins->a[0], &imms, 1)) return 0;
+                j250_tgsi_put(&w, ", TEMP["); j250_tgsi_uint(&w, scratch_temp+1u); j250_tgsi_put(&w, "]");
+                j250_tgsi_swiz(&w, swiz);
+                j250_tgsi_put(&w, "\n");
+            }
             continue;
         }
         if (j250_flow_op(ins->op)) {

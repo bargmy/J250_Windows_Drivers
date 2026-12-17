@@ -126,6 +126,14 @@ static UINT testNativeBatch(void){
     T(submitCustomIr3Draw(&dev,&a,NULL,3,0,0,TRUE,FALSE,1,0,0,0,16,16,&pending,FALSE)&&pending==4);
     T(submitCustomIr3Draw(&dev,&a,NULL,3,3,0,TRUE,FALSE,1,0,0,0,16,16,&pending,TRUE)&&!pending);
     T(published==5&&wire[0][8+4*16]==J250_RENDER_CUSTOM_CONSTANTS&&wire[0][8+4*16+8]==6);
+    b.misc=D3D10_DDI_RESOURCE_MISC_SHARED;
+    T(STAGE(&b,NULL)&&published==6&&!dev.stagedDraws);
+    View target={0};target.resource=&a;dev.target=&target;
+    T(STAGE(&a,NULL)&&STAGE(&a,NULL)&&published==6);
+    bindTargets(h,NULL,0,1,(D3D10DDI_HDEPTHSTENCILVIEW){0},NULL,NULL,0,0,0,0);
+    T(published==7&&!dev.stagedDraws&&!dev.target);
+    b.misc=0;b.bind=D3D10_DDI_BIND_PRESENT|D3D10_DDI_BIND_RENDER_TARGET;
+    T(STAGE(&b,NULL)&&published==8&&!dev.stagedDraws);
     #undef STAGE
     return 0;
 }
@@ -447,6 +455,37 @@ UINT J250IntegrationResources(UINT bgra){
         f.pfnDestroyShader(d,vs);f.pfnDestroyShader(d,ps);
         f.pfnDestroyShaderResourceView(d,ih);T(!error);
     }
+#endif
+#if defined(J250_PHONE13) || !defined(PHONE_TEST)
+    DXGI_DDI_ARG_BLT blt={0};
+    blt.hDevice=(UINT_PTR)&storage;blt.hSrcResource=(UINT_PTR)tex;blt.hDstResource=(UINT_PTR)(tex+1);
+    blt.DstRight=blt.DstBottom=16;blt.Flags.Present=1;
+    pixels[0][TEST_PIXEL(7,8)]=0x1234abcdu;pixels[1][TEST_PIXEL(7,8)]=0;
+#ifdef J250_PHONE13
+    T(!dx13.pfnBlt(&blt));
+#else
+    T(!dx.pfnBlt(&blt));
+#endif
+    T(!error&&pixels[1][TEST_PIXEL(7,8)]==0x1234abcdu);
+#endif
+#ifndef PHONE_TEST
+    static Texture inset;
+    D3D10DDI_HRESOURCE small={&inset};
+    D3D10DDI_MIPINFO dims={7,5,1,7,5,1};
+    D3D11DDIARG_CREATERESOURCE desc=res;desc.pMipInfoList=&dims;desc.Format=tex[1].format;
+    f.pfnCreateResource(d,&desc,small,(D3D10DDI_HRTRESOURCE){(HANDLE)14});T(!error);
+    for(i=0;i<1024;i++){pixels[3][i]=0x12340000u+i;pixels[1][i]=0xdeadbeefu;}
+    blt.hSrcResource=(UINT_PTR)&inset;blt.DstLeft=3;blt.DstTop=4;blt.DstRight=10;blt.DstBottom=9;
+    T(!dx.pfnBlt(&blt)&&!error);
+    for(i=0;i<1024;i++){
+        UINT x=i%TEST_ROW_WORDS,y=i/TEST_ROW_WORDS;
+        T(pixels[1][i]==(x>=3&&x<10&&y>=4&&y<9?pixels[3][TEST_PIXEL(x-3,y-4)]:0xdeadbeefu));
+    }
+    UINT submitted=calls;
+    blt.Flags.Stretch=1;T(dx.pfnBlt(&blt)==DXGI_ERROR_UNSUPPORTED);
+    blt.Flags.Stretch=0;blt.DstRight=11;T(dx.pfnBlt(&blt)==DXGI_ERROR_UNSUPPORTED);
+    blt.DstLeft=10;blt.DstRight=17;T(dx.pfnBlt(&blt)==E_INVALIDARG&&calls==submitted);
+    f.pfnDestroyResource(d,small);T(!error);
 #endif
     UINT expected=calls+1;
     broken=1;f.pfnResourceCopy(d,dst,src);T(error==E_FAIL && calls==expected);
