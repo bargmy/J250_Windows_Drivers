@@ -22,10 +22,7 @@ typedef struct {
     BOOLEAN Started;
 } KEYS_EXT, *PKEYS_EXT;
 
-/* Keep the small immutable descriptors with code, leaving the loader's
- * import table in its own non-executable section on Windows Phone. */
-#pragma clang section rodata=".hid"
-static const WCHAR UsbDriverName[] = L"\\Driver\\usbfnchipidea";
+/* Keep descriptors in .rdata: ARM COFF code addresses carry the Thumb bit. */
 static const UCHAR ReportDescriptor[] = {
     0x05,0x01,0x09,0xee,0xa1,0x01,0x85,KEY_REPORT,
     0x05,0x07,
@@ -41,7 +38,6 @@ static const HID_DESCRIPTOR HidDescriptor = {
     {{HID_REPORT_DESCRIPTOR_TYPE, sizeof(ReportDescriptor)}}
 };
 
-#pragma clang section rodata=""
 static NTSTATUS CompleteIrp(PIRP irp, NTSTATUS status, ULONG_PTR bytes)
 {
     irp->IoStatus.Status = status;
@@ -142,8 +138,7 @@ NTKERNELAPI NTSTATUS NTAPI ObReferenceObjectByName(PUNICODE_STRING, ULONG,
  * Fail closed on any lookup error other than a missing driver object. */
 static BOOLEAN UsbDriverGone(void)
 {
-    UNICODE_STRING name = {sizeof(UsbDriverName) - sizeof(WCHAR),
-                           sizeof(UsbDriverName), (PWSTR)UsbDriverName};
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Driver\\usbfnchipidea");
     PVOID object;
     NTSTATUS st = ObReferenceObjectByName(&name, OBJ_CASE_INSENSITIVE, NULL,
         0, *IoDriverObjectType, KernelMode, NULL, &object);
@@ -191,7 +186,9 @@ static VOID NTAPI PollKeys(PVOID context)
             /* Leave a visible disconnect before Windows enables the pullup. */
             LARGE_INTEGER detach;
             detach.QuadPart = -1000000LL;
-            KeDelayExecutionThread(KernelMode, FALSE, &detach);
+            if (KeWaitForSingleObject(&ext->StopEvent, Executive, KernelMode,
+                                      FALSE, &detach) != STATUS_TIMEOUT)
+                break;
             if (UsbMethod(ext, 0x304F4755)) page[64] = 0x314E4957; // UGO0
         }
         ULONG word = *ext->Mailbox;
@@ -316,7 +313,7 @@ static NTSTATUS StartKeys(PKEYS_EXT ext, PCM_RESOURCE_LIST resources)
 
     OBJECT_ATTRIBUTES attributes;
     InitializeObjectAttributes(&attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-    KeClearEvent(&ext->StopEvent);
+    KeInitializeEvent(&ext->StopEvent, NotificationEvent, FALSE);
     NTSTATUS status = PsCreateSystemThread(&ext->Thread, SYNCHRONIZE, &attributes,
                                           NULL, NULL, PollKeys, ext);
     if (!NT_SUCCESS(status)) {
@@ -354,7 +351,7 @@ static NTSTATUS NTAPI Pnp(PDEVICE_OBJECT device, PIRP irp)
 static NTSTATUS NTAPI Power(PDEVICE_OBJECT device, PIRP irp)
 {
     PHID_DEVICE_EXTENSION hid = device->DeviceExtension;
-    PoStartNextPowerIrp(irp);
+    /* Vista and later do not require PoStartNextPowerIrp. */
     IoSkipCurrentIrpStackLocation(irp);
     return PoCallDriver(hid->NextDeviceObject, irp);
 }
@@ -368,7 +365,6 @@ static NTSTATUS NTAPI AddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT device)
     ext->LowerDevice = hid->NextDeviceObject;
     InitializeListHead(&ext->Reads);
     KeInitializeSpinLock(&ext->Lock);
-    KeInitializeEvent(&ext->StopEvent, NotificationEvent, FALSE);
     return IoCsqInitializeEx(&ext->ReadQueue, InsertRead, RemoveRead, PeekRead,
                              LockReads, UnlockReads, CancelRead);
 }
