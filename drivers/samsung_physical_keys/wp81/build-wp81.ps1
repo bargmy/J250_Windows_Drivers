@@ -30,7 +30,7 @@ if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 $linkArgs = @(
     '-flavor', 'link', '/machine:arm', '/driver', '/subsystem:native,6.03',
-    '/entry:DriverEntry', '/nodefaultlib', '/merge:.rdata=.text', "/out:$target/J250Keys.sys",
+    '/entry:DriverEntry', '/nodefaultlib', '/merge:.hid=.text', "/out:$target/J250Keys.sys",
     "$target/keys.obj", "$target/hidclass.lib", $kernel
 )
 & $linker @linkArgs

@@ -22,6 +22,10 @@ typedef struct {
     BOOLEAN Started;
 } KEYS_EXT, *PKEYS_EXT;
 
+/* Keep the small immutable descriptors with code, leaving the loader's
+ * import table in its own non-executable section on Windows Phone. */
+#pragma clang section rodata=".hid"
+static const WCHAR UsbDriverName[] = L"\\Driver\\usbfnchipidea";
 static const UCHAR ReportDescriptor[] = {
     0x05,0x01,0x09,0xee,0xa1,0x01,0x85,KEY_REPORT,
     0x05,0x07,
@@ -37,6 +41,7 @@ static const HID_DESCRIPTOR HidDescriptor = {
     {{HID_REPORT_DESCRIPTOR_TYPE, sizeof(ReportDescriptor)}}
 };
 
+#pragma clang section rodata=""
 static NTSTATUS CompleteIrp(PIRP irp, NTSTATUS status, ULONG_PTR bytes)
 {
     irp->IoStatus.Status = status;
@@ -137,7 +142,8 @@ NTKERNELAPI NTSTATUS NTAPI ObReferenceObjectByName(PUNICODE_STRING, ULONG,
  * Fail closed on any lookup error other than a missing driver object. */
 static BOOLEAN UsbDriverGone(void)
 {
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Driver\\usbfnchipidea");
+    UNICODE_STRING name = {sizeof(UsbDriverName) - sizeof(WCHAR),
+                           sizeof(UsbDriverName), (PWSTR)UsbDriverName};
     PVOID object;
     NTSTATUS st = ObReferenceObjectByName(&name, OBJ_CASE_INSENSITIVE, NULL,
         0, *IoDriverObjectType, KernelMode, NULL, &object);
