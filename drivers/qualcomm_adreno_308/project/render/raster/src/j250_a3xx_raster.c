@@ -139,7 +139,7 @@ static int validate(const struct j250_a3xx_draw *d,const struct j250_a3xx_textur
             return J250_A3XX_RASTER_INVALID;
     }
     if(d->custom_shaders) {
-        if(!d->vs_bytes || !d->fs_bytes ||
+        if(!d->vs_bytes || !d->fs_bytes || d->vs_meta.varying_count>16u ||
            !d->vs_meta.instruction_groups || d->vs_meta.instruction_groups>512u ||
            !d->fs_meta.instruction_groups || d->fs_meta.instruction_groups>512u ||
            d->vs_meta.full_registers>48u || d->fs_meta.full_registers>48u ||
@@ -398,7 +398,7 @@ static void render_state(struct stream *s,const struct j250_a3xx_draw *d)
     if(d->depth.format) {
         enum adreno_rb_depth_format dfmt = (d->depth.format==1u) ? DEPTHX_24_8 : DEPTHX_16;
         uint32_t dctl = (d->depth.test_enable ? (A3XX_RB_DEPTH_CONTROL_Z_TEST_ENABLE | A3XX_RB_DEPTH_CONTROL_Z_READ_ENABLE) : 0u) |
-                        (d->depth.write_enable ? A3XX_RB_DEPTH_CONTROL_Z_WRITE_ENABLE : 0u) |
+                        (d->depth.test_enable && d->depth.write_enable ? A3XX_RB_DEPTH_CONTROL_Z_WRITE_ENABLE : 0u) |
                         A3XX_RB_DEPTH_CONTROL_ZFUNC((enum adreno_compare_func)d->depth.func);
         reg(s,REG_A3XX_RB_DEPTH_CONTROL,dctl);
         reg(s,REG_A3XX_RB_DEPTH_INFO,A3XX_RB_DEPTH_INFO_DEPTH_FORMAT(dfmt)|
@@ -433,7 +433,8 @@ static void render_state(struct stream *s,const struct j250_a3xx_draw *d)
     reg(s,REG_A3XX_GRAS_SU_POLY_OFFSET_SCALE,d->poly_offset_scale);
     reg(s,REG_A3XX_GRAS_SU_POLY_OFFSET_OFFSET,d->poly_offset_offset);
     reg(s,REG_A3XX_GRAS_CL_CLIP_CNTL,A3XX_GRAS_CL_CLIP_CNTL_ZERO_GB_SCALE_Z|
-        A3XX_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTER|
+        ((!d->custom_shaders || d->fs_meta.barycentric_regid!=252u) ?
+            A3XX_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTER : 0u)|
         (d->depth_clip_disable?A3XX_GRAS_CL_CLIP_CNTL_ZCLIP_DISABLE:0u));
     uint32_t stride_vpc = d->custom_shaders ? ((d->fs_meta.total_input_components + 3u) / 4u) : 2u;
     if(stride_vpc > 0u && stride_vpc < 2u) stride_vpc = 2u;
@@ -521,10 +522,12 @@ static void program_state(struct stream *s,const struct j250_a3xx_draw *d,int te
     reg(s,REG_A3XX_SP_VS_CTRL_REG1,A3XX_SP_VS_CTRL_REG1_INITIALOUTSTANDING(vs_in)|
         A3XX_SP_VS_CTRL_REG1_CONSTLENGTH(vs_consts)|
         A3XX_SP_VS_CTRL_REG1_CONSTFOOTPRINT(vs_consts?vs_consts-1u:0u));
-    uint32_t vs_out_vars = d->custom_shaders ? (d->vs_meta.varying_count ? d->vs_meta.varying_count : 1u) : (textured?2u:1u);
+    /* A constant fragment shader has zero VPC stride. Exporting the legacy
+     * color in that case disagrees with both the PC and fragment stage. */
+    uint32_t vs_out_vars = d->custom_shaders ? d->vs_meta.varying_count : (textured?2u:1u);
     reg(s,REG_A3XX_SP_VS_PARAM_REG,A3XX_SP_VS_PARAM_REG_POSREGID(vs_pos)|
         A3XX_SP_VS_PARAM_REG_PSIZEREGID(vs_psize)|A3XX_SP_VS_PARAM_REG_TOTALVSOUTVAR(vs_out_vars));
-    if(d->custom_shaders && d->vs_meta.varying_count && d->vs_meta.varying_count<=16u) {
+    if(d->custom_shaders) {
         const struct j250_a3xx_shader_meta *vm=&d->vs_meta;
         uint32_t pair, reg_cnt = (vm->varying_count + 1u) / 2u;
         uint32_t vpc_cnt = (vm->varying_count + 3u) / 4u;

@@ -296,6 +296,34 @@ int main(void)
     assert(draw_word & CP_DRAW_INDX_1_PRE_DRAW_INITIATOR_ENABLE);
     assert(((draw_word >> 24) & 0xffu) == 3u); /* instance_count-1 */
 
+    /* A constant-color PS consumes no interpolants. The PC stride and VPC
+     * input count are both zero; the VS must not export a dummy color. */
+    {
+        struct j250_a3xx_draw flat=dr;
+        uint32_t stream[J250_A3XX_RASTER_WORDS];
+        size_t used=0;
+        flat.vs_meta.varying_count=0;
+        flat.fs_meta.total_input_components=0;
+        flat.fs_meta.barycentric_regid=252;
+        flat.depth.format=1;
+        flat.depth.pitch=flat.pitch;
+        flat.depth.address=0x50000000u;
+        flat.depth.bytes=flat.target_bytes;
+        flat.depth.test_enable=0;
+        flat.depth.write_enable=1;
+        flat.depth.stencil_enable=1;
+        flat.regions[flat.region_count++]=(struct j250_a3xx_raster_region){
+            flat.depth.address,flat.depth.bytes,3u};
+        assert(j250_a3xx_build_draw(&flat,stream,J250_A3XX_RASTER_WORDS,&used)==J250_A3XX_RASTER_OK);
+        assert(pm4_contains_reg_val(stream,used,REG_A3XX_SP_VS_PARAM_REG,
+                                    A3XX_SP_VS_PARAM_REG_TOTALVSOUTVAR__MASK,0));
+        assert(pm4_contains_reg_val(stream,used,REG_A3XX_GRAS_CL_CLIP_CNTL,
+                                    A3XX_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTER,0));
+        assert(pm4_contains_reg_val(stream,used,REG_A3XX_RB_DEPTH_CONTROL,
+                                    A3XX_RB_DEPTH_CONTROL_Z_WRITE_ENABLE,0));
+        assert(pm4_contains_reg_val(stream,used,REG_A3XX_RB_STENCIL_CONTROL,
+                                    A3XX_RB_STENCIL_CONTROL_STENCIL_ENABLE,1));
+    }
     /* CompServer's two-component TEXCOORD must not become XYZW. */
     {
         struct j250_a3xx_draw uv=dr;
