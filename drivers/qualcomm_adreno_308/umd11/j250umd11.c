@@ -759,6 +759,7 @@ static SIZE_T APIENTRY shaderSize(D3D10DDI_HDEVICE h,const UINT *code,const D3D1
     (void)h;(void)code;(void)sig;
     return sizeof(Shader);
 }
+static void compileShader(Device *d,Shader *s);
 static void createShader(Device *d,Shader *s,const UINT *code,UINT stage)
 {
     if(!s || !code){fail(d,E_INVALIDARG);return;}
@@ -788,42 +789,47 @@ static void createShader(Device *d,Shader *s,const UINT *code,UINT stage)
         }
         s->programmable=!simple;
         if(stage==2&&!simple)s->nativePlan=j250_comp_plan(&s->program,&s->plan);
-        {
-            size_t tgsiLen=0;
-            s->tgsiReady=(UINT)j250_sm4_to_tgsi(&s->program,d->tgsiBuf,sizeof(d->tgsiBuf),&tgsiLen);
-            if(s->tgsiReady){
-                typedef int (*CompileTgsiFn)(const char *,size_t,struct j250_ir3_binary *);
-                typedef void (*FreeFn)(struct j250_ir3_binary *);
-                HMODULE comp=GetModuleHandleW(L"j250compiler.dll");
-#ifdef J250_WP81
-                if(!comp)comp=LoadLibraryExW(L"\\Windows\\System32\\j250compiler.dll",NULL,0);
-#else
-                if(!comp)comp=LoadLibraryW(L"j250compiler.dll");
-#endif
-                if(comp){
-                    CompileTgsiFn compileFn=(CompileTgsiFn)GetProcAddress(comp,"j250_ir3_compile_tgsi");
-                    FreeFn freeFn=(FreeFn)GetProcAddress(comp,"j250_ir3_binary_free");
-                    if(compileFn && freeFn){
-                        memset(&d->tmpIr3Bin,0,sizeof(d->tmpIr3Bin));
-                        int rc=compileFn(d->tgsiBuf,tgsiLen,&d->tmpIr3Bin);
-                        if(rc==0 && d->tmpIr3Bin.words && d->tmpIr3Bin.bytes<=sizeof(s->ir3Words)){
-                            if(j250_ir3_to_raster_meta(&d->tmpIr3Bin,&s->ir3Meta)){
-                                memcpy(s->ir3Words,d->tmpIr3Bin.words,d->tmpIr3Bin.bytes);
-                                s->ir3Bytes=d->tmpIr3Bin.bytes;
-                                s->ir3Bin=d->tmpIr3Bin;
-                                s->ir3Bin.words=NULL;
-                                s->ir3Ready=1u;
-                                frameStep(d,stage==1?6:7);
-                                traceStep(d->traceHandle,stage==2?30:31);
-                            }
-                        }
-                        freeFn(&d->tmpIr3Bin);
-                    }
-                }
-            }
-        }
+        s->compilePending=TRUE;
     }
     s->owner=d;s->stage=stage;
+#ifndef J250_WP81
+    if(s->compilePending)compileShader(d,s);
+#endif
+}
+
+/* The decoded program belongs to the shader. Avoid serializing activation
+ * on the IR3 compiler for permutations the application never draws with. */
+static void compileShader(Device *d,Shader *s)
+{
+    typedef int (*CompileTgsiFn)(const char *,size_t,struct j250_ir3_binary *);
+    typedef void (*FreeFn)(struct j250_ir3_binary *);
+    size_t tgsiLen=0;
+    s->compilePending=FALSE;
+    s->tgsiReady=(UINT)j250_sm4_to_tgsi(&s->program,d->tgsiBuf,sizeof(d->tgsiBuf),&tgsiLen);
+    if(!s->tgsiReady)return;
+    HMODULE comp=GetModuleHandleW(L"j250compiler.dll");
+#ifdef J250_WP81
+    if(!comp)comp=LoadLibraryExW(L"\\Windows\\System32\\j250compiler.dll",NULL,0);
+#else
+    if(!comp)comp=LoadLibraryW(L"j250compiler.dll");
+#endif
+    if(!comp)return;
+    CompileTgsiFn compileFn=(CompileTgsiFn)GetProcAddress(comp,"j250_ir3_compile_tgsi");
+    FreeFn freeFn=(FreeFn)GetProcAddress(comp,"j250_ir3_binary_free");
+    if(!compileFn||!freeFn)return;
+    memset(&d->tmpIr3Bin,0,sizeof(d->tmpIr3Bin));
+    int rc=compileFn(d->tgsiBuf,tgsiLen,&d->tmpIr3Bin);
+    if(rc==0 && d->tmpIr3Bin.words && d->tmpIr3Bin.bytes<=sizeof(s->ir3Words) &&
+       j250_ir3_to_raster_meta(&d->tmpIr3Bin,&s->ir3Meta)){
+        memcpy(s->ir3Words,d->tmpIr3Bin.words,d->tmpIr3Bin.bytes);
+        s->ir3Bytes=d->tmpIr3Bin.bytes;
+        s->ir3Bin=d->tmpIr3Bin;
+        s->ir3Bin.words=NULL;
+        s->ir3Ready=1u;
+        frameStep(d,s->stage==1?6:7);
+        traceStep(d->traceHandle,s->stage==2?30:31);
+    }
+    freeFn(&d->tmpIr3Bin);
 }
 static void APIENTRY createVS(D3D10DDI_HDEVICE h,const UINT *code,D3D10DDI_HSHADER s,
     D3D10DDI_HRTSHADER rt,const D3D10DDIARG_STAGE_IO_SIGNATURES *sig)
@@ -1826,6 +1832,8 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
 #ifdef J250_WP81_TRACE
     d->ir3Reject=0;
 #endif
+    if(d->vs&&d->vs->compilePending)compileShader(d,d->vs);
+    if(d->ps&&d->ps->compilePending)compileShader(d,d->ps);
     if(scheduled&&d->vs->ir3Ready&&d->ps->ir3Ready&&(!d->blend||d->blend->mode<=3u)){
         if(d->vs->program.gather){
             /* Expand only indexed-constant shaders. Preserve restart, winding
@@ -1866,13 +1874,18 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
             return;
         }
 #ifdef J250_WP81
+        /* Depth draws cannot use the CPU tile bounds below. Keep the original
+         * index range intact up to the hardware limit. Split on a multiple
+         * of six so 16-bit indices retain their original dword alignment. */
+        UINT rangeLimit=d->depthView?65535u:96u;
         /* Rejoin adjacent ranges from the same DrawIndexed when they
          * touch the same blocks. Keep the original primitive order, packet
          * boundary and exact index bytes. Never join separate API draws. */
-        if(indexed&&!strip&&instances==1&&count>96&&count%3u==0){
+        if(indexed&&!strip&&instances==1&&count>rangeLimit&&count%3u==0){
             UINT pending=0;
             for(UINT offset=0;offset<count;){
-                UINT n=count-offset>96u?96u:count-offset;
+                UINT n=count-offset;
+                if(n>rangeLimit)n=d->depthView?65532u:96u;
                 LONG l=left,u=top,r=right,b=bottom;
                 boundTiles(d,t,&stream,offset,n,first,nativeCB[0],&l,&u,&r,&b);
                 while(!d->depthView&&offset+n<count&&(offset+n)%(8u*96u)){
@@ -1887,7 +1900,7 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
                     if(endy>b)b=endy;
                     n+=more;
                 }
-                BOOL last=offset+n==count||((offset+n)%(8u*96u))==0;
+                BOOL last=d->depthView||offset+n==count||((offset+n)%(8u*96u))==0;
                 if(!submitCustomIr3Draw(d,t,input,n,start+offset,base,TRUE,FALSE,1,first,l,u,r,b,&pending,last)){
                     fail(d,FAILED(d->failure)?d->failure:E_NOTIMPL);return;
                 }

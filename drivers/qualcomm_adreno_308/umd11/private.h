@@ -18,6 +18,7 @@ typedef LONG NTSTATUS;
 typedef struct Shader {
     struct Device *owner;
     UINT stage,position,color,textured,programmable,nativePlan,tgsiReady,ir3Ready,ir3Bytes;
+    BOOL compilePending;
     D3DKMT_HANDLE gpuAlloc;
     D3DKMT_HANDLE gatheredAlloc;
     D3DKMT_HANDLE constAlloc[4];
