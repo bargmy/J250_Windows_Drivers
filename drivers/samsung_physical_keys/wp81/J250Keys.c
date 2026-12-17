@@ -153,8 +153,12 @@ static VOID NTAPI PollKeys(PVOID context)
     delay.QuadPart = -100000LL;
     UCHAR previous = 0, stable = 0, reported = 0;
     UCHAR lastNav = 0;
+    UCHAR wakeKeys = 0, consumed = 0;
     ULONGLONG backUntil = 0;
     PHYSICAL_ADDRESS address;
+    /* JDD1 display diagnostics, MonitorPower at word 20. */
+    address.QuadPart = 0xD800C100;
+    volatile ULONG *display = MmMapIoSpace(address, 84, MmNonCached);
     address.QuadPart = 0xD8053000;
     volatile ULONG *page = MmMapIoSpace(address, 4096, MmNonCached);
     if (page) {
@@ -203,6 +207,16 @@ static VOID NTAPI PollKeys(PVOID context)
         if (state == previous)
             stable = state;
         previous = state;
+        /* WP keeps HID reads posted in screen-off idle. Latch wake-only
+         * edges through release, even if D0 returns while still held. */
+        UCHAR pressed = stable & (J250F_BUTTON_POWER | J250F_BUTTON_HOME);
+        UCHAR down = pressed & ~wakeKeys;
+        consumed &= pressed;
+        if (down && display && display[0] == 0x3144444a && display[20] == PowerDeviceD3) {
+            consumed |= down;
+            PoSetSystemState(ES_USER_PRESENT);
+        }
+        wakeKeys = pressed;
 
         ULONG nav = page ? page[0] : 0;
         UCHAR touch = (nav & ~3u) == 0x4e560000 ? nav & 3u : 0;
@@ -213,7 +227,7 @@ static VOID NTAPI PollKeys(PVOID context)
         if ((touch & 1) && !(lastNav & 1))
             backUntil = now + 9000000ULL;
         lastNav = touch;
-        UCHAR combined = stable | (((touch & 2) || now < backUntil) ? 0x10 : 0);
+        UCHAR combined = (stable & ~consumed) | (((touch & 2) || now < backUntil) ? 0x10 : 0);
         if (combined != reported && ReportKeys(ext, KEY_REPORT, combined)) {
             if (page && ((combined ^ reported) & 0x10)) ++page[8];
             reported = combined;
@@ -222,6 +236,7 @@ static VOID NTAPI PollKeys(PVOID context)
     }
     if (page && page[64] == 0x314D5241) page[64] = 0x314E4F4D;
     if (page) MmUnmapIoSpace((PVOID)page, 4096);
+    if (display) MmUnmapIoSpace((PVOID)display, 84);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
