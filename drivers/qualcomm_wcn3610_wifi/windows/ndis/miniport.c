@@ -344,7 +344,7 @@ static void JwWorker(PVOID context)
                 if (request->RequestType != NdisRequestQueryInformation &&
                     request->RequestType != NdisRequestQueryStatistics &&
                     oid != OID_DOT11_SCAN_REQUEST && oid != OID_GEN_CURRENT_PACKET_FILTER && oid != 0x0E010179u &&
-                    ((oid >= 0x0D010300u && oid <= 0x0D0103FFu) || (oid >= 0x0E010100u && oid <= 0x0E0101FFu))) {
+                    (oid == OID_PNP_SET_POWER || (oid >= 0x0D010300u && oid <= 0x0D0103FFu) || (oid >= 0x0E010100u && oid <= 0x0E0101FFu))) {
                     ULONG seq = a->Report[1014];
                     ULONG offset = 944 + (seq & 15u) * 4;
                     a->Report[offset] = request->RequestType;
@@ -422,7 +422,11 @@ NDIS_STATUS JwInitialize(NDIS_HANDLE handle, NDIS_HANDLE driverContext,
         NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES_REVISION_2,
         NDIS_SIZEOF_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES_REVISION_2);
     registration.MiniportAdapterContext = a;
-    registration.AttributeFlags = NDIS_MINIPORT_ATTRIBUTES_HARDWARE_DEVICE | NDIS_MINIPORT_ATTRIBUTES_BUS_MASTER;
+    /* The firmware handoff has a single owner per boot. Keep that owner
+     * across standby: OID_PNP_SET_POWER drains DMA and stops the MAC on
+     * Dx, then revalidates the channels and restarts the MAC on D0. */
+    registration.AttributeFlags = NDIS_MINIPORT_ATTRIBUTES_HARDWARE_DEVICE |
+        NDIS_MINIPORT_ATTRIBUTES_BUS_MASTER | NDIS_MINIPORT_ATTRIBUTES_NO_HALT_ON_SUSPEND;
     registration.InterfaceType = NdisInterfaceInternal;
     status = NdisMSetMiniportAttributes(handle, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&registration);
     if (status != NDIS_STATUS_SUCCESS) goto fail;
