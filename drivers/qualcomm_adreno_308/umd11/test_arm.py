@@ -90,6 +90,8 @@ def build(args,out):
         vfs = kits_overlay(args.wdk,args.sdk,Path(temp))
         km_opts = kernel_flags(args.clang,args.wdk,vfs)
         um_opts = user_flags(args.clang,args.wdk,args.sdk,vfs)+['-Wno-unused-parameter']
+        if args.batch_compositor:
+            um_opts.extend(['-DJ250_RT_BATCH_COMPOSITOR=1','-DJ250_RT_BATCH_FIXED=1'])
         objects = []
         for source in km_sources+um_sources:
             obj = out/(source.stem+'.obj')
@@ -121,6 +123,7 @@ def main():
     p.add_argument('--clang',required=True)
     p.add_argument('--lld',required=True)
     p.add_argument('--python-path',type=Path)
+    p.add_argument('--batch-compositor',action='store_true')
     p.add_argument('--out',type=Path,default=ROOT/'verification/integration')
     args = p.parse_args()
     args.sdk=(args.sdk or args.wdk).resolve()
@@ -168,6 +171,10 @@ def main():
                 value = 0
                 if symbol == 'GetProcessHeap':
                     value=1
+                elif symbol == 'GetEnvironmentVariableW':
+                    key = 'J250_STRICT_HARDWARE\0'.encode('utf-16le')
+                    assert cpu.mem_read(r[0],len(key)) == key
+                    value=0  # default environment: no strict override
                 elif symbol == 'HeapAlloc':
                     assert state['irql']==0 and r[0]==1 and r[2]>0
                     value=(state['next']+15)&~15;state['next']=value+((r[2]+15)&~15)+16

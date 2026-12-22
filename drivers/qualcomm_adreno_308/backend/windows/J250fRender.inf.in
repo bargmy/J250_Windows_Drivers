@@ -6,7 +6,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/13/2026,0.2.38.60
+DriverVer=12/20/2026,0.2.38.101
 CatalogFile=J250fRender.cat
 PnpLockdown=1
 
@@ -20,8 +20,9 @@ GpuFirmware=12,J250fGpu
 
 [SourceDisksFiles]
 J250fRender.sys=1
-j250umd11.dll=1
+j250umd11_rt101.dll=1
 j250umd.dll=1
+j250compiler.dll=1
 a300_pm4.fw=1
 a300_pfp.fw=1
 LICENSE.qcom=1
@@ -53,11 +54,12 @@ ServiceBinary=%12%\J250fRender.sys
 ; Positions are D3D9, D3D10, D3D11. The D3D11 runtime loads the third
 ; element and calls OpenAdapter10_2. OpenAdapter10 explicitly rejects the
 ; legacy D3D10 probe; the experimental D3D9 transport is not a full pipeline.
-HKR,,UserModeDriverName,0x00010000,"j250umd.dll","j250umd11.dll","j250umd11.dll"
-HKR,,InstalledDisplayDrivers,0x00010000,"j250umd","j250umd11","j250umd11"
+HKR,,UserModeDriverName,0x00010000,"j250umd.dll","j250umd11_rt101.dll","j250umd11_rt101.dll"
+HKR,,InstalledDisplayDrivers,0x00010000,"j250umd","j250umd11_rt101","j250umd11_rt101"
 
 [UserFiles]
-j250umd11.dll
+j250compiler.dll
+j250umd11_rt101.dll
 j250umd.dll
 
 [DriverFiles]

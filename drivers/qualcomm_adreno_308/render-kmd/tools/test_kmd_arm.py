@@ -75,12 +75,15 @@ class Image:
 
 
 def build(args,out):
-    sources = [ROOT/'src/j250_render_core.c',ROOT/'windows/j250_kmd_objects.c',
+    sources = [ROOT/'src/j250_render_core.c',ROOT/'tests/pair_fixture.c',
                ROOT.parent/'vm/src/j250_vm.c',ROOT/'tests/test_kmd_arm.c']
     binary = out/'kmd-test-arm.dll'
     symbols = out/'kmd-test-arm.map'
     with tempfile.TemporaryDirectory(prefix='wdk-',dir=out) as temp:
         opts = flags(args.clang,args.wdk,overlay(args.wdk,Path(temp)))
+        opts = [*opts,'-DJ250_PAIR_FIXTURE=1']
+        if args.direct:
+            opts.append('-DJ250_TEST_DIRECT_BLEND=1')
         objects = []
         for source in sources:
             obj = out/(source.stem+'.obj')
@@ -106,6 +109,7 @@ def main():
     p.add_argument('--clang',required=True)
     p.add_argument('--lld',required=True)
     p.add_argument('--python-path',type=Path)
+    p.add_argument('--direct',action='store_true',help='Exercise ordered color/depth grouping')
     p.add_argument('--out',type=Path,default=ROOT/'verification/arm')
     args = p.parse_args()
     for name in ('wdk','out'):

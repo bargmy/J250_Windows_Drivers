@@ -1,29 +1,21 @@
 # Qualcomm Adreno 308 for Samsung J250F
 
 > [!WARNING]
-> **Incomplete. This GPU driver does not work yet.** It cannot currently
-> accelerate Start, desktop composition, or apps through Direct3D 11.
-> Keep your working display driver installed.
+> Experimental Windows RT 8.1 ARM32 driver. Cold boot and long-term stability
+> are unverified. Keep a working recovery path available.
 
-## Hardware status for 0.2.38.60
+## Hardware status for 0.2.38.101
 
-**Do not install this experimental build on a working phone.** On the J250F
-running Windows RT 8.1 ARM32 the kernel driver started, mapped the shared
-primary surface, committed the display mode and accepted its GPU address.
-Desktop Window Manager then exited repeatedly with 0x8898008D
-(`MILERR_NO_HARDWARE_DEVICE`). The interactive session ended. The phone was
-restored to display-only 0.2.38.45 at 960 x 540 landscape, 60 Hz. That version
-uses WARP for composition and still slows down after switching to Desktop.
+On the SM-J250F, DWM loaded the D3D11 driver and USB framebuffer captures
+confirmed accelerated desktop, Explorer and Start output. The portrait path
+can write the primary surface and panel in a single GPU dispatch. The
+`--wp81-render` option enables the shared Adreno rendering backend on RT.
 
-The experimental D3D11 build reports feature level 9_1 when built with
-`--shell-trial-91`. The implementation is incomplete. The default build keeps
-this claim disabled. The kernel accepts a limited set of shader programs.
-The Mesa 24.3 compiler sources under `compiler-win` are for development with
-trusted shader inputs. They are separate from the runtime DLL.
-
-The next step is to trace adapter opening, capability negotiation and device
-creation in the actual DWM session. A successful kernel mode set alone does
-not establish that the runtime accepted the user-mode driver.
+Sustained 60 FPS remains unresolved. In an 18-second moving-window test
+on the bare desktop, consecutive active presents had a 33.3 ms median and
+50.0 ms 90th percentile. Start transitions reached a 16.7–16.9 ms median
+but still stalled. D3D11 support is incomplete and feature-level conformance
+has not been verified.
 
 ## Build the Windows ARM32 components
 
@@ -32,8 +24,8 @@ libraries. The commands work with a combined kit root. The UMD builder also
 accepts a separate `--sdk` root. Microsoft kit files are not bundled.
 
 ```powershell
-python backend/tools/build_backend.py --miniport --wdk C:/Kits/8.1 --clang clang --lld lld-link --out build/kmd
-python umd11/tools/build_umd11.py --wdk C:/Kits/8.1 --clang clang --lld lld-link --out build/umd11 --shell-trial-91
+python backend/tools/build_backend.py --miniport --wdk C:/Kits/8.1 --clang clang --lld lld-link --out build/kmd --wp81-render --test-contiguous-tiles --frame-timing --rt-low-latency --test-direct-blend --test-direct-pipe --rt-stream --rt-pair-rows --rt-wc --rt-mirror
+python umd11/tools/build_umd11.py --wdk C:/Kits/8.1 --clang clang --lld lld-link --out build/umd11 --shell-trial-93 --rt-trial --batch-compositor --batch-fixed
 python umd/tools/build_umd.py --wdk C:/Kits/8.1 --clang clang --lld lld-link --out build/umd9
 ```
 
@@ -42,14 +34,12 @@ The legacy builder produces `j250umd9.dll`; the INF expects that binary under
 The D3D11 DLL's old `OpenAdapter10` probe explicitly returns unsupported; its
 implemented adapter entry point is `OpenAdapter10_2`.
 
-Rebuild all components together: allocation/batch ABI is `0x00010002`,
-user/adapter ABI is `0x00020002`, and row alignment remains 128 bytes. The
-version change prevents mixing the previous KMD's native rendering behavior
-with the new UMD. The development INF is version `0.2.38.60` and registers the
-D3D11 DLL in the third `UserModeDriverName` slot.
+Build the kernel and user-mode drivers together. For the `.101` INF in
+`backend/windows`, package `j250umd11.dll` as `j250umd11_rt101.dll` and
+include the ARM32 `j250compiler.dll` built from `compiler-win`.
 
 The source tree excludes Microsoft kits, firmware, signing keys and installable
-packages. The optional compiler build needs the Mesa tarball identified by
+packages. The compiler build needs the Mesa tarball identified by
 `mesa-port/upstream-manifest.json`. Preserve the original bytes of generated
 files and patches because the build checks their SHA-256 hashes.
 

@@ -59,6 +59,29 @@ ULONG J250KmdTestObjects(VOID)
     T(NT_SUCCESS(J250RenderCreateContext(dev2.hDevice,&ctx2)));
     T(ctx1.ContextInfo.DmaBufferSegmentSet==0u&&ctx1.ContextInfo.DmaBufferSize>=4096u);
     T(J250RenderDestroyDevice(dev1.hDevice)==STATUS_DEVICE_BUSY);
+    /* Calendar opens a shared 32x32 alpha mask on a second device. */
+    RtlZeroMemory(&desc,sizeof(desc));
+    desc.size=sizeof(desc);desc.version=J250_RENDER_ABI_VERSION;
+    desc.kind=J250_RENDER_TEXTURE2D;desc.format=J250_RENDER_FORMAT_A8;
+    desc.width=desc.height=32;desc.levels=desc.array_size=1;
+    desc.bind_flags=J250_RENDER_BIND_SHADER_RESOURCE|J250_RENDER_BIND_COPY_SOURCE|J250_RENDER_BIND_COPY_DESTINATION;
+    RtlZeroMemory(&info,sizeof(info));info.pPrivateDriverData=&desc;info.PrivateDriverDataSize=sizeof(desc);
+    RtlZeroMemory(&create,sizeof(create));create.NumAllocations=1;create.pAllocationInfo=&info;
+    T(NT_SUCCESS(J250RenderCreateAllocation(a,&create)));Objects[0]=allocation=info.hAllocation;
+    T(info.Size==4096&&info.pAllocationUsageHint->v1.Pitch==128);
+    RtlZeroMemory(&describe,sizeof(describe));describe.hAllocation=allocation;
+    T(NT_SUCCESS(J250RenderDescribeAllocation(a,&describe)));
+    T(describe.Format==D3DDDIFMT_A8&&describe.Width==32&&describe.Height==32);
+    RtlZeroMemory(&oi,sizeof(oi));oi.hAllocation=100;
+    RtlZeroMemory(&open,sizeof(open));open.NumAllocations=1;open.pOpenAllocation=&oi;
+    T(NT_SUCCESS(J250RenderOpenAllocation(dev1.hDevice,&open)));first=oi.hDeviceSpecificAllocation;
+    open.Flags.ReadOnly=1;
+    T(NT_SUCCESS(J250RenderOpenAllocation(dev2.hDevice,&open)));second=oi.hDeviceSpecificAllocation;
+    RtlZeroMemory(&close,sizeof(close));close.NumAllocations=1;close.pOpenHandleList=&second;
+    T(NT_SUCCESS(J250RenderCloseAllocation(dev2.hDevice,&close)));
+    close.pOpenHandleList=&first;T(NT_SUCCESS(J250RenderCloseAllocation(dev1.hDevice,&close)));
+    RtlZeroMemory(&destroy,sizeof(destroy));destroy.NumAllocations=1;destroy.pAllocationList=&allocation;
+    T(NT_SUCCESS(J250RenderDestroyAllocation(a,&destroy)));
     buffer_desc(&desc,8192u);RtlZeroMemory(&info,sizeof(info));
     info.pPrivateDriverData=&desc;info.PrivateDriverDataSize=sizeof(desc);info.Flags.Value=0x80000000u;
     RtlZeroMemory(&create,sizeof(create));create.NumAllocations=1u;create.pAllocationInfo=&info;
@@ -158,7 +181,7 @@ ULONG J250KmdTestDescriptors(VOID)
         D3DKMDT_SHAREDPRIMARYSURFACEDATA m={0};
         DXGKARG_DESCRIBEALLOCATION describe={0};
         DXGKARG_DESTROYALLOCATION destroy={0};
-        ULONG data[17]={0};
+        ULONG data[18]={0};
         standard.pCreateSharedPrimarySurfaceData=&m;
         T(J250RenderStandardAllocation(a,&standard)==STATUS_NOT_SUPPORTED);
         m.Width=540;m.Height=960;m.Format=D3DDDIFMT_X8R8G8B8;
@@ -179,7 +202,17 @@ ULONG J250KmdTestDescriptors(VOID)
         describe.hAllocation=info[0].hAllocation;
         T(NT_SUCCESS(J250RenderDescribeAllocation(a,&describe)));
         T(describe.Width==540&&describe.Height==960&&describe.RefreshRate.Numerator==60);
+        T(describe.Rotation==D3DDDI_ROTATION_IDENTITY);
         destroy.NumAllocations=1;destroy.pAllocationList=&describe.hAllocation;
+        T(NT_SUCCESS(J250RenderDestroyAllocation(a,&destroy)));
+        data[17]=5;
+        T(J250RenderCreateAllocation(a,&create)==STATUS_INVALID_PARAMETER);
+        data[17]=D3DDDI_ROTATION_270;
+        T(NT_SUCCESS(J250RenderCreateAllocation(a,&create)));
+        describe.hAllocation=info[0].hAllocation;
+        describe.Flags.CheckDisplayMode=1;
+        T(NT_SUCCESS(J250RenderDescribeAllocation(a,&describe)));
+        T(describe.Rotation==D3DDDI_ROTATION_270&&describe.Width==540&&describe.Height==960);
         T(NT_SUCCESS(J250RenderDestroyAllocation(a,&destroy)));
         m.VidPnSourceId=1;
         T(J250RenderStandardAllocation(a,&standard)==STATUS_INVALID_PARAMETER);
@@ -358,6 +391,9 @@ static struct {
     struct j250_render_command Command;
 } RenderWire;
 static J250_KMD_ALLOCATION_SNAPSHOT Snapshot;
+#ifdef J250_PAIR_FIXTURE
+void ModelTileDraw(J250_RENDER_KMD_ADAPTER *,ULONG);
+#endif
 
 static NTSTATUS render_packet(HANDLE context,ULONG index,DXGK_ALLOCATIONLIST *list)
 {
@@ -546,7 +582,7 @@ ULONG J250KmdTestRendering(ULONG mode)
     T(work.SubmissionFenceId==initialFence&&work.Job->command[0].word[0]==J250_RENDER_FILL_BUFFER);
     T(NT_SUCCESS(J250RenderKmdGetAllocationSnapshot(a,token,work.Job->command[0].word[2],&Snapshot)));
     T(Snapshot.GpuAddress==J250_VM_BASE+17u*PAGE_SIZE&&Snapshot.ByteLength==8192u&&
-      Snapshot.Description.kind==J250_RENDER_BUFFER&&Snapshot.PhysicalPages[0]==0xa1000000u);
+      Snapshot.WriteCombined&&Snapshot.Description.kind==J250_RENDER_BUFFER&&Snapshot.PhysicalPages[0]==0xa1000000u);
     T(J250RenderDestroyContext(ctx.hContext)==STATUS_DEVICE_BUSY);
     if(mode==7u){
         T(NT_SUCCESS(render_packet(ctx.hContext,1u,&list)));
@@ -620,6 +656,39 @@ ULONG J250KmdTestRendering(ULONG mode)
         T(NT_SUCCESS(J250RenderKmdDequeue(a,&work))&&work.ContextSwitch);
         T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
         T(CompletedNotifications==4u&&LastNotifiedFence==16u);
+#ifdef J250_PAIR_FIXTURE
+        for(ULONG i=0;i<2;++i){
+            T(NT_SUCCESS(render_packet(ctx.hContext,i,&list)));
+            ModelTileDraw(a,RenderPrivate[i][2]);
+            T(NT_SUCCESS(submit_packet(a,ctx.hContext,i,17u+i,TRUE)));
+        }
+        T(NT_SUCCESS(J250RenderKmdDequeue(a,&work)));
+        T(work.ExtraCount==1&&work.ExtraToken[0]==RenderPrivate[1][2]);
+        T(NT_SUCCESS(J250RenderKmdGetAllocationSnapshot(a,work.ExtraToken[0],work.ExtraJob[0]->references[0],&Snapshot)));
+        T(J250RenderKmdComplete(a,work.ExtraToken[0],work.Epoch,STATUS_SUCCESS)==STATUS_INVALID_PARAMETER);
+        T(NT_SUCCESS(J250RenderQueryCurrentFence(a,&current))&&current.CurrentFence==16u);
+        preempt.PreemptionFenceId=91u;
+        KeRaiseIrql(DISPATCH_LEVEL,&old);status=J250RenderPreemptCommand(a,&preempt);KeLowerIrql(old);
+        T(NT_SUCCESS(status));
+        T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
+        T(CompletedNotifications==5u&&LastNotifiedFence==18u);
+        T(J250RenderKmdDequeue(a,&work)==STATUS_NO_MORE_ENTRIES);
+        T(PreemptNotifications==2u&&LastPreemptCompleted==18u);
+        for(ULONG i=0;i<3;++i){
+            T(NT_SUCCESS(render_packet(ctx.hContext,i,&list)));
+            ModelTileDraw(a,RenderPrivate[i][2]);
+            T(NT_SUCCESS(submit_packet(a,ctx.hContext,i,19u+i,TRUE)));
+        }
+        T(NT_SUCCESS(J250RenderKmdDequeue(a,&work))&&work.ExtraCount==2);
+        T(work.ExtraToken[1]==RenderPrivate[2][2]);
+        T(NT_SUCCESS(J250RenderKmdGetAllocationSnapshot(a,work.ExtraToken[1],work.ExtraJob[1]->references[0],&Snapshot)));
+        T(J250RenderKmdComplete(a,work.ExtraToken[1],work.Epoch,STATUS_SUCCESS)==STATUS_INVALID_PARAMETER);
+        T(CompletedNotifications==5u);
+        T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
+        T(CompletedNotifications==6u&&LastNotifiedFence==21u);
+        T(NT_SUCCESS(J250RenderQueryCurrentFence(a,&current))&&current.CurrentFence==21u);
+        T(CompletedNotifications==6u);
+#endif
     }else if(mode==1u){
         T(J250RenderKmdComplete(a,token,epoch,STATUS_IO_TIMEOUT)==STATUS_IO_TIMEOUT);
         T(FaultNotifications==1u&&CompletedNotifications==0u);
@@ -656,6 +725,16 @@ ULONG J250KmdTestRendering(ULONG mode)
         T(NT_SUCCESS(J250RenderKmdDequeue(a,&work)));
         T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
         T(CompletedNotifications==3u&&LastNotifiedFence==14u);
+        for(ULONG i=0;i<2;++i){
+            T(NT_SUCCESS(render_packet(ctx.hContext,i,&list)));
+            T(NT_SUCCESS(submit_packet(a,ctx.hContext,i,15u+i,TRUE)));
+        }
+        T(NT_SUCCESS(J250RenderKmdDequeue(a,&work)));
+        T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
+        T(CompletedNotifications==3u&&LastNotifiedFence==14u);
+        T(NT_SUCCESS(J250RenderKmdDequeue(a,&work)));
+        T(NT_SUCCESS(J250RenderKmdComplete(a,work.PacketToken,work.Epoch,STATUS_SUCCESS)));
+        T(CompletedNotifications==4u&&LastNotifiedFence==16u);
         T(NT_SUCCESS(render_packet(ctx.hContext,2u,&list)));
         T(NT_SUCCESS(cancel_packet(a,ctx.hContext,2u)));
     }

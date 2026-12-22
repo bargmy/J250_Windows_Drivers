@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "table_memory.h"
 #include <string.h>
 
 struct model {
@@ -69,7 +70,7 @@ static int oracle(const void *storage,uint32_t physical,uint32_t root,uint32_t v
 int main(void)
 {
     struct j250_vm v;struct model m;
-    void *tables=aligned_alloc(4096,J250_VM_TABLE_BYTES);
+    void *tables=table_alloc(J250_VM_TABLE_BYTES);
     uint32_t *owners=calloc(J250_VM_PAGES,sizeof(*owners));
     uint32_t *pages=malloc(J250_VM_PAGES*sizeof(*pages));
     void *saved=malloc(J250_VM_TABLE_BYTES);
@@ -182,7 +183,7 @@ int main(void)
     CHECK(j250_vm_lookup(&v,J250_VM_BASE,&pa,&permission)==J250_VM_NO_MAPPING);
     /* A copied configuration is never a substitute for an EMPTY VM state. */
     CHECK(j250_vm_build(&v,&v.io,&v.config)==J250_VM_STATE);
-    free(saved);free(pages);free(owners);free(tables);
+    free(saved);free(pages);free(owners);table_free(tables);
     printf("vm tests passed: %u checks; exhaustive 1048576-page initial-map oracle; no hardware MMIO\n",checks);
     return 0;
 }

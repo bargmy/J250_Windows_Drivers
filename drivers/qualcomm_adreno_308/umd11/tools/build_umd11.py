@@ -68,7 +68,8 @@ def flags(clang, wdk, sdk, vfs):
               '-fno-stack-protector', '-fms-extensions', '-fms-compatibility',
               '-fms-compatibility-version=18', '-D_ARM_', '-DWIN32',
               '-D_WIN32_WINNT=0x0603', '-DNTDDI_VERSION=0x06030000',
-              '-ivfsoverlay', str(vfs), '-I', str(PROJECT / 'render-kmd/include')]
+              '-ivfsoverlay', str(vfs), '-I', str(PROJECT / 'render-kmd/include'),
+              '-I', str(PROJECT / 'd3d/include')]
     include = [builtins / 'include', kit_file(wdk, 'Include/um'),
                kit_file(wdk, 'Include/shared'), kit_file(sdk, 'Include/um'),
                kit_file(sdk, 'Include/shared'), kit_file(wdk, 'Include/km'),
@@ -112,29 +113,59 @@ def build(args):
             return target
 
         memory = compile_source(PROJECT / 'umd/src/j250_memory.c')
+        kernel32 = args.wp81_lib or kit_file(args.sdk, 'Lib/winv6.3/um/arm/kernel32.lib')
         if not args.vsync_only:
-            driver = compile_source(ROOT / 'j250umd11.c', defines=['-DJ250_SHELL_TRIAL_91=1'] if args.shell_trial_91 else [])
-            link('j250umd11.dll', [memory, driver],
+            # Freestanding ARM: emit VSQRT directly without a CRT errno path.
+            umd_defines = ['-fno-math-errno']
+            if args.rt_trial:
+                umd_defines.append('-DJ250_RT_TRIAL=1')
+                if args.batch_compositor:
+                    umd_defines.append('-DJ250_RT_BATCH_COMPOSITOR=1')
+                    if args.batch_fixed:
+                        umd_defines.append('-DJ250_RT_BATCH_FIXED=1')
+            if args.wp81_lib:
+                umd_defines.extend(['-DJ250_WP81=1', '-Os'])
+                if args.force_composition:
+                    umd_defines.append('-DJ250_FORCE_COMPOSITION=1')
+            if args.wp81_trace:
+                umd_defines.append('-DJ250_WP81_TRACE=1')
+                if args.trace_alloc:
+                    umd_defines.append('-DJ250_TRACE_ALLOC=1')
+                if args.trace_frame:
+                    umd_defines.append('-DJ250_TRACE_FRAME=1')
+                if args.wp81_probe:
+                    umd_defines.append('-DJ250_WP81_PROBE=1')
+            if args.shell_trial_93:
+                umd_defines.append('-DJ250_SHELL_TRIAL_93=1')
+            elif args.shell_trial_91:
+                umd_defines.append('-DJ250_SHELL_TRIAL_91=1')
+            driver = compile_source(ROOT / 'j250umd11.c', defines=umd_defines)
+            link('j250umd11.dll', [memory, driver], [kernel32],
                  options=['/dll', '/noentry', '/export:OpenAdapter10_2', '/export:OpenAdapter10',
                           '/implib:' + str(out / 'j250umd11.lib')])
 
         if args.vsync_only:
-            kernel32 = kit_file(args.sdk, 'Lib/winv6.3/um/arm/kernel32.lib')
             vsync = compile_source(ROOT / 'vsync.c', fixture=True)
             link('vsync.exe', [memory, vsync], [kernel32], ['/entry:mainCRTStartup'])
 
         if args.fixtures:
-            kernel32 = kit_file(args.sdk, 'Lib/winv6.3/um/arm/kernel32.lib')
-            phone = compile_source(ROOT / 'phone.c', fixture=True)
+            if args.wp81_lib:
+                probe = compile_source(PROJECT/'wp81/probe.c')
+                link('probe.exe', [memory, probe],
+                     [kernel32, kit_file(args.sdk, 'Lib/winv6.3/um/arm/d3d11.lib')],
+                     ['/entry:mainCRTStartup'])
+            phone = compile_source(ROOT / 'phone.c', fixture=True,
+                                   defines=(['-DJ250_PHONE13=1'] if args.wp81_lib and not args.wp81_probe else [])+
+                                           (['-DJ250_FORCE_COMPOSITION=1'] if args.force_composition else [])+
+                                           (['-DJ250_WP81_TRACE=1'] if args.wp81_trace else []))
             link('test11.exe', [memory, phone], [out / 'j250umd11.lib', kernel32],
                  ['/entry:mainCRTStartup', '/subsystem:console,6.3'])
 
         if args.scratch_fixture:
-            kernel32 = kit_file(args.sdk, 'Lib/winv6.3/um/arm/kernel32.lib')
             user32 = kit_file(args.sdk, 'Lib/winv6.3/um/arm/user32.lib')
             d3d11 = kit_file(args.sdk, 'Lib/winv6.3/um/arm/d3d11.lib')
             scratch = compile_source(ROOT / 'j250umd11.c', 'scratch', ['-DJ250_TEST_SCRATCH_DRAW=1'])
-            link('scratch.dll', [memory, scratch],
+            link('scratch.dll', [memory, scratch], [kernel32],
                  options=['/dll', '/noentry', '/export:OpenAdapter10_2', '/export:OpenAdapter10',
                           '/implib:' + str(out / 'scratch.lib')])
             headless = compile_source(ROOT / 'headless.c', 'headless', fixture=True)
@@ -155,13 +186,13 @@ def build(args):
         source_files += [ROOT / 'headless.c', ROOT / 'draw.c', ROOT / 'draw_fixture.inc', ROOT / 'present.c', ROOT / 'programs.h']
     if args.vsync_only:
         source_files += [ROOT / 'vsync.c']
-    report = {'status': 'PASS', 'target': 'ARMNT / Windows RT 8.1',
+    report = {'status': 'PASS', 'target': 'ARMNT / Windows Phone 8.1' if args.wp81_lib else 'ARMNT / Windows RT 8.1',
               'compiler': subprocess.check_output([str(args.clang), '--version'], text=True).splitlines()[0],
               'sdk_wdk_header_bytes_modified': False, 'products': products,
               'source_sha256': {str(p.relative_to(PROJECT)): hashlib.sha256(p.read_bytes()).hexdigest()
                                 for p in source_files},
               'windows_runtime_or_gpu_executed': False,
-              'shell_trial_91':args.shell_trial_91,'feature_level_conformance_verified': False}
+              'shell_trial_91':args.shell_trial_91,'shell_trial_93':args.shell_trial_93,'feature_level_conformance_verified': False}
     (out / 'umd11-build.json').write_text(json.dumps(report, indent=2) + '\n')
     return report
 
@@ -170,10 +201,20 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--wdk', type=Path, required=True, help='WDK 8.1 root containing Include and Lib')
     p.add_argument('--sdk', type=Path, help='SDK 8.1 root; defaults to --wdk for a combined kit')
+    p.add_argument('--wp81-lib', type=Path, help='Phone KernelBase ARM import library')
     p.add_argument('--clang', default='clang')
     p.add_argument('--lld', default='lld-link')
     p.add_argument('--out', type=Path, default=ROOT / 'build')
     p.add_argument('--shell-trial-91', action='store_true', help='Experimental 9_1 shell trial only, incomplete support')
+    p.add_argument('--shell-trial-93', action='store_true', help='Experimental 9_3 shell trial')
+    p.add_argument('--wp81-trace',action='store_true')
+    p.add_argument('--rt-trial',action='store_true',help='Experimental Windows RT composition and diagnostics')
+    p.add_argument('--batch-compositor',action='store_true',help='Use native IR3 batches through shared-resource publication')
+    p.add_argument('--batch-fixed',action='store_true')
+    p.add_argument('--trace-alloc',action='store_true')
+    p.add_argument('--trace-frame',action='store_true')
+    p.add_argument('--force-composition',action='store_true',help='Decline DirectFlip promotion on WP8.1')
+    p.add_argument('--wp81-probe',action='store_true')
     p.add_argument('--fixtures', action='store_true', help='Also build the standalone callback test executable')
     p.add_argument('--scratch-fixture', action='store_true',
                    help='Also build the historical private-escape scratch draw fixture; not a runtime test')

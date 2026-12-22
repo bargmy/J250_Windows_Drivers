@@ -15,6 +15,7 @@ def run(command,log):
     if result.returncode:raise SystemExit(result.stdout+result.stderr)
 def main():
     p=argparse.ArgumentParser();p.add_argument('--lld-link',type=Path,required=True)
+    p.add_argument('--wp81-libs',type=Path,help='Directory containing ARM KernelBase and ntdll import libraries')
     p.add_argument('--wdk',type=Path,required=True);p.add_argument('--crt-dll',type=Path,required=True)
     a=p.parse_args();build=ROOT/'build-arm';build.mkdir(exist_ok=True)
     report=json.loads((build/'dx.json').read_text())
@@ -39,6 +40,43 @@ def main():
           str(Path('C:/Program Files (x86)/Windows Kits/8.1/Lib/winv6.3/um/arm/')/'synchronization.lib'),
           str(a.wdk/'Lib/winv6.3/km/arm/libcntpr.lib')]
     import shutil
+    if a.wp81_libs:
+        args[-3:-1]=[str(a.wp81_libs/n) for n in ('kernelbase.lib','ntdll.lib')]
+        # Build phone-specific variants without mutating pinned upstream files.
+        for unit in ('os_misc.c','memstream.c','u_thread.c'):
+            rec=next(r for r in report['results'] if r.get('source','').endswith('/'+unit)
+                     or r.get('source','').endswith('\\'+unit))
+            src=Path(rec['source'])
+            text=src.read_text()
+            if unit=='os_misc.c':
+                # Windows Phone has debug output but no desktop console.
+                start=text.index('   if(GetConsoleWindow()')
+                text=text[:start]+'   if (fout != stderr) {'+text.split('   else if (fout != stderr) {',1)[1]
+            elif unit=='u_thread.c':
+                text=text.replace('m = SetThreadAffinityMask(thread.handle, m);','''GROUP_AFFINITY group, previous;
+   if (!GetThreadGroupAffinity(thread.handle, &group))
+      return false;
+   group.Mask = m;
+   if (!SetThreadGroupAffinity(thread.handle, &group, &previous))
+      return false;
+   m = previous.Mask;''')
+            else:
+                # Anonymous CRT streams avoid desktop ANSI temp-path imports.
+                start=text.index('#ifdef _GAMING_XBOX')
+                end=text.index('#else\n   FILE *const f = open_memstream',start)
+                text=text[:start]+'''#ifdef _WIN32
+   *bufp = NULL;
+   *sizep = 0;
+   mem->bufp = bufp;
+   mem->sizep = sizep;
+   return tmpfile_s(&mem->f) == 0;
+'''+text[end:]
+                text=text.replace('   remove(mem->temp);','')
+            local=build/('wp81_'+unit)
+            local.write_text(text)
+            obj=local.with_suffix('.obj')
+            run(rec['command'][:-4]+['-I',src.parent,'-c',local,'-o',obj],local.with_suffix('.log'))
+            args[args.index(rec['object'])]=str(obj)
     resource=Path(subprocess.check_output([shutil.which('clang'),'-print-resource-dir'],text=True).strip())
     library=resource/'lib/windows/libclang_rt.builtins-arm.a'
     (build/'stack.obj').write_bytes(subprocess.check_output(['llvm-ar','p',str(library),'chkstk.S.obj']))

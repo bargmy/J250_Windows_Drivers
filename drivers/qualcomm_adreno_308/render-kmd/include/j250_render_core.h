@@ -8,7 +8,17 @@
 #include <stdint.h>
 #include "j250_render_wire.h"
 
-#define J250_RENDER_MAX_RESOURCES 128u
+#ifdef J250_WP81_RENDER
+/* The phone UMD exposes single-slice textures. Store one mip chain instead
+ * of reserving six faces even for every vertex and index buffer. */
+#define J250_RENDER_SLOT_BITS 13u
+#define J250_RESOURCE_LAYOUT_COUNT J250_RENDER_MAX_LEVELS
+#else
+#define J250_RENDER_SLOT_BITS 11u
+#define J250_RESOURCE_LAYOUT_COUNT J250_RENDER_MAX_SUBRESOURCES
+#endif
+#define J250_RENDER_MAX_RESOURCES ((1u << J250_RENDER_SLOT_BITS) - 1u)
+#define J250_RENDER_MAX_ALLOCATION_BATCH 512u
 #define J250_RENDER_QUEUE_DEPTH 16u
 #define J250_RENDER_MAX_JOB_REFS 128u
 #define J250_RENDER_PAGE_BYTES 4096u
@@ -33,10 +43,14 @@ struct j250_render_resource {
     uint32_t state, generation, owner, references;
     uint32_t segment_offset, allocation_bytes, subresource_count, reserved;
     struct j250_render_resource_desc desc;
-    struct j250_render_subresource sub[J250_RENDER_MAX_SUBRESOURCES];
+    struct j250_render_subresource sub[J250_RESOURCE_LAYOUT_COUNT];
 };
 struct j250_resource_manager {
-    uint32_t capacity_bytes, max_dimension, live_count, reserved;
+    uint32_t capacity_bytes, max_dimension, live_count, external_placement;
+    uint32_t live_pages, next_slot;
+    /* Reset runs under the manager lock. Keep the per-slot reference tally
+     * off the small ARM kernel stack as the table grows. */
+    uint16_t reset_counts[J250_RENDER_MAX_RESOURCES];
     struct j250_render_resource resource[J250_RENDER_MAX_RESOURCES];
 };
 enum j250_scheduler_state {
@@ -45,9 +59,14 @@ enum j250_scheduler_state {
     J250_SCHED_STOPPED = 5
 };
 struct j250_render_job {
+#ifdef J250_WP81_TIMING
+    uint32_t drain_tag, upload_bytes;
+#endif
     uint32_t owner_id, context_id, fence, epoch, command_count;
     uint32_t reference_count, references[J250_RENDER_MAX_JOB_REFS];
     struct j250_render_command command[J250_RENDER_MAX_COMMANDS];
+    uint32_t has_custom_state, custom_target_w, custom_target_h, custom_vb_bytes, custom_clip;
+    uint32_t custom_has_attrs, custom_prim_type, custom_index_size, custom_ib_bytes, custom_index_offset;
 };
 struct j250_render_scheduler {
     struct j250_resource_manager *manager;

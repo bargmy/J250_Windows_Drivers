@@ -197,21 +197,39 @@ static void test_slots_and_generation(void)
     uint32_t i, handles[J250_RENDER_MAX_RESOURCES], a;
     uint32_t desc[16] = {64u,J250_RENDER_ABI_VERSION,1u,0u,0u,0u,0u,0u,3u,1u};
     uint8_t data[64];
-    fixture(0x00100000u);
+    fixture(J250_RENDER_MAX_RESOURCES * 4096u);
     for (i = 0; i < J250_RENDER_MAX_RESOURCES; ++i) handles[i] = buffer(1u, 1u, 3u);
+    OK(j250_rm_acquire(&manager, 1u, handles[J250_RENDER_MAX_RESOURCES-1u]));
+    CHECK(manager.resource[J250_RENDER_MAX_RESOURCES-1u].references == 1u);
     encode(data, desc, 16u);
     CHECK(j250_rm_create(&manager, 1u, data, 64u, &a) == J250_RENDER_NO_MEMORY);
     OK(j250_rm_destroy(&manager, 1u, handles[10]));
     a = buffer(1u, 1u, 3u); CHECK(a != handles[10]);
     OK(j250_rm_lookup(&manager, 1u, a, &r)); CHECK(r->segment_offset == 10u * 4096u);
     fixture(0x00100000u);
-    manager.resource[0].generation = 0x00fffffeu;
-    a = buffer(1u, 1u, 3u); CHECK(a == 0xffffff01u);
+    manager.resource[0].generation = (UINT32_MAX >> J250_RENDER_SLOT_BITS) - 1u;
+    a = buffer(1u, 1u, 3u); CHECK(a == ((UINT32_MAX ^ J250_RENDER_MAX_RESOURCES) | 1u));
     OK(j250_rm_destroy(&manager, 1u, a)); CHECK(manager.resource[0].state == J250_RESOURCE_RETIRED);
-    a = buffer(1u, 1u, 3u); CHECK((a & 255u) == 2u);
+    a = buffer(1u, 1u, 3u); CHECK((a & J250_RENDER_MAX_RESOURCES) == 2u);
     manager.resource[1].references = UINT32_MAX;
     CHECK(j250_rm_acquire(&manager, 1u, a) == J250_RENDER_EXHAUSTED);
     manager.resource[1].references = 0u;
+    /* VidMm may page one of these out. Each must still fit individually. */
+    fixture(4096u);
+    manager.external_placement=1;
+    a=buffer(1u,4096u,3u);
+    handles[0]=buffer(1u,4096u,3u);
+    OK(j250_rm_lookup(&manager,1u,a,&r));
+    CHECK(r->segment_offset==UINT32_MAX && manager.live_pages==2);
+    desc[9]=4097;
+    encode(data,desc,16u);
+    CHECK(j250_rm_create(&manager,1u,data,64u,&i)==J250_RENDER_NO_MEMORY);
+    OK(j250_rm_acquire(&manager,1u,a));
+    OK(j250_rm_destroy(&manager,1u,a));
+    CHECK(manager.live_pages==2);
+    OK(j250_rm_release(&manager,a));
+    OK(j250_rm_destroy(&manager,1u,handles[0]));
+    CHECK(!manager.live_pages&&!manager.live_count);
 }
 
 static void test_batch_and_lifetimes(void)
@@ -429,12 +447,48 @@ static void test_allocator_oracle(void)
     }
 }
 
+static void test_fl93_formats(void)
+{
+    uint32_t formats[] = {
+        J250_RENDER_FORMAT_A8, J250_RENDER_FORMAT_R8, J250_RENDER_FORMAT_B5G6R5, J250_RENDER_FORMAT_B5G5R5A1,
+        J250_RENDER_FORMAT_BGRA8_SRGB, J250_RENDER_FORMAT_RGBA8_SRGB,
+        J250_RENDER_FORMAT_R16G16F, J250_RENDER_FORMAT_R16G16B16A16F,
+        J250_RENDER_FORMAT_BC1, J250_RENDER_FORMAT_BC2, J250_RENDER_FORMAT_BC3
+    };
+    uint32_t i, h;
+    uint8_t bytes[64];
+    const struct j250_render_resource *r;
+    fixture(0x00400000u);
+    for (i = 0; i < (uint32_t)(sizeof(formats)/sizeof(formats[0])); ++i) {
+        uint32_t desc[16] = {64u, J250_RENDER_ABI_VERSION, J250_RENDER_TEXTURE2D, formats[i],
+                             16u, 16u, 3u, 1u, J250_RENDER_BIND_SHADER_RESOURCE, 0u};
+        encode(bytes, desc, 16u);
+        OK(j250_rm_create(&manager, 1u, bytes, 64u, &h));
+        OK(j250_rm_lookup(&manager, 1u, h, &r));
+        CHECK(r->subresource_count == 3u);
+        OK(j250_rm_destroy(&manager, 1u, h));
+    }
+    /* BC formats reject RENDER_TARGET and DEPTH_STENCIL; D16 accepts DEPTH_STENCIL */
+    {
+        uint32_t desc[16] = {64u, J250_RENDER_ABI_VERSION, J250_RENDER_TEXTURE2D, J250_RENDER_FORMAT_BC1,
+                             16u, 16u, 1u, 1u, J250_RENDER_BIND_RENDER_TARGET, 0u};
+        encode(bytes, desc, 16u);
+        CHECK(j250_rm_create(&manager, 1u, bytes, 64u, &h) == J250_RENDER_INVALID);
+        desc[3] = J250_RENDER_FORMAT_D16;
+        desc[8] = J250_RENDER_BIND_DEPTH_STENCIL;
+        encode(bytes, desc, 16u);
+        OK(j250_rm_create(&manager, 1u, bytes, 64u, &h));
+        OK(j250_rm_destroy(&manager, 1u, h));
+    }
+}
+
 int main(void)
 {
     test_resources();test_textures();test_desktop_vertices();test_slots_and_generation();
     test_batch_and_lifetimes();test_invalid_commands();test_queue_and_fences();
     test_preempt_and_reset();test_wire_mutations();test_allocator_oracle();
-    printf("{\"status\":\"PASS\",\"assertions\":%u,\"test_groups\":10,"
+    test_fl93_formats();
+    printf("{\"status\":\"PASS\",\"assertions\":%u,\"test_groups\":11,"
            "\"wire_mutations\":20000,\"allocator_oracle_steps\":12000,"
            "\"gpu_or_windows_execution\":false}\n",checks);
     return 0;

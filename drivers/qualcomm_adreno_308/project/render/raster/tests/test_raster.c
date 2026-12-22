@@ -9,14 +9,15 @@ struct draw_snapshot {
     uint32_t window_offset,screen_tl,screen_br,window_tl,window_br;
     uint32_t copy_control,copy_base,copy_pitch,copy_info;
     uint32_t vport[6],texture[4],texture_address,shader[2],vbo;
+    uint32_t index_min,index_max;
 };
 struct decoded {
     uint32_t regs[0x8000];
     unsigned draws, loads, events, waits, protected_mode, packets;
-    uint32_t draw_mode, draw_count, load_address[6], load_block[6], load_units[6];
+    uint32_t draw_mode, draw_count, load_address[8], load_block[8], load_units[8];
     unsigned constant_loads, sampler_loads, texture_loads, mip_loads;
     uint32_t sampler[2], texture[4], mips[16];
-    struct draw_snapshot draw[3];
+    struct draw_snapshot draw[4];
     uint32_t bin_tl,bin_br;
 };
 
@@ -36,7 +37,7 @@ static void decode(const uint32_t *words,size_t n,struct decoded *d)
             assert(type==3);
             switch(op) {
             case 0x22: /* DRAW_INDX */
-                assert(count==3);assert(words[p]==0);assert(d->draws<3);
+                assert(count==3);assert(words[p]==0);assert(d->draws<4);
                 struct draw_snapshot *snap=&d->draw[d->draws++];
                 d->draw_mode=words[p+1];d->draw_count=words[p+2];
                 snap->mode=d->draw_mode;snap->count=d->draw_count;
@@ -50,12 +51,13 @@ static void decode(const uint32_t *words,size_t n,struct decoded *d)
                 snap->copy_pitch=d->regs[0x20ee];snap->copy_info=d->regs[0x20ef];
                 snap->shader[0]=d->regs[0x22d5];snap->shader[1]=d->regs[0x22e3];
                 snap->vbo=d->regs[0x2247];
+                snap->index_min=d->regs[0x2242];snap->index_max=d->regs[0x2243];
                 memcpy(snap->vport,d->regs+0x2048,sizeof(snap->vport));
                 memcpy(snap->texture,d->texture,sizeof(snap->texture));
                 snap->texture_address=d->mips[0];break;
             case 0x30: /* LOAD_STATE */
                 if(count==2) {
-                    assert(d->loads<6);
+                    assert(d->loads<8);
                     d->load_address[d->loads]=words[p+1]&0xfffffffcu;
                     d->load_block[d->loads]=(words[p]>>19)&7;
                     d->load_units[d->loads]=(words[p]>>22)&0x3ff;
@@ -174,9 +176,18 @@ static void textured(void)
         assert((parsed.regs[0x20c5]&0xc00u)==(target==1?0u:0x400u));
         assert((parsed.regs[0x20c4]&0x0f000000u)==((target==2?7u:15u)<<24));
     }
+    t.draw.color_layout=0;t.texture_layout=J250_A3XX_A8;
+    assert(!j250_a3xx_build_textured_draw(&t,words,J250_A3XX_TEXTURED_WORDS,&n));
+    decode(words,n,&parsed);
+    /* A8: R8_UNORM fetch with (0,0,0,X) swizzle. */
+    assert(parsed.texture[0]==((1u<<30)|(48u<<22)|(4u<<4)|(4u<<7)|(4u<<10)));
+    t.texture_layout=J250_A3XX_R8;
+    assert(!j250_a3xx_build_textured_draw(&t,words,J250_A3XX_TEXTURED_WORDS,&n));
+    decode(words,n,&parsed);
+    assert(parsed.texture[0]==((1u<<30)|(48u<<22)|(4u<<7)|(4u<<10)|(5u<<13)));
     t.draw.color_layout=t.texture_layout=0;
-    bad=t;bad.texture_layout=3;rejects_texture(bad,J250_A3XX_RASTER_INVALID);
-    bad=t;bad.draw.color_layout=3;rejects_texture(bad,J250_A3XX_RASTER_INVALID);
+    bad=t;bad.texture_layout=15;rejects_texture(bad,J250_A3XX_RASTER_INVALID);
+    bad=t;bad.draw.color_layout=J250_A3XX_BC1;rejects_texture(bad,J250_A3XX_RASTER_INVALID);
     memset(words,0xa5,sizeof(words));
     assert(j250_a3xx_build_textured_draw(&t,words,n-1,&n)==J250_A3XX_RASTER_CAPACITY && n==0);
     for(size_t k=0;k<J250_A3XX_TEXTURED_WORDS;k++)assert(words[k]==0xa5a5a5a5);
@@ -266,6 +277,7 @@ static void gmem(void)
         g=gmem_valid();g.textured=textured;g.tile_x=x;g.tile_y=y;
         struct j250_a3xx_draw *d=&g.scene.draw;
         d->color_layout=layout;d->blend=blend;d->cull=6;
+        d->index_bounds_valid=1;d->index_min=0;d->index_max=2;
         d->clip=1;d->left=5;d->top=7;d->right=511;d->bottom=257;
         if(textured){
             d->vertex_bytes=144;d->fs_bytes=224;
@@ -284,12 +296,12 @@ static void gmem(void)
         assert(p.bin_br==(((y+h-1)<<16)|(x+w-1)));
         for(unsigned stage=0;stage<3;stage++)assert(!(p.draw[stage].rb_mode&0x80u));
         const struct draw_snapshot *restore=&p.draw[0],*render=&p.draw[1],*resolve=&p.draw[2];
-        assert((restore->mode&63u)==8u && restore->count==2);
+        assert((restore->mode&63u)==6u && restore->count==4);
         assert(!restore->mrt_base && (restore->mrt_info&0xc0u)==0x80u);
         assert((restore->mrt_info&0xc00u)==(layout==1?0u:0x400u));
         assert(((restore->mrt_info>>17)&32767u)*32u==1024);
         assert((restore->mrt_control&0x0f000038u)==0x0f000000u);
-        assert(!(restore->rb_control&0x2000u) && (restore->rb_control&0xff0u)==0x80u);
+        assert((restore->rb_control&0x2000u) && (restore->rb_control&0xff0u)==0x80u);
         assert(restore->window_offset==0 && restore->screen_tl==0);
         assert(restore->screen_br==(((h-1)<<16)|(w-1)));
         assert(restore->vport[0]==floatbits((float)w*.5f-.5f));
@@ -298,6 +310,9 @@ static void gmem(void)
         assert(((restore->texture[0]>>13)&7u)==(layout==2?5u:3u));
         assert(restore->shader[0]==g.restore_vs_address && restore->shader[1]==g.restore_fs_address);
         assert(restore->vbo==g.auxiliary_vertex_address);
+        assert(restore->index_min==0 && restore->index_max==3);
+        assert(render->index_min==0 && render->index_max==2);
+        assert(resolve->index_min==0 && resolve->index_max==1);
         assert((render->mode&63u)==4 && render->count==3);
         assert(render->rb_control&0x2000u);
         assert((render->mrt_control&0x38)==0x38);
@@ -318,16 +333,65 @@ static void gmem(void)
         assert((resolve->copy_info&0x300u)==(layout==1?0u:0x100u));
         assert((resolve->copy_info>>14&15u)==15u);
         assert(resolve->shader[0]==g.resolve_vs_address && resolve->shader[1]==g.resolve_fs_address);
-        assert(resolve->vbo==g.auxiliary_vertex_address+96u);
+        assert(resolve->vbo==g.auxiliary_vertex_address+192u);
         assert(!j250_a3xx_build_gmem_vertices(&g,v,J250_A3XX_GMEM_VERTEX_WORDS,&vn));
-        assert(vn==40);
+        assert(vn==64);
         assert(v[8]==floatbits((float)x/513.f) && v[9]==floatbits((float)y/259.f));
         assert(v[20]==floatbits((float)(x+w)/513.f));
-        assert(v[21]==floatbits((float)(y+h)/259.f));
-        for(unsigned i=0;i<2;i++)for(unsigned j=4;j<8;j++)assert(v[i*12+j]==0x3f800000u);
-        assert(v[24]==0xbf800000u && v[25]==0x3f800000u);
-        assert(v[32]==0x3f800000u && v[33]==0xbf800000u);
+        assert(v[21]==v[9] && v[32]==v[8]);
+        assert(v[33]==floatbits((float)(y+h)/259.f));
+        assert(v[44]==v[20] && v[45]==v[33]);
+        for(unsigned i=0;i<4;i++)for(unsigned j=4;j<8;j++)assert(v[i*12+j]==0x3f800000u);
+        assert(v[48]==0xbf800000u && v[49]==0x3f800000u);
+        assert(v[56]==0x3f800000u && v[57]==0xbf800000u);
     }
+    {
+        uint32_t pair[2*J250_A3XX_GMEM_WORDS];
+        g=gmem_valid();
+        g.scene.draw.blend=1;
+        struct j250_a3xx_gmem_draw next=g;
+        next.scene.draw.blend=2;
+        g.window_left=17;g.window_top=31;g.window_right=109;g.window_bottom=93;
+        next.window_left=65;next.window_top=45;next.window_right=180;next.window_bottom=126;
+        g.second=&next;
+        assert(!j250_a3xx_build_gmem_draw(&g,pair,2*J250_A3XX_GMEM_WORDS,&n));
+        decode(pair,n,&p);
+        assert(p.draws==4&&p.loads==8&&p.sampler_loads==1);
+        assert(p.draw[0].count==4&&p.draw[3].count==2);
+        assert(p.draw[1].mrt_blend!=p.draw[2].mrt_blend);
+        assert(p.draw[1].window_tl==(17u|(31u<<16))&&p.draw[1].window_br==(109u|(93u<<16)));
+        assert(p.draw[2].window_tl==(65u|(45u<<16))&&p.draw[2].window_br==(180u|(126u<<16)));
+        assert(p.draw[3].copy_base==g.scene.draw.target_address>>1);
+        next.scene.draw.target_address+=128;
+        reject_gmem(g,J250_A3XX_RASTER_INVALID);
+        next.scene.draw=g.scene.draw;
+        next.scene.draw.fs_address=0;
+        reject_gmem(g,J250_A3XX_RASTER_ADDRESS);
+        puts("PASS: ordered pair, one restore/resolve, independent blend state and invalid second draw rejection.");
+    }
+    /* Check every native portrait bin, including the cropped right edge. */
+    g=gmem_valid();
+    g.scene.draw.width=540;g.scene.draw.height=960;
+    g.scene.draw.regions[1].bytes=g.scene.draw.target_bytes=2176u*960u;
+    for(unsigned y=0;y<960;y+=160)for(unsigned x=0;x<540;x+=192){
+        g.tile_x=x;g.tile_y=y;
+        assert(!j250_a3xx_build_gmem_draw(&g,words,J250_A3XX_GMEM_WORDS,&n));
+        decode(words,n,&p);
+        assert(p.bin_tl==((y<<16)|x));
+        assert(p.bin_br==(((y+159)<<16)|(x==384?539:x+191)));
+        for(unsigned i=0;i<3;i++)assert(((p.draw[i].mrt_info>>17)&32767u)*32u==768);
+    }
+    bad=g;bad.tile_y=768;reject_gmem(bad,J250_A3XX_RASTER_INVALID);
+    g.tile_x=192;g.tile_y=160;g.scene.draw.clip=1;
+    g.scene.draw.left=237;g.scene.draw.top=230;
+    g.scene.draw.right=287;g.scene.draw.bottom=242;
+    assert(!j250_a3xx_build_gmem_draw(&g,words,J250_A3XX_GMEM_WORDS,&n));
+    decode(words,n,&p);
+    assert(p.bin_tl==((224u<<16)|224u)&&p.bin_br==((255u<<16)|287u));
+    assert(p.draw[2].window_offset==p.bin_tl&&p.draw[2].screen_br==p.bin_br);
+    assert(!j250_a3xx_build_gmem_vertices(&g,v,J250_A3XX_GMEM_VERTEX_WORDS,&vn));
+    assert(v[8]==floatbits(224.f/540.f)&&v[9]==floatbits(224.f/960.f));
+    assert(v[44]==floatbits(288.f/540.f)&&v[45]==floatbits(256.f/960.f));
     /* Integer float conversion must reproduce actual normalized tile edges. */
     for(unsigned width=257;width<=4096;width++){
         g=gmem_valid();g.scene.draw.width=width;g.scene.draw.pitch=(width*4+127)&~127u;
@@ -354,6 +418,73 @@ static void gmem(void)
     assert(j250_a3xx_build_gmem_vertices(&g,v,39,&vn)==J250_A3XX_RASTER_CAPACITY && vn==0);
     for(unsigned i=0;i<40;i++)assert(v[i]==0xa5a5a5a5);
     printf("GMEM: 108 restore/draw/resolve sequences, partial tile boundaries, three formats, two blends, max %zu dwords.\n",max_words);
+}
+
+static void fl93_features(void)
+{
+    uint32_t words[J250_A3XX_TEXTURED_WORDS];
+    size_t n=0;
+    struct j250_a3xx_draw d=valid();
+    /* 1. Depth/stencil (D24S8 + D16) */
+    d.depth.format=1u;d.depth.address=0x10050000u;d.depth.bytes=0x10000u;
+    d.depth.pitch=256u;d.depth.test_enable=1u;d.depth.write_enable=1u;d.depth.func=1u;
+    d.depth.stencil_enable=1u;d.depth.stencil_ref=0x5au;d.depth.stencil_read_mask=0xffu;
+    d.depth.stencil_write_mask=0xffu;d.depth.stencil_func=7u;
+    d.regions[1]=(struct j250_a3xx_raster_region){0x10050000u,0x40000u,3u};
+    d.region_count=2u;
+    assert(j250_a3xx_build_draw(&d,words,J250_A3XX_RASTER_WORDS,&n)==J250_A3XX_RASTER_OK);
+    /* Match the WDDM backend: distinct color, shader/vertex and depth ranges.
+     * An opaque depth-tested draw must preserve pixels that fail Z. */
+    d.regions[2]=(struct j250_a3xx_raster_region){d.vertex_address,0x30000u,3u};
+    d.region_count=3u;
+    d.regions[0].bytes=d.target_bytes;
+    d.regions[0].access=j250_a3xx_target_access(&d);
+    assert(j250_a3xx_build_draw(&d,words,J250_A3XX_RASTER_WORDS,&n)==J250_A3XX_RASTER_OK);
+    d.regions[0].access=J250_A3XX_RASTER_WRITE;
+    rejects(d,J250_A3XX_RASTER_ADDRESS);
+    d.depth.test_enable=0;
+    assert(j250_a3xx_target_access(&d)==J250_A3XX_RASTER_WRITE);
+    d.depth.test_enable=1;
+    d.regions[0].access=j250_a3xx_target_access(&d);
+    d.depth.address+=32u;rejects(d,J250_A3XX_RASTER_INVALID); /* must be 4096-aligned */
+    d.depth.format=0u;
+
+    /* 2. Multiple Render Targets (4 MRTs) */
+    d=valid();
+    d.regions[1]=(struct j250_a3xx_raster_region){0x10050000u,0x40000u,3u};
+    d.region_count=2u;
+    d.mrt_count=4u;
+    for(uint32_t i=0;i<4u;i++){
+        d.mrt[i]=(struct j250_a3xx_mrt_desc){0x10050000u+i*0x10000u,0x10000u,256u,J250_A3XX_BGRA8,15u};
+    }
+    assert(j250_a3xx_build_draw(&d,words,J250_A3XX_RASTER_WORDS,&n)==J250_A3XX_RASTER_OK);
+
+    /* 3. Custom IR3 shader metadata */
+    d=valid();
+    d.custom_shaders=1u;
+    d.vs_meta=(struct j250_a3xx_shader_meta){4u,4u,0u,2u,0u,8u,0u,{252u,252u,252u,252u},252u,252u,252u,1u,{4u,252u,252u,252u},{15u,0u,0u,0u},{8u,8u,8u,8u},{0u},0u};
+    d.fs_meta=(struct j250_a3xx_shader_meta){3u,2u,0u,1u,0u,4u,252u,{0u,252u,252u,252u},252u,4u,252u,0u,{0u},{0u},{0u},{0u},0u};
+    assert(j250_a3xx_build_draw(&d,words,J250_A3XX_RASTER_WORDS,&n)==J250_A3XX_RASTER_OK);
+    d.vs_meta.full_registers=49u;rejects(d,J250_A3XX_RASTER_INVALID);
+
+    /* 4. Extended FL9_3 texture formats (A8, B5G6R5, SRGB, BC1/2/3) */
+    uint32_t tex_fmts[]={
+        J250_A3XX_A8,J250_A3XX_B5G6R5,J250_A3XX_B5G5R5A1,
+        J250_A3XX_BGRA8_SRGB,J250_A3XX_RGBA8_SRGB,
+        J250_A3XX_R16G16F,J250_A3XX_R16G16B16A16F,
+        J250_A3XX_BC1,J250_A3XX_BC2,J250_A3XX_BC3
+    };
+    for(size_t i=0;i<sizeof(tex_fmts)/sizeof(tex_fmts[0]);i++){
+        struct j250_a3xx_textured_draw t={0};
+        t.draw=valid();t.draw.vertex_bytes=144u;t.draw.fs_bytes=224u;
+        t.texture_address=0x10040000u;t.texture_bytes=16384u;
+        t.texture_width=16u;t.texture_height=16u;t.texture_pitch=256u;
+        t.texture_layout=tex_fmts[i];
+        t.draw.regions[1]=(struct j250_a3xx_raster_region){0x10040000u,16384u,1u};
+        t.draw.region_count=2u;
+        assert(j250_a3xx_build_textured_draw(&t,words,J250_A3XX_TEXTURED_WORDS,&n)==J250_A3XX_RASTER_OK);
+    }
+    puts("PASS: FL9_3 depth/stencil, 4-MRT, custom IR3 shader metadata, and 10 extended texture formats.");
 }
 
 int main(int argc,char **argv)
@@ -389,7 +520,8 @@ int main(int argc,char **argv)
         rejects(blend,J250_A3XX_RASTER_INVALID);
     }
     bad=d;bad.clip=1;bad.right=64;rejects(bad,J250_A3XX_RASTER_INVALID);
-    bad=d;bad.blend=3;rejects(bad,J250_A3XX_RASTER_INVALID);
+    bad=d;bad.blend=4;rejects(bad,J250_A3XX_RASTER_INVALID);
+    bad=d;bad.blend=3;bad.general_blend.enable=1;rejects(bad,J250_A3XX_RASTER_INVALID);
     if(argc>1) {
         FILE *f=fopen(argv[1],"wb");assert(f);
         for(size_t i=0;i<count;i++) {
@@ -426,6 +558,7 @@ int main(int argc,char **argv)
     textured();
     dimensions();
     gmem();
+    fl93_features();
     puts("PASS: color347 and textured384-dword PM4 streams, immutable native metadata, 36 sampler combinations, 9 format combinations, viewport and address rejection; no GPU execution performed.");
     return 0;
 }

@@ -245,6 +245,25 @@ int j250_vm_clear_dummies(struct j250_vm *v)
     }
     return J250_VM_OK;
 }
+/* The backend holds the paging mutex. Walk the two parent levels once
+ * per 2 MiB span, still checking every leaf, permission and physical page. */
+int j250_vm_check_rw(struct j250_vm *v,uint32_t address,const uint32_t *pages,uint32_t count)
+{
+    if(!v||!pages||!count||v->state!=J250_VM_ACTIVE||v->table_pages>J250_VM_TABLE_PAGES||
+       (address&4095u)||address<J250_VM_BASE||address>=J250_VM_BASE+J250_VM_BYTES||
+       count>(J250_VM_BASE+J250_VM_BYTES-address)/4096u)return J250_VM_INVALID;
+    while(count){
+        const uint64_t *p=leaf(v,address,0);
+        uint32_t n=512u-((address>>12)&511u);
+        if(!p)return J250_VM_CORRUPT;
+        if(n>count)n=count;
+        for(uint32_t i=0;i<n;++i)
+            if((pages[i]&4095u)||p[i]!=((uint64_t)pages[i]|LEAF_RW))return J250_VM_CORRUPT;
+        address+=n*4096u;pages+=n;count-=n;
+    }
+    return J250_VM_OK;
+}
+
 int j250_vm_lookup(const struct j250_vm *v,uint32_t address,uint32_t *physical,uint32_t *access)
 {
     uint64_t *t,entry;uint32_t i,shifts[3]={30u,21u,12u};

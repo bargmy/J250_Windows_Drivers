@@ -87,7 +87,9 @@ class ArmCompilerMachine:
             self.put(index,self.tls_index);self.put(self.teb+0x100+4*self.tls_index,storage)
             self.tls_index+=1
         rva,ds=pe.directory(0)
-        _,_,_,_,_,ob,nf,nn,funcs,names,ords=pe.read_rva(rva,'<IIHHIIIIIII')
+        nn=0
+        if rva:
+            _,_,_,_,_,ob,nf,nn,funcs,names,ords=pe.read_rva(rva,'<IIHHIIIIIII')
         for i in range(nn):
             name=pe.cstring(pe.read_rva(names+4*i,'<I')[0]);idx=pe.read_rva(ords+2*i,'<H')[0]
             target=pe.read_rva(funcs+4*idx,'<I')[0]

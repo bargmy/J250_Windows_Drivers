@@ -6,20 +6,30 @@
 typedef uint32_t UINT;
 #include "../texture_programs.h"
 static unsigned randword(unsigned *s){*s=*s*1664525u+1013904223u;return *s;}
-static void sample(const void *ctx,float u,float v,float out[4])
-{(void)ctx;out[0]=u;out[1]=v;out[2]=.25f;out[3]=.875f;}
+static void sample(const void *ctx,const J250Instruction *ins,float u,float v,float w,float out[4])
+{(void)ctx;(void)ins;(void)w;out[0]=u;out[1]=v;out[2]=.25f;out[3]=.875f;}
 static void compare(const J250Program *p,const J250CompPlan *plan,const float in[3][4],const J250Constants *cb)
 {
     float rgba[4],uv[2]={0},out[3][4],tex[4];
     assert(j250_comp_vertex(plan,in,cb,rgba,uv));
-    if(plan->textured){sample(NULL,uv[0],uv[1],tex);for(unsigned j=0;j<4;j++)rgba[j]*=tex[j];}
+    if(plan->textured){sample(NULL,NULL,uv[0],uv[1],0,tex);for(unsigned j=0;j<4;j++)rgba[j]*=tex[j];}
     assert(j250_execute_full(p,in,cb,out,sample,NULL)==J250_VM_OK);
     for(unsigned j=0;j<4;j++)assert(j250_abs(rgba[j]-out[0][j])<1e-6f);
 }
 int main(void)
 {
     J250Program p;J250CompPlan plan;unsigned rng=42;
+    assert(j250_same_blocks(32,64,96,128,33,65,95,127));
+    assert(!j250_same_blocks(32,64,96,128,31,65,95,127));
+    assert(!j250_same_blocks(32,64,96,128,33,65,97,127));
+    assert(!j250_same_blocks(32,64,96,128,33,65,95,129));
+    assert(j250_join_bounds(0,0,540,960,32,64,540,960));
+    assert(j250_join_bounds(64,64,320,320,96,96,352,352));
+    assert(!j250_join_bounds(0,0,540,960,32,32,64,64));
+    assert(!j250_join_bounds(0,0,128,128,128,0,256,128));
+    assert(!j250_join_bounds(0,0,0,0,0,0,540,960));
     assert(j250_program(&p,texps,sizeof(texps)/4,2)&&j250_comp_plan(&p,&plan)&&plan.textured);
+    assert(!j250_comp_opaque(&plan,1));
     for(unsigned i=0;i<10000;i++){
         float in[3][4]={{0}};
         for(unsigned r=1;r<3;r++)for(unsigned j=0;j<4;j++)in[r][j]=(float)(randword(&rng)>>24)/255.f;
@@ -30,6 +40,7 @@ int main(void)
         0x03001062,0x101032,1,0x03000065,0x1020f2,0,
         0x09000045,0x1020f2,0,0x101046,1,0x107e46,0,0x106000,0,0x0100003e};
     code[1]=sizeof(code)/4;assert(j250_program(&p,code,code[1],2)&&j250_comp_plan(&p,&plan));
+    assert(j250_comp_opaque(&plan,1)&&!j250_comp_opaque(&plan,0));
     float in[3][4]={{0},{.2f,.8f,.1f,.5f},{0}},out[3][4];
     compare(&p,&plan,in,NULL);
     /* Constant color and swizzle. */
@@ -82,7 +93,7 @@ int main(void)
         }
     }
     /* BGRX reference sampler ignores X, target preserves it. */
-    unsigned char px[]={64,128,255,7};J250SwTexture tex={px,1,1,4,2,0};float c[4];
+    unsigned char px[]={64,128,255,7};J250SwTexture tex={px,1,1,4,2,0,0};float c[4];
     j250_sample(&tex,.5f,.5f,0,c);assert(c[0]==1.f&&c[3]==1.f&&j250_abs(c[2]-64.f/255.f)<1e-6f);
     J250SwTarget target={0};target.pixels=px;target.pitch=4;target.bgra=2;
     float red[4]={1,0,0,.2f};j250_store(&target,0,0,red);assert(px[0]==0&&px[1]==0&&px[2]==255&&px[3]==7);

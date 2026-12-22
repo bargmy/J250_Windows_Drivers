@@ -54,8 +54,9 @@
     f->pfnGsSetShader=f->pfnHsSetShader=f->pfnDsSetShader=f->pfnCsSetShader=unusedShader;
     f->pfnGsSetShaderResources=f->pfnHsSetShaderResources=f->pfnDsSetShaderResources=
         f->pfnCsSetShaderResources=f->pfnVsSetShaderResources=unusedResources;
-    f->pfnGsSetSamplers=f->pfnHsSetSamplers=f->pfnDsSetSamplers=
-        f->pfnCsSetSamplers=f->pfnVsSetSamplers=unusedSamplers;
+    f->pfnGsSetSamplers=gsSamplers;f->pfnHsSetSamplers=hsSamplers;
+    f->pfnDsSetSamplers=dsSamplers;f->pfnCsSetSamplers=csSamplers;
+    f->pfnVsSetSamplers=vsSamplers;
     f->pfnDestroyShader=destroyShader;
     f->pfnResourceMap=f->pfnStagingResourceMap=mapTexture;
     f->pfnResourceUnmap=f->pfnStagingResourceUnmap=unmapTexture;
@@ -64,7 +65,13 @@
     f->pfnDynamicResourceUnmap=unmapTexture;
     f->pfnDynamicIABufferUnmap=f->pfnDynamicConstantBufferUnmap=unmapTexture;
     f->pfnCheckFormatSupport=checkFormat;
+    f->pfnCheckCounterInfo=checkCounterInfo;
+    f->pfnCheckCounter=checkCounter;
+#ifdef J250_TABLE_13
+    f->pfnCheckMultisampleQualityLevels=checkSamples13;
+#else
     f->pfnCheckMultisampleQualityLevels=checkSamples;
+#endif
     f->pfnCalcPrivateQuerySize=eventSize;
     f->pfnCreateQuery=eventCreate;f->pfnDestroyQuery=eventDestroy;
     f->pfnQueryBegin=eventBegin;f->pfnQueryEnd=eventEnd;f->pfnQueryGetData=eventData;

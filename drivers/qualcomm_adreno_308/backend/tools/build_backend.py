@@ -35,7 +35,7 @@ def options(args, vfs):
               '-DJ250_ENABLE_RENDER_BACKEND=1', '-DDXGKDDI_INTERFACE_VERSION=0x300E', '-ivfsoverlay', str(vfs)]
     for path in [ROOT/'windows', ROOT.parent/'render-kmd/windows', ROOT.parent/'render-kmd/include',
                  ROOT.parent/'vm/include', PROJECT/'windows/driver/include', PROJECT/'gpu/include',
-                 PROJECT/'platform/smmu/include', PROJECT/'platform']:
+                 PROJECT/'platform/smmu/include', PROJECT/'platform', PROJECT/'render/raster/include']:
         result += ['-I', str(path)]
     for path in [builtin, args.wdk/'Include/km', args.wdk/'Include/shared', args.wdk/'Include/km/crt']:
         result += ['-isystem', str(path)]
@@ -60,11 +60,39 @@ def build(args, models=False):
     objects, reports = [], []
     with tempfile.TemporaryDirectory(prefix='wdk-', dir=out) as temporary:
         flags = options(args, header_overlay(args.wdk, Path(temporary)))
-        if not models:
-            flags+=['-ffile-prefix-map='+str(ROOT.parent)+'=.','-DJ250_ENABLE_RASTER_SMOKE=1','-I',str(PROJECT/'render/raster/include')]
+        flags+=['-ffile-prefix-map='+str(ROOT.parent)+'=.','-DJ250_ENABLE_RASTER_SMOKE=1']
+        if args.wp81_render:
+            flags.append('-DJ250_WP81_RENDER=1')
+            if getattr(args,'rt_pair_rows',False):
+                flags.append('-DJ250_RT_PAIR_ROWS=1')
+            if getattr(args,'rt_wc',False):
+                flags.append('-DJ250_RT_WC=1')
+            if getattr(args,'rt_mirror',False):
+                if not (args.rt_pair_rows and args.rt_wc and args.rt_low_latency):
+                    raise ValueError('Mirror requires paired rows, WC textures and low latency')
+                flags.append('-DJ250_RT_MIRROR=1')
+            if getattr(args,'rt_stream',False):
+                if not args.test_direct_blend:
+                    raise ValueError('RT stream needs direct blend')
+                flags.append('-DJ250_RT_STREAM=1')
+            if getattr(args, 'rt_low_latency', False):
+                flags.append('-DJ250_RT_LOW_LATENCY=1')
+            if getattr(args, 'test_contiguous_tiles', False):
+                flags.append('-DJ250_TEST_CONTIGUOUS_TILES=1')
+            if getattr(args, 'test_direct_blend', False):
+                flags.append('-DJ250_TEST_DIRECT_BLEND=1')
+            if getattr(args, 'test_direct_pipe', False):
+                flags.append('-DJ250_TEST_DIRECT_PIPE=1')
+            if args.wd_trace:flags.append('-DJ250_WD_TRACE=1')
+            if (args.wd_trace or getattr(args,'frame_timing',False)) and not models:
+                flags.append('-DJ250_WP81_TIMING=1')
         for source in sources:
             obj = out/(source.stem+'.obj')
-            subprocess.run([str(args.clang), *flags, '-c', str(source), '-o', str(obj)], check=True)
+            # Keep -O2 by default; the phone's in-place installer has a fixed SYS extent.
+            size_flags=[]
+            if getattr(args,'compact',False):
+                size_flags=['-Os' if source.name=='j250_a3xx_raster.c' else '-Oz']
+            subprocess.run([str(args.clang), *flags, *size_flags, '-c', str(source), '-o', str(obj)], check=True)
             objects.append(obj)
             if not models and source.name in ('j250_wddm_backend.c','j250_wddm_dispatch.c'):
                 plist = out/(source.stem+'.plist')
@@ -92,10 +120,16 @@ def build(args, models=False):
     name = 'backend-model' if models else 'rendering-integration'
     dll, symbol_map = out/(name+'.dll'), out/(name+'.map')
     libraries = args.wdk/'Lib/winv6.3/km/arm'
+    diagnostics=[]
+    if '-DJ250_WD_TRACE=1' in flags:
+        definition=out/'wdtrace.def'
+        definition.write_text('LIBRARY watchdog.sys\nEXPORTS\nWdLogGetRecentEvents\n')
+        diagnostics=[str(out/'wdtrace.lib')]
+        subprocess.run([str(args.lld),'/lib','/machine:arm','/def:'+str(definition),'/out:'+diagnostics[0]],check=True)
     subprocess.run([str(args.lld), '/machine:arm','/merge:.text_cbstring=.rdata', '/dll', '/noentry', '/nodefaultlib',
                     '/subsystem:native,6.3', '/osversion:6.3', '/dynamicbase', '/nxcompat', '/opt:ref',
                     '/opt:icf', '/Brepro', '/out:'+str(dll), '/map:'+str(symbol_map),
-                    *['/export:'+n for n in names], *map(str, objects),
+                    *['/export:'+n for n in names], *map(str, objects),*diagnostics,
                     *[str(libraries/n) for n in ['displib.lib', 'ntoskrnl.lib', 'hal.lib',
                                                  'libcntpr.lib', 'bufferoverflowfastfailk.lib']]], check=True)
     if not models and getattr(args,'miniport',False):
@@ -103,7 +137,7 @@ def build(args, models=False):
         subprocess.run([str(args.lld),'/machine:arm','/merge:.text_cbstring=.rdata','/driver','/entry:GsDriverEntry',
             '/nodefaultlib','/subsystem:native,6.3','/osversion:6.3','/dynamicbase',
             '/nxcompat','/opt:ref','/opt:icf','/release','/Brepro','/out:'+str(binary),
-            '/map:'+str(binary.with_suffix('.map')),*map(str,objects),
+            '/map:'+str(binary.with_suffix('.map')),*map(str,objects),*diagnostics,
             *[str(libraries/n) for n in ['displib.lib','ntoskrnl.lib','hal.lib',
                                         'libcntpr.lib','bufferoverflowfastfailk.lib']]],check=True)
         # ARM lld tags addresses in executable sections as Thumb functions.
@@ -146,6 +180,18 @@ def parser():
     p.add_argument('--clang', required=True)
     p.add_argument('--lld', required=True)
     p.add_argument('--reference', type=Path)
+    p.add_argument('--wp81-render',action='store_true')
+    p.add_argument('--rt-stream',action='store_true')
+    p.add_argument('--rt-pair-rows',action='store_true')
+    p.add_argument('--rt-wc',action='store_true')
+    p.add_argument('--rt-mirror',action='store_true')
+    p.add_argument('--rt-low-latency',action='store_true',help='Skip the extra portrait GPU scanline wait')
+    p.add_argument('--test-contiguous-tiles',action='store_true')
+    p.add_argument('--test-direct-blend',action='store_true')
+    p.add_argument('--test-direct-pipe',action='store_true')
+    p.add_argument('--wd-trace',action='store_true')
+    p.add_argument('--frame-timing',action='store_true',help='Collect worker timings without importing watchdog.sys')
+    p.add_argument('--compact',action='store_true',help='Optimize for fixed-size installations')
     p.add_argument('--out', type=Path, default=ROOT/'verification/integration')
     p.add_argument("--miniport",action="store_true",help="Link unsigned development miniport for offline validation")
     return p

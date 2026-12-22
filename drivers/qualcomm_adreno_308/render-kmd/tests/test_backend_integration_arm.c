@@ -24,6 +24,7 @@ volatile ULONG ModelBoundaryCalls;
 volatile int ModelBoundaryStatus=J250_GPU_HW_FAULT;
 volatile ULONG ModelBoundaryArguments[5];
 static ULONG Checks,CallbackErrors,Quiesces,Restarts,RawCalls;
+VOID J250BootValue(PCWSTR name,NTSTATUS status) {(void)name;(void)status;}
 static ULONG FailQuiesce,FailRestart,FailRaw,FailDetach;
 static ULONG Completed,Faulted,LastFence,StopAtFence;
 ULONG ModelBackendMutex;
@@ -125,6 +126,21 @@ int j250_gpu_raster_texture(struct j250_gpu *g,const struct j250_gpu_raster *dra
        j250_vm_lookup(&Backend->Vm,draw->destination_gpu,&dp,&access)!=J250_VM_OK)
        return J250_GPU_HW_FAULT;
     return ModelDma(sp,dp,4,0,0);
+}
+/* Route the current draw descriptor to the same modeled GPU boundary. */
+int j250_gpu_custom_draw(struct j250_gpu *g,const struct j250_a3xx_textured_draw *full,
+                         int textured,uint32_t timeout)
+{
+    const struct j250_a3xx_draw *d=&full->draw;
+    struct j250_gpu_raster draw={d->target_address,d->pitch,d->width,d->height,
+        d->vertex_address,d->vertex_count,d->blend,d->cull,d->clip,d->left,d->top,
+        d->right,d->bottom,d->color_layout};
+    if(d->custom_shaders || full->tex_count>1U)return J250_GPU_INVALID;
+    if(!textured)return j250_gpu_raster_triangle(g,&draw,timeout);
+    struct j250_gpu_texture tex={full->texture_address,full->texture_bytes,full->texture_width,
+        full->texture_height,full->texture_pitch,full->min_filter|(full->mag_filter<<1)|
+        (full->address_u<<2)|(full->address_v<<4),full->texture_layout};
+    return j250_gpu_raster_texture(g,&draw,&tex,timeout);
 }
 static ULONG InterleavedDraw(void)
 {
@@ -386,17 +402,19 @@ static ULONG Setup(VOID)
         Display.Rotation=D3DKMDT_VPPR_IDENTITY;
         scan[960*2160]=0x77;source[0]=0x20;source[2176]=0x40;
         source[2160]=0x55;source[959*2176+2156]=0x66;
-        T(NT_SUCCESS(BindPrimary(Backend,pin.Token,540,960,2176)));
+        J250_BIND_CONTEXT binding={Backend,J250_VM_BASE};
+        T(NT_SUCCESS(BindPrimary(&binding,pin.Token,540,960,2176)));
         T(scan[0]==0x20&&scan[2160]==0x40&&scan[960*2160-4]==0x66&&scan[960*2160]==0x77);
         T(NT_SUCCESS(J250WddmRefresh(&Display,TRUE))&&!scan[0]);
         T(NT_SUCCESS(J250WddmRefresh(&Display,FALSE))&&scan[0]==0x20);
         pin.Count--;
-        T(BindPrimary(Backend,pin.Token,540,960,2176)==STATUS_INVALID_PARAMETER);
+        T(BindPrimary(&binding,pin.Token,540,960,2176)==STATUS_INVALID_PARAMETER);
         pin.Count++;
         Display.Rotation=D3DKMDT_VPPR_ROTATE270;
-        T(NT_SUCCESS(BindPrimary(Backend,pin.Token,960,540,3840)));
+        T(NT_SUCCESS(BindPrimary(&binding,pin.Token,960,540,3840)));
         T(scan[2156]==0x20&&scan[960*2160]==0x77);
-        T(NT_SUCCESS(BindPrimary(Backend,0,0,0,0))&&!Backend->PrimaryToken);
+        binding.Address=0;
+        T(NT_SUCCESS(BindPrimary(&binding,0,0,0,0))&&!Backend->PrimaryToken);
         RemoveEntryList(&pin.Link);Display.DirectWrites=FALSE;Display.Framebuffer=NULL;Display.FramebufferBytes=0;
         Display.ModeActive=FALSE;Display.Rotation=D3DKMDT_VPPR_IDENTITY;
     }

@@ -38,6 +38,7 @@ def main():
     results = []
 
     def execute(name, entry, argument=0, retained=False):
+        table_bytes=(136 if args.wp81_render else 96)*4096
         u = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         u.reg_write(UC_ARM_REG_C1_C0_2,0x00f00000)
         u.reg_write(UC_ARM_REG_FPEXC,0x40000000)
@@ -55,7 +56,8 @@ def main():
         state={'next':heap,'allocations':{},'mutexes':set(),'initialized_mutexes':set(),
                'events':{},'threads':{},'error':None,'mdl':{},'virtual':{},'device':{},
                'physical_cpu':{},'pins':{},'contiguous':{},'io':{},'ticks':0,
-               'dma_calls':0,'dma_bytes':0,'cache_events':[],'joined':0,'terminated':0}
+               'dma_calls':0,'dma_bytes':0,'cache_events':[],'joined':0,'terminated':0,
+               'timer_resolution':0,'timer_requests':0}
 
         def word(address):return struct.unpack('<I',u.mem_read(address,4))[0]
         def put(address,value):u.mem_write(address,struct.pack('<I',value&0xffffffff))
@@ -108,6 +110,18 @@ def main():
                 elif symbol=='ExFreePoolWithTag':
                     free(r[0],'pool');addctl(POOL_FREE)
                 elif symbol=='KeGetCurrentIrql':value=0
+                elif symbol=='KeGetCurrentThread':value=0x70001000
+                elif symbol=='KeSetPriorityThread':
+                    assert r[0]==0x70001000 and r[1]==12
+                    value=8
+                elif symbol=='ExSetTimerResolution':
+                    assert r[0] in (0,10000) and r[1] in (0,1)
+                    if r[1]:
+                        assert r[0]==10000 and state['timer_resolution']==0,'Missing or duplicated timer resolution request'
+                    else:
+                        assert r[0]==0 and state['timer_resolution']==10000,'Timer resolution restored outside backend teardown'
+                    state['timer_resolution']=10000 if r[1] else 0
+                    state['timer_requests']+=1
                 elif symbol=='KeInitializeMutex':
                     assert r[0] not in state['initialized_mutexes'];state['initialized_mutexes'].add(r[0])
                 elif symbol=='KeWaitForSingleObject':
@@ -128,13 +142,13 @@ def main():
                 elif symbol=='MmAllocateContiguousMemorySpecifyCache':
                     # ARM ABI aligns each 64-bit PHYSICAL_ADDRESS to an even
                     # argument register pair; high/boundary/cache spill to SP.
-                    assert r[0]==384*1024 and (r[2]|(r[3]<<32))==4096
+                    assert r[0]==table_bytes and (r[2]|(r[3]<<32))==4096
                     assert word(sp)==0xffffffff and word(sp+4)==0
                     assert word(sp+8)==0 and word(sp+12)==0 and word(sp+16)==0
                     value=allocate(r[0],'contiguous')
                     state['contiguous'][value]=(r[0],0x90000000)
                 elif symbol=='MmFreeContiguousMemorySpecifyCache':
-                    assert r[1]==384*1024 and r[2]==0
+                    assert r[1]==table_bytes and r[2]==0
                     assert word(symbols['ModelRegisters']+0x8020)==0xd8800000,'Freed a table while MMU root still reaches it'
                     state['contiguous'].pop(r[0]);free(r[0],'contiguous')
                 elif symbol=='MmGetPhysicalAddress':
@@ -152,6 +166,13 @@ def main():
                         cpu.mem_write(value,b'\0'*n)
                         cpu.mem_write(value+4,struct.pack('<HH',n&0xffff,0))
                         put(value+16,r[0]);put(value+20,r[1])
+                elif symbol=='IoBuildPartialMdl':
+                    src,dst,addr,length=r[:4]
+                    offset=addr-word(src+16)
+                    assert offset>=0 and length>0 and offset+length<=word(src+20)
+                    assert not ((offset|length)&4095) and state['mdl'][src]['owned']
+                    assert word(dst+16)==addr and word(dst+20)==length
+                    cpu.mem_write(dst+28,bytes(cpu.mem_read(src+28+offset//1024,length//1024)))
                 elif symbol=='IoFreeMdl':
                     assert not state['mdl'][r[0]]['owned'],'Freed independently locked MDL without unlock'
                     state['mdl'].pop(r[0]);free(r[0],'mdl');addctl(MDL_FREE)
@@ -255,6 +276,8 @@ def main():
         assert result==0,f'{name}: C assertion failed on line {result}'
         assertions=call('J250BackendTestAssertions')
         assert not state['mutexes'] and not state['threads'],'Unbalanced mutex or unjoined worker'
+        assert state['timer_resolution']==(10000 if retained else 0),(
+            'Retained backend lost its timer resolution request' if retained else 'Leaked backend timer resolution request')
         if retained:
             assert state['allocations'] and any(state['pins'].values()) and state['contiguous'] and state['io']
         else:
@@ -264,7 +287,8 @@ def main():
               'modeled_DMA_page_operations':state['dma_calls'],'independent_pin_locks':ctl(LOCKS),
               'independent_pin_unlocks':ctl(UNLOCKS),'cache_clean_calls':ctl(CACHE_CLEAN),
               'cache_invalidate_calls':ctl(CACHE_INVALIDATE),'retained_allocations':len(state['allocations']),
-              'retained_physical_pages':sum(state['pins'].values()),'joined_workers':state['joined']}
+              'retained_physical_pages':sum(state['pins'].values()),'joined_workers':state['joined'],
+              'timer_resolution_requests':state['timer_requests']}
         results.append(item);print(json.dumps(item),flush=True)
 
     execute('IRQ gate, real root switch, context barrier and worker restart','J250BackendTestLifecycle')

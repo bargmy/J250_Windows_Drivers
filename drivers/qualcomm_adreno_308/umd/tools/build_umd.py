@@ -116,9 +116,9 @@ def build(args, tests=False, shader_model=False):
                         '/subsystem:windows,6.3', '/osversion:6.3', '/dynamicbase', '/nxcompat', '/Brepro',
                         '/out:'+str(dll), '/map:'+str(symbols), *['/export:'+n for n in exports],
                         *(['/base:0x18000000'] if compiler else []),
-                        *map(str, objects), str(library(args.wdk, 'kernel32.lib')),
+                        *map(str, objects), str(getattr(args, 'wp81_lib', None) or library(args.wdk, 'kernel32.lib')),
                         *([str(compiler)] if compiler else [])], check=True)
-    report = {'target': 'Windows RT 8.1 / ARMNT', 'real_WDK_headers_unmodified': True,
+    report = {'target': 'Windows Phone 8.1 / ARMNT' if getattr(args, 'wp81_lib', None) else 'Windows RT 8.1 / ARMNT', 'real_WDK_headers_unmodified': True,
               'dll': dll.name, 'dll_sha256': hashlib.sha256(dll.read_bytes()).hexdigest(),
               'exports': exports, 'sources': reports, 'full_D3D_capabilities_advertised': False,
               'optional_shader_compiler': bool(compiler), 'explicit_test_compiler_model': shader_model,
@@ -131,6 +131,7 @@ def build(args, tests=False, shader_model=False):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--wdk', type=Path, required=True)
+    p.add_argument('--wp81-lib', type=Path, help='Phone KernelBase ARM import library')
     p.add_argument('--clang', required=True)
     p.add_argument('--lld', required=True)
     p.add_argument('--out', type=Path, default=ROOT/'verification/build')

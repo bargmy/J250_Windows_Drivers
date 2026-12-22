@@ -92,7 +92,7 @@ def main():
                'events':{},'threads':{},'error':None,'mdl':{},'virtual':{},'device':{},
                'physical_cpu':{},'pins':{},'contiguous':{},'io':{},'ticks':0,
                'dma_calls':0,'dma_bytes':0,'cache_events':[],'joined':0,'terminated':0,
-               'irql':0,'spins':set()}
+               'irql':0,'spins':set(),'timer_resolution':0,'timer_requests':0}
 
         def word(address):return struct.unpack('<I',u.mem_read(address,4))[0]
         def put(address,value):u.mem_write(address,struct.pack('<I',value&0xffffffff))
@@ -153,6 +153,10 @@ def main():
                     assert state.get('present')==r[0] and state['irql']==1 and not state['mutexes']
                     state['present']=0;state['irql']=0
                 elif symbol=='KeGetCurrentIrql':value=state['irql']
+                elif symbol=='KeGetCurrentThread':value=0x70001000
+                elif symbol=='KeSetPriorityThread':
+                    assert r[0]==0x70001000 and r[1]==12
+                    value=8
                 elif symbol=='KeInitializeSpinLock':put(r[0],0)
                 elif symbol=='KeAcquireSpinLockRaiseToDpc':
                     assert state['irql']<=2 and r[0] not in state['spins']
@@ -165,6 +169,14 @@ def main():
                     value=state['irql'];state['irql']=r[0]
                 elif symbol in ('KfLowerIrql','KeLowerIrql'):
                     assert r[0]<=state['irql'];state['irql']=r[0]
+                elif symbol=='ExSetTimerResolution':
+                    assert r[0] in (0,10000) and r[1] in (0,1)
+                    if r[1]:
+                        assert r[0]==10000 and state['timer_resolution']==0,'Missing or duplicated timer resolution request'
+                    else:
+                        assert r[0]==0 and state['timer_resolution']==10000,'Timer resolution restored outside backend teardown'
+                    state['timer_resolution']=10000 if r[1] else 0
+                    state['timer_requests']+=1
                 elif symbol=='KeInitializeMutex':
                     assert r[0] not in state['initialized_mutexes'];state['initialized_mutexes'].add(r[0])
                 elif symbol=='KeWaitForSingleObject':
@@ -319,6 +331,7 @@ def main():
         assertions=call('J250BackendIntegrationAssertions')
         assert not state.get('present') and state['irql']==0 and not state['mutexes'] and not state['threads'],'Unbalanced mutex or unjoined worker'
         assert not state['spins'] and state['irql']==0, 'Unbalanced spin lock or IRQL'
+        assert state['timer_resolution']==0,'Leaked backend timer resolution request'
         if retained:
             assert state['allocations'] and any(state['pins'].values()) and state['contiguous'] and state['io']
         else:
@@ -328,7 +341,8 @@ def main():
               'modeled_DMA_page_operations':state['dma_calls'],'independent_pin_locks':ctl(LOCKS),
               'independent_pin_unlocks':ctl(UNLOCKS),'cache_clean_calls':ctl(CACHE_CLEAN),
               'cache_invalidate_calls':ctl(CACHE_INVALIDATE),'retained_allocations':len(state['allocations']),
-              'retained_physical_pages':sum(state['pins'].values()),'joined_workers':state['joined']}
+              'retained_physical_pages':sum(state['pins'].values()),'joined_workers':state['joined'],
+              'timer_resolution_requests':state['timer_requests']}
         results.append(item);print(json.dumps(item),flush=True)
 
     execute('real KMD/backend page ownership, execution, context switch and TDR', 'J250BackendIntegration')

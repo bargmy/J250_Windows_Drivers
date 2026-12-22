@@ -5,16 +5,16 @@
 static UINT modelOffered,offerCalls,reclaimCalls,failOffer,failReclaim;
 static HRESULT APIENTRY mockOffer(HANDLE rt,const D3DDDICB_OFFERALLOCATIONS *a)
 {
-    if(rt!=(HANDLE)1||!a||a->pResources||!a->HandleList||a->NumAllocations!=1||
-       a->HandleList[0]!=10||a->Priority!=D3DDDI_OFFER_PRIORITY_NORMAL||modelOffered)return E_FAIL;
+    if(rt!=(HANDLE)1||!a||!a->pResources||a->HandleList||a->NumAllocations!=1||
+       a->pResources[0]!=(HANDLE)10||a->Priority!=D3DDDI_OFFER_PRIORITY_NORMAL||modelOffered)return E_FAIL;
     offerCalls++;
     if(failOffer)return E_OUTOFMEMORY;
     modelOffered=1;return S_OK;
 }
 static HRESULT APIENTRY mockReclaim(HANDLE rt,const D3DDDICB_RECLAIMALLOCATIONS *a)
 {
-    if(rt!=(HANDLE)1||!a||a->pResources||!a->HandleList||a->NumAllocations!=1||
-       a->HandleList[0]!=10||!a->pDiscarded||!modelOffered)return E_FAIL;
+    if(rt!=(HANDLE)1||!a||!a->pResources||a->HandleList||a->NumAllocations!=1||
+       a->pResources[0]!=(HANDLE)10||!a->pDiscarded||!modelOffered)return E_FAIL;
     reclaimCalls++;
     if(failReclaim)return E_OUTOFMEMORY;
     a->pDiscarded[0]=TRUE;modelOffered=0;return S_OK;
@@ -75,6 +75,17 @@ UINT J250Integration11_1(UINT unused)
     T(dxgi.table.pfnGetMultiplaneOverlayFilterRange==NULL);
     T(retrieve&&retrieve(d,D3D11_1DDI_VIDEO_FUNCTIONS,0,NULL,0,NULL)==E_NOINTERFACE);
     T(f->pfnClearView&&f->pfnDiscard&&f->pfnVsSetConstantBuffers&&f->pfnResourceIsStagingBusy);
+    {
+        Raster state={0};
+        D3D10DDI_HRASTERIZERSTATE raster={&state};
+        D3D11_1_DDI_RASTERIZER_DESC desc={0};
+        desc.FillMode=D3D10_DDI_FILL_SOLID;desc.CullMode=D3D10_DDI_CULL_NONE;
+        desc.ForcedSampleCount=1;
+        f->pfnCreateRasterizerState(d,&desc,raster,(D3D10DDI_HRTRASTERIZERSTATE){0});
+        T(!error&&state.owner==&storage);
+        f->pfnDestroyRasterizerState(d,raster);
+        T(!error&&!state.owner);
+    }
 
     /* A capability query must not overwrite the caller's size or guard words. */
     {
@@ -155,6 +166,15 @@ UINT J250Integration11_1(UINT unused)
     T(!error&&map.pData==constantStorage.texture.buffer);
     memcpy(map.pData,row,sizeof(row));f->pfnDynamicConstantBufferUnmap(d,constant,0);
     T(!error&&!constantStorage.texture.mapped&&!memcmp(constantStorage.texture.buffer,row,sizeof(row)));
+    {
+        DXGI_DDI_HRESOURCE cpu=(UINT_PTR)&constantStorage.texture;
+        DXGI_DDI_ARG_OFFERRESOURCES o={(UINT_PTR)&storage,&cpu,1,D3DDDI_OFFER_PRIORITY_NORMAL};
+        BOOL lost=TRUE;
+        DXGI_DDI_ARG_RECLAIMRESOURCES r={(UINT_PTR)&storage,&cpu,&lost,1};
+        T(!dxgi.table.pfnOfferResources(&o)&&constantStorage.texture.offered&&!offerCalls);
+        T(!dxgi.table.pfnReclaimResources(&r)&&!lost&&!constantStorage.texture.offered&&!reclaimCalls);
+        T(!memcmp(constantStorage.texture.buffer,row,sizeof(row)));
+    }
     f->pfnDestroyResource(d,constant);T(!error);
 
     /* Initial upload, overlap in both directions, and row-padding preservation. */
@@ -227,6 +247,57 @@ UINT J250Integration11_1(UINT unused)
         T(pixels[0][TEST_PIXEL(x,y)]==expected);
     }
     blt.DstRight=16;T(dxgi.table.pfnBlt1(&blt)==DXGI_ERROR_UNSUPPORTED);
+    {
+        static Texture rotated;
+        rotated=colorTexture;rotated.allocation=11;
+        DXGI_DDI_ARG_BLT1 turn=blt;
+        turn.hDstResource=(UINT_PTR)&rotated;
+        turn.SrcRight=4;turn.SrcBottom=3;
+        turn.DstLeft=2;turn.DstTop=3;turn.DstRight=4;turn.DstBottom=6;
+        turn.Rotate=DXGI_DDI_MODE_ROTATION_ROTATE90;
+        failedLockAllocation=11;
+        T(dxgi.table.pfnBlt1(&turn)==E_OUTOFMEMORY&&!mapped);
+        failedLockAllocation=0;
+        for(UINT r=2;r<=4;r+=2){
+            turn.Rotate=r;
+            memset(pixels[1],0,sizeof(pixels[1]));
+            T(!dxgi.table.pfnBlt1(&turn)&&!mapped);
+            T(pixels[1][TEST_PIXEL(2,3)]==pixels[0][r==2?TEST_PIXEL(1,2):TEST_PIXEL(3,1)]);
+            T(pixels[1][TEST_PIXEL(3,5)]==pixels[0][r==2?TEST_PIXEL(3,1):TEST_PIXEL(1,2)]);
+            T(!pixels[1][TEST_PIXEL(4,3)]);
+        }
+    }
+
+    /* Exercise the mapped path with padded rows and a snapshot oracle. */
+    static Texture mask;
+    mask.owner=&storage;mask.allocation=10;mask.width=mask.height=16;
+    blt.hSrcResource=blt.hDstResource=(UINT_PTR)&mask;
+    blt.SrcRight=13;blt.SrcBottom=12;blt.DstLeft=3;blt.DstTop=4;blt.DstRight=15;blt.DstBottom=15;
+    for(UINT bytes=1;bytes<=2;bytes++){
+        mask.format=bytes==1?DXGI_FORMAT_A8_UNORM:DXGI_FORMAT_B5G6R5_UNORM;
+        BYTE *data=(BYTE*)pixels[0],*expected=(BYTE*)beforeFailedBlt;
+        for(UINT i=0;i<sizeof(pixels[0]);i++)data[i]=expected[i]=(BYTE)(i+17*(i/J250_RENDER_ROW_ALIGNMENT));
+        for(UINT y=0;y<11;y++)
+            memcpy(expected+(y+4)*J250_RENDER_ROW_ALIGNMENT+3*bytes,
+                   data+(y+1)*J250_RENDER_ROW_ALIGNMENT+bytes,12*bytes);
+        T(!dxgi.table.pfnBlt1(&blt)&&!mapped&&!error);
+        T(!memcmp(data,expected,sizeof(pixels[0])));
+    }
+    mask.format=DXGI_FORMAT_BC1_UNORM;beforeLock=lockCalls;
+    T(dxgi.table.pfnBlt1(&blt)==DXGI_ERROR_UNSUPPORTED&&lockCalls==beforeLock);
+    /* Inspect the transfer words: the KMD test renderer models only 32-bit clears. */
+    mask.format=DXGI_FORMAT_A8_UNORM;
+    View maskView={0};maskView.resource=&mask;
+    FLOAT alpha[4]={1.f,0.f,0.5f,0.25f};
+    UINT batch=published&1;
+    cb.pfnRenderCb=captureDraws;
+    T(buffers(&storage,wire[batch],sizeof(wire[0]),refs[batch],6));
+    f->pfnClearView(d,D3D10DDI_HT_RENDERTARGETVIEW,&maskView,alpha,rects,1);
+    T(!error&&wire[batch][8]==J250_RENDER_CLEAR_TEXTURE2D&&wire[batch][8+8]==64&&!mask.cleared);
+    f->pfnClearView(d,D3D10DDI_HT_RENDERTARGETVIEW,&maskView,alpha,NULL,0);
+    T(!error&&wire[batch^1][8+8]==64&&mask.cleared&&mask.background==64);
+    cb.pfnRenderCb=render;
+    T(buffers(&storage,commands[slot],sizeof(commands[slot]),lists[slot],2));
 
     DXGI_DDI_HRESOURCE offered=(UINT_PTR)&colorTexture;
     DXGI_DDI_ARG_OFFERRESOURCES offer={(UINT_PTR)&storage,&offered,1,D3DDDI_OFFER_PRIORITY_NORMAL};

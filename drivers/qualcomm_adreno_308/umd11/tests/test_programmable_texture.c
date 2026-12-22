@@ -14,7 +14,7 @@ int main(void)
     assert(j250_execute_full(&vs,in,0,out,0,0)==J250_VM_OK);
     assert(out[2][0]==.75f&&out[2][1]==.25f);
     unsigned char texels[16]={0,0,0,255,128,255,0,255,0,0,255,255,255,255,255,255};
-    J250SwTexture tex={texels,2,2,8,0,0};
+    J250SwTexture tex={texels,2,2,8,0,0,0};
     assert(j250_execute_full(&ps,in,0,out,j250_vm_sample,&tex)==J250_VM_OK);
     assert(j250_abs(out[0][0]-64.f/255.f)<.00001f&&out[0][1]==1&&out[0][2]==0&&out[0][3]==1);
     assert(j250_execute_full(&ps,in,0,out,0,0)==J250_VM_FAULT);
@@ -32,6 +32,17 @@ int main(void)
     J250SwVertex tri[3]={{{-1,1,.5f,1},{.5f,1,.25f,1},{.75f,.25f}},{{1,1,.5f,1},{.5f,1,.25f,1},{.75f,.25f}},{{-1,-1,.5f,1},{.5f,1,.25f,1},{.75f,.25f}}};
     j250_sw_triangle(&t,tri);
     assert(!fault&&pixels[0]==64&&pixels[1]==255&&pixels[2]==0&&pixels[3]==255);
+    /* Sample t0, then use its red channel to select a slice of t3 via s2. */
+    J250SwBindings bindings={0};
+    unsigned char slices[]={255,0,0,255,0,0,255,255};
+    bindings.textures[0]=tex;
+    bindings.textures[3]=(J250SwTexture){slices,1,1,4,0,0,2};
+    bindings.samplers[2]=1;
+    assert(ps.ins[0].op==69&&ps.ins[1].op==56);
+    ps.ins[1]=ps.ins[0];ps.ins[1].tex_slot=3;ps.ins[1].samp_slot=2;
+    ps.ins[1].a[0].type=2;ps.ins[1].a[1].type=0;ps.ins[1].a[1].index=0;ps.ins[1].a[1].swizzle=0;
+    assert(j250_execute_full(&ps,in,0,out,j250_vm_bound_sample,&bindings)==J250_VM_OK);
+    assert(j250_abs(out[0][2]-(256.f/255.f-.5f))<.00001f&&out[0][1]==0&&out[0][3]==1);
     /* Remap t127/s15, preserving the sampled value. */
     memcpy(code,texps,sizeof(code));
     for(unsigned i=0;i+1<sizeof(code)/4;i++){

@@ -32,7 +32,7 @@ def decode(data):
     assert result['abi_version']==1 and result['chip_id']==0x03000620
     assert result['inputs_count']<=34 and result['outputs_count']<=34
     assert result['push_range_count']<=32 and result['immediate_words']<=2048
-    assert result['pipeline_ready']==0
+    assert result['pipeline_ready'] in (0, 1)
     result['inputs']=result['inputs'][:result['inputs_count']]
     result['outputs']=result['outputs'][:result['outputs_count']]
     result['immediates']=result['immediates'][:result['immediate_words']]

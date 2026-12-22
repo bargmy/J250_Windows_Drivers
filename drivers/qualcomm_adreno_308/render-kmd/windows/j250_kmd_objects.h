@@ -15,6 +15,9 @@ typedef NTSTATUS (*J250_PRIMARY_BIND)(PVOID,ULONG,ULONG,ULONG,ULONG);
 NTSTATUS J250RenderSelectPrimary(J250_RENDER_KMD_ADAPTER *,CONST DXGKARG_SETVIDPNSOURCEADDRESS *,
                                  J250_PRIMARY_BIND,PVOID);
 typedef struct J250_KMD_RENDER_OPS {
+#ifdef J250_WP81_TIMING
+    struct jp_state *Profile;
+#endif
     PVOID Context;
     /* PASSIVE_LEVEL: actual execution backend is initialized and usable. */
     BOOLEAN (*Ready)(PVOID Context);
@@ -26,8 +29,13 @@ typedef struct J250_KMD_RENDER_OPS {
     NTSTATUS (*StopAndHalt)(PVOID Context);
     /* PASSIVE_LEVEL: real hardware reinitialization; no KMD lock is held. */
     NTSTATUS (*Restart)(PVOID Context);
+#ifdef J250_WP81_RENDER
+    ULONG (*PathRotation)(PVOID Context);
+#endif
 } J250_KMD_RENDER_OPS;
 
+/* Private command generated only by DxgkDdiPresent. */
+#define J250_KMD_FLIP 0x464c4950u
 typedef struct J250_KMD_RENDER_WORK {
     ULONG PacketToken, Epoch, SubmissionFenceId, ContextId;
     BOOLEAN NullRendering, ContextSwitch;
@@ -39,10 +47,21 @@ typedef struct J250_KMD_RENDER_WORK {
      * completing this ordered barrier, including when NullRendering was set.
      * No previous resource may remain bound to an asynchronous GPU DMA client. */
     const struct j250_render_job *Job;
+/* Consecutive direct draws run as one worker packet: bindings are validated
+ * and cache-flushed once, and a single fence retires the whole group. */
+#ifdef J250_TEST_DIRECT_BLEND
+#define J250_EXTRA_DRAWS 6u
+#else
+#define J250_EXTRA_DRAWS 2u
+#endif
+    const struct j250_render_job *ExtraJob[J250_EXTRA_DRAWS];
+    ULONG ExtraToken[J250_EXTRA_DRAWS],ExtraCount;
+    ULONG TileFlags;
 } J250_KMD_RENDER_WORK;
 
 typedef struct J250_KMD_ALLOCATION_SNAPSHOT {
-    ULONG CoreHandle, GpuAddress, ByteLength, ResidentPageCount;
+    ULONG CoreHandle, GpuAddress, ByteLength, ResidentPageCount, WriteAccess;
+    ULONG WriteCombined;
     HANDLE RuntimeDevice;
     struct j250_vm *AddressSpace;
     const uint32_t *PhysicalPages;
@@ -88,6 +107,9 @@ NTSTATUS J250SafeCopyCommand(PVOID destination, CONST VOID *userSource, SIZE_T b
 NTSTATUS J250RenderKmdCreateAdapter(const DXGKRNL_INTERFACE *, const J250_KMD_PAGING_OPS *,
                                    J250_RENDER_KMD_ADAPTER **);
 NTSTATUS J250RenderKmdDestroyAdapter(J250_RENDER_KMD_ADAPTER *);
+#ifdef J250_WP81_RENDER
+VOID J250RenderTrackPressure(J250_RENDER_KMD_ADAPTER *,volatile ULONG *,volatile ULONG *);
+#endif
 VOID J250RenderKmdCollect(J250_RENDER_KMD_ADAPTER *);
 /* Render/Patch code passes the OS allocation-list open handle here,
  * never a handle read from UMD private bytes. Success pins the allocation
