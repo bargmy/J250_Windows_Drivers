@@ -1,0 +1,78 @@
+; Qualcomm Adreno 308 experimental driver for Windows RT 8.1 ARM32.
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=12/23/2026,0.2.38.119
+CatalogFile=qcom_adreno308.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DriverFiles=12
+UserFiles=11
+GpuFirmware=12,qcom_adreno308
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+qcom_adreno308.sys=1
+umd11_rt119.dll=1
+umd9.dll=1
+adreno308_compiler.dll=1
+a300_pm4.fw=1
+a300_pfp.fw=1
+LICENSE.qcom=1
+QUALCOMM-LICENSE.txt=1
+NOTICE.txt=1
+
+[Manufacturer]
+%Provider%=Adreno308,NTarm.6.3
+
+[Adreno308.NTarm.6.3]
+%DeviceName%=DisplayInstall,ACPI\HNBD0001
+
+[DisplayInstall.NT]
+CopyFiles=DriverFiles,GpuFirmware,UserFiles
+AddReg=RenderRegistry
+FeatureScore=F9
+
+[DisplayInstall.NT.Services]
+AddService=qcom_adreno308,0x00000002,DisplayService
+
+[DisplayService]
+DisplayName=%ServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\qcom_adreno308.sys
+
+[RenderRegistry]
+; Positions are D3D9, D3D10, D3D11. The D3D11 runtime loads the third
+; element and calls OpenAdapter10_2. OpenAdapter10 explicitly rejects the
+; legacy D3D10 probe; the experimental D3D9 transport is not a full pipeline.
+HKR,,UserModeDriverName,0x00010000,"umd9.dll","umd11_rt119.dll","umd11_rt119.dll"
+HKR,,InstalledDisplayDrivers,0x00010000,"umd9","umd11_rt119","umd11_rt119"
+
+[UserFiles]
+adreno308_compiler.dll
+umd11_rt119.dll
+umd9.dll
+
+[DriverFiles]
+qcom_adreno308.sys
+
+[GpuFirmware]
+a300_pm4.fw
+a300_pfp.fw
+LICENSE.qcom
+QUALCOMM-LICENSE.txt
+NOTICE.txt
+
+[Strings]
+Provider="HienoB"
+DiskName="Qualcomm Adreno 308 ARM32"
+DeviceName="Qualcomm Adreno 308"
+ServiceName="Qualcomm Adreno 308"

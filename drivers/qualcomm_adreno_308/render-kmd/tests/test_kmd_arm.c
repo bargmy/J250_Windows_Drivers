@@ -214,6 +214,17 @@ ULONG J250KmdTestDescriptors(VOID)
         T(NT_SUCCESS(J250RenderDescribeAllocation(a,&describe)));
         T(describe.Rotation==D3DDDI_ROTATION_270&&describe.Width==540&&describe.Height==960);
         T(NT_SUCCESS(J250RenderDestroyAllocation(a,&destroy)));
+        m.Width=768;m.Height=1024;
+        T(NT_SUCCESS(J250RenderStandardAllocation(a,&standard)));
+        T(NT_SUCCESS(J250RenderCreateAllocation(a,&create)));
+        describe.hAllocation=info[0].hAllocation;
+        T(NT_SUCCESS(J250RenderDescribeAllocation(a,&describe)));
+        T(describe.Width==768&&describe.Height==1024);
+        T(NT_SUCCESS(J250RenderDestroyAllocation(a,&destroy)));
+        m.Width=1536;m.Height=864;
+        T(NT_SUCCESS(J250RenderStandardAllocation(a,&standard)));
+        m.Width=1537;
+        T(J250RenderStandardAllocation(a,&standard)==STATUS_NOT_SUPPORTED);
         m.VidPnSourceId=1;
         T(J250RenderStandardAllocation(a,&standard)==STATUS_INVALID_PARAMETER);
     }

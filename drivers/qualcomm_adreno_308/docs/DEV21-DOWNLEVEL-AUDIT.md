@@ -127,8 +127,8 @@ Source: [Microsoft feature support on Windows RT](https://learn.microsoft.com/en
 
 ## Separate discovery and packaging blocker
 
-The original `backend/windows/J250fRender.inf.in` contains just one
-`UserModeDriverName` element, `j250umd11.dll`. Microsoft documents D3D11 discovery
+The original `backend/windows/qcom_adreno308.inf.in` contains just one
+`UserModeDriverName` element, `umd11.dll`. Microsoft documents D3D11 discovery
 through the third element of this REG_MULTI_SZ list, after the D3D9 and D3D10
 entries. The original DLL exports only `OpenAdapter10_2`. Registration must be
 consistent with the actual entry points in the binaries. Merely copying the DLL

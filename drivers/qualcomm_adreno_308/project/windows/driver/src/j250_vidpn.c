@@ -25,15 +25,17 @@ static BOOLEAN J250RotationMatches(ULONG width, ULONG height,
 #if J250_ENABLE_RENDER_BACKEND
     /* The render primary can also be landscape. CopyPrimary rotates it
      * into the fixed panel only when the path requests a quarter turn. */
-    if(width==J250_HEIGHT && height==J250_WIDTH)
+    if(!j250_primary_size(width,height))return FALSE;
+    if(width>height)
         return rotation==D3DKMDT_VPPR_ROTATE90 || rotation==D3DKMDT_VPPR_ROTATE270 ||
                (allowUnpinned && rotation==D3DKMDT_VPPR_UNPINNED);
-#endif
+#else
     /* VidPN's shared primary uses the NON-ROTATED dimensions. Only the
      * actual PresentDisplayOnly source-image layout swaps when Rotate is
      * set. Requiring a landscape source mode here would incorrectly reject
      * the native pinned mode for ROTATE90/270. */
     if (width != J250_WIDTH || height != J250_HEIGHT) return FALSE;
+#endif
     return rotation == D3DKMDT_VPPR_IDENTITY || rotation == D3DKMDT_VPPR_ROTATE90 ||
            rotation == D3DKMDT_VPPR_ROTATE180 || rotation == D3DKMDT_VPPR_ROTATE270 ||
            (allowUnpinned && rotation == D3DKMDT_VPPR_UNPINNED);
@@ -93,17 +95,39 @@ VOID J250FillSignal(D3DKMDT_VIDEO_SIGNAL_INFO *s)
     s->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
+/* Logical monitor timings for the software-scaled connector. The actual
+ * DSI clock, scanout and panel memory stay at the firmware handoff mode. */
+static const ULONG monitorModes[][2]={{J250_WIDTH,J250_HEIGHT},
+#if J250_ENABLE_RENDER_BACKEND
+    J250_SCALED_MODES
+#endif
+};
+static void MonitorSignal(D3DKMDT_VIDEO_SIGNAL_INFO *s,ULONG index)
+{
+    J250FillSignal(s);
+    if(index){
+        s->ActiveSize.cx=monitorModes[index][0];s->ActiveSize.cy=monitorModes[index][1];
+        s->TotalSize.cx=s->ActiveSize.cx+170;s->TotalSize.cy=s->ActiveSize.cy+16;
+        s->HSyncFreq.Numerator=s->TotalSize.cy*60;
+        s->PixelRate=s->TotalSize.cx*s->HSyncFreq.Numerator;
+    }
+}
 BOOLEAN J250TargetModeValid(const D3DKMDT_VIDPN_TARGET_MODE *m)
 {
     const D3DKMDT_VIDEO_SIGNAL_INFO *s;
     if (!m) return FALSE;
     s = &m->VideoSignalInfo;
-    return s->ActiveSize.cx == J250_WIDTH && s->ActiveSize.cy == J250_HEIGHT &&
-           s->TotalSize.cx==710&&s->TotalSize.cy==976&&
+    for(ULONG k=0;k<RTL_NUMBER_OF(monitorModes);k++){
+        D3DKMDT_VIDEO_SIGNAL_INFO expected;
+        MonitorSignal(&expected,k);
+        if(s->ActiveSize.cx!=expected.ActiveSize.cx||s->ActiveSize.cy!=expected.ActiveSize.cy)continue;
+        return s->TotalSize.cx==expected.TotalSize.cx&&s->TotalSize.cy==expected.TotalSize.cy&&
            s->ScanLineOrdering==D3DDDI_VSSLO_PROGRESSIVE&&
            s->VSyncFreq.Denominator&&s->VSyncFreq.Numerator==60ULL*s->VSyncFreq.Denominator&&
-           s->HSyncFreq.Denominator&&s->HSyncFreq.Numerator==58560ULL*s->HSyncFreq.Denominator&&
-           s->PixelRate==41577600U;
+           s->HSyncFreq.Denominator&&s->HSyncFreq.Numerator==(ULONGLONG)expected.HSyncFreq.Numerator*s->HSyncFreq.Denominator&&
+           s->PixelRate==expected.PixelRate;
+    }
+    return FALSE;
 }
 
 static NTSTATUS J250OpenVidPn(J250_DEVICE *d, D3DKMDT_HVIDPN vidpn,
@@ -264,6 +288,13 @@ static NTSTATUS J250EnsureSourceSet(const DXGK_VIDPN_INTERFACE *v,
 #if J250_ENABLE_RENDER_BACKEND
     status=J250AddSourceMode(i,set,J250_WIDTH,J250_HEIGHT,D3DDDIFMT_X8R8G8B8);
     if(!NT_SUCCESS(status))goto out;
+    for(unsigned k=1;k<RTL_NUMBER_OF(monitorModes);k++){
+            ULONG w=monitorModes[k][0],h=monitorModes[k][1];
+            status=J250AddSourceMode(i,set,w,h,D3DDDIFMT_A8R8G8B8);
+            if(!NT_SUCCESS(status))goto out;
+            status=J250AddSourceMode(i,set,w,h,D3DDDIFMT_X8R8G8B8);
+            if(!NT_SUCCESS(status))goto out;
+    }
     if(rotation==D3DKMDT_VPPR_ROTATE90 || rotation==D3DKMDT_VPPR_ROTATE270 ||
        rotation==D3DKMDT_VPPR_UNPINNED){
         status=J250AddSourceMode(i,set,J250_HEIGHT,J250_WIDTH,D3DDDIFMT_A8R8G8B8);
@@ -302,13 +333,15 @@ static NTSTATUS J250EnsureTargetSet(const DXGK_VIDPN_INTERFACE *v,
     if (!NT_SUCCESS(status)) return status;
     status = v->pfnCreateNewTargetModeSet(args->hConstrainingVidPn, 0, &set, &i);
     if (!NT_SUCCESS(status)) return status;
-    status = i->pfnCreateNewModeInfo(set, &m);
-    if (!NT_SUCCESS(status)) goto out;
-    J250FillSignal(&m->VideoSignalInfo);
-    m->Preference = D3DKMDT_MP_PREFERRED;
-    status = i->pfnAddMode(set, m);
-    if (NT_SUCCESS(status)) m = NULL;
-    else goto out;
+    for(ULONG k=0;k<RTL_NUMBER_OF(monitorModes);k++){
+        status = i->pfnCreateNewModeInfo(set, &m);
+        if (!NT_SUCCESS(status)) goto out;
+        MonitorSignal(&m->VideoSignalInfo,k);
+        m->Preference = k?D3DKMDT_MP_NOTPREFERRED:D3DKMDT_MP_PREFERRED;
+        status = i->pfnAddMode(set, m);
+        if (NT_SUCCESS(status)) m = NULL;
+        else goto out;
+    }
     status = v->pfnAssignTargetModeSet(args->hConstrainingVidPn, 0, set);
     if (NT_SUCCESS(status)) set = 0;
 out:
@@ -448,7 +481,9 @@ NTSTATUS J250UpdateActiveVidPnPresentPath(CONST HANDLE context,
     if (!d->Started || !d->Owned) status = STATUS_DEVICE_NOT_READY;
     else {
         d->Rotation = J250NormalizeRotation(update->VidPnPresentPathInfo.ContentTransformation.Rotation);
+#if !J250_ENABLE_RENDER_BACKEND
         d->SourceWidth = J250_WIDTH; d->SourceHeight = J250_HEIGHT;
+#endif
         d->NeedsFullPresent = TRUE;
     }
     ExReleaseFastMutex(&d->PresentMutex);
@@ -465,11 +500,12 @@ NTSTATUS J250RecommendMonitorModes(CONST HANDLE context,
     if (!recommend || recommend->VideoPresentTargetId != 0 ||
         !recommend->pMonitorSourceModeSetInterface) return STATUS_INVALID_PARAMETER;
     i = recommend->pMonitorSourceModeSetInterface;
+    for(ULONG k=0;k<RTL_NUMBER_OF(monitorModes);k++){
     status = i->pfnCreateNewModeInfo(recommend->hMonitorSourceModeSet, &mode);
     if (!NT_SUCCESS(status)) return status;
-    J250FillSignal(&mode->VideoSignalInfo);
+    MonitorSignal(&mode->VideoSignalInfo,k);
     mode->Origin = D3DKMDT_MCO_DRIVER;
-    mode->Preference = D3DKMDT_MP_PREFERRED;
+    mode->Preference = k?D3DKMDT_MP_NOTPREFERRED:D3DKMDT_MP_PREFERRED;
     mode->ColorBasis = D3DKMDT_CB_SRGB;
     mode->ColorCoeffDynamicRanges.FirstChannel = 8;
     mode->ColorCoeffDynamicRanges.SecondChannel = 8;
@@ -477,6 +513,9 @@ NTSTATUS J250RecommendMonitorModes(CONST HANDLE context,
     mode->ColorCoeffDynamicRanges.FourthChannel = 0;
     status = i->pfnAddMode(recommend->hMonitorSourceModeSet, mode);
     if (!NT_SUCCESS(status)) (void)i->pfnReleaseModeInfo(recommend->hMonitorSourceModeSet, mode);
+    if(!NT_SUCCESS(status)&&status!=STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET)return status;
+    mode=NULL;
+    }
 #if J250_ENABLE_RENDER_BACKEND
     J250BootValue(L"Monitor60",status);
 #endif

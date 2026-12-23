@@ -109,7 +109,7 @@ def build(args,out):
             str(kit_file(args.sdk,'Lib/winv6.3/um/arm/kernel32.lib'))],check=True)
     syms = {name:int(addr,16) for name,addr in re.findall(
         r'^\s*[0-9a-fA-F]{4}:[0-9a-fA-F]{8}\s+(\S+)\s+([0-9a-fA-F]{8,16})\s',symbols.read_text(),re.M)}
-    sources = km_sources+um_sources+sorted((ROOT.parent/'umd11').glob('j250_*.h'))+sorted((ROOT.parent/'umd11').glob('j250_*.inc'))+[ROOT/'tests/test_kmd_arm.c',ROOT.parent/'umd11/j250umd11.c',ROOT.parent/'umd11/private.h',
+    sources = km_sources+um_sources+sorted((ROOT.parent/'umd11').glob('j250_*.h'))+sorted((ROOT.parent/'umd11').glob('j250_*.inc'))+[ROOT/'tests/test_kmd_arm.c',ROOT.parent/'umd11/umd11.c',ROOT.parent/'umd11/private.h',
         ROOT.parent/'umd11/test_11_1.inc',ROOT.parent/'umd11/texture_programs.h',ROOT.parent/'umd11/programs.h',
         ROOT/'tests/integration_bridge.h',ROOT/'include/j250_render_wire.h',
         ROOT/'include/j250_render_core.h',ROOT/'windows/j250_kmd_objects.h']

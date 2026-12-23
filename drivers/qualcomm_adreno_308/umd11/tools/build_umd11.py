@@ -139,10 +139,10 @@ def build(args):
                 umd_defines.append('-DJ250_SHELL_TRIAL_93=1')
             elif args.shell_trial_91:
                 umd_defines.append('-DJ250_SHELL_TRIAL_91=1')
-            driver = compile_source(ROOT / 'j250umd11.c', defines=umd_defines)
-            link('j250umd11.dll', [memory, driver], [kernel32],
+            driver = compile_source(ROOT / 'umd11.c', defines=umd_defines)
+            link('umd11_rt119.dll' if args.rt_trial else 'umd11.dll', [memory, driver], [kernel32],
                  options=['/dll', '/noentry', '/export:OpenAdapter10_2', '/export:OpenAdapter10',
-                          '/implib:' + str(out / 'j250umd11.lib')])
+                          '/implib:' + str(out / 'umd11.lib')])
 
         if args.vsync_only:
             vsync = compile_source(ROOT / 'vsync.c', fixture=True)
@@ -158,13 +158,13 @@ def build(args):
                                    defines=(['-DJ250_PHONE13=1'] if args.wp81_lib and not args.wp81_probe else [])+
                                            (['-DJ250_FORCE_COMPOSITION=1'] if args.force_composition else [])+
                                            (['-DJ250_WP81_TRACE=1'] if args.wp81_trace else []))
-            link('test11.exe', [memory, phone], [out / 'j250umd11.lib', kernel32],
+            link('test11.exe', [memory, phone], [out / 'umd11.lib', kernel32],
                  ['/entry:mainCRTStartup', '/subsystem:console,6.3'])
 
         if args.scratch_fixture:
             user32 = kit_file(args.sdk, 'Lib/winv6.3/um/arm/user32.lib')
             d3d11 = kit_file(args.sdk, 'Lib/winv6.3/um/arm/d3d11.lib')
-            scratch = compile_source(ROOT / 'j250umd11.c', 'scratch', ['-DJ250_TEST_SCRATCH_DRAW=1'])
+            scratch = compile_source(ROOT / 'umd11.c', 'scratch', ['-DJ250_TEST_SCRATCH_DRAW=1'])
             link('scratch.dll', [memory, scratch], [kernel32],
                  options=['/dll', '/noentry', '/export:OpenAdapter10_2', '/export:OpenAdapter10',
                           '/implib:' + str(out / 'scratch.lib')])
@@ -175,7 +175,7 @@ def build(args):
             link('draw11.exe', [memory, draw, present],
                  [out / 'scratch.lib', kernel32, user32, d3d11], ['/entry:mainCRTStartup'])
 
-    source_files = [ROOT / 'j250umd11.c', ROOT / 'private.h', ROOT / 'texture_programs.h', ROOT / 'sm4_texture.h',
+    source_files = [ROOT / 'umd11.c', ROOT / 'private.h', ROOT / 'texture_programs.h', ROOT / 'sm4_texture.h',
                     PROJECT / 'umd/src/j250_memory.c',
                     PROJECT / 'render-kmd/include/j250_render_wire.h',
                     PROJECT / 'project/windows/driver/include/j250_draw.h',

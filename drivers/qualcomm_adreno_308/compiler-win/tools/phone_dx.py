@@ -38,7 +38,7 @@ void mainCRTStartup(void){
  trace=CreateFileW(L"trace.bin",GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);logword(1);
  AddVectoredExceptionHandler(1,diag);
  SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
- HMODULE mod=LoadLibraryW(L".\\j250compiler.dll");
+ HMODULE mod=LoadLibraryW(L".\\adreno308_compiler.dll");
  loaded=(unsigned)mod;logword(loaded);
  if(!mod)ExitProcess(20000+GetLastError());
  Compile compile=(Compile)GetProcAddress(mod,"j250_test_compile_sm4");

@@ -461,7 +461,7 @@ NTSTATUS J250RenderKmdReleaseAllocation(J250_RENDER_KMD_ADAPTER *a,uint32_t toke
 }
 
 static BOOLEAN PrimarySize(ULONG w,ULONG h)
-{ return (w==540&&h==960)||(w==960&&h==540); }
+{ return j250_primary_size(w,h); }
 
 NTSTATUS J250RenderSelectPrimary(J250_RENDER_KMD_ADAPTER *a,CONST DXGKARG_SETVIDPNSOURCEADDRESS *q,
                                  J250_PRIMARY_BIND bind,PVOID context)
@@ -1373,8 +1373,8 @@ static NTSTATUS rotated_present(J250_KMD_CONTEXT *c,DXGKARG_PRESENT *a)
     ULONG rot=ops->PathRotation(ops->Context);
     if(rot!=D3DKMDT_VPPR_ROTATE90&&rot!=D3DKMDT_VPPR_ROTATE270)
         return STATUS_NOT_SUPPORTED;
-    if(s.left||s.top||d.left||d.top||s.right!=960||s.bottom!=540||
-       !((d.right==540&&d.bottom==960)||(d.right==s.right&&d.bottom==s.bottom)))
+    if(s.left||s.top||d.left||d.top||s.right<=s.bottom||!PrimarySize(s.right,s.bottom)||
+       !((d.right==s.bottom&&d.bottom==s.right)||(d.right==s.right&&d.bottom==s.bottom)))
         return STATUS_NOT_SUPPORTED;
     /* A full-screen presentation supplies the complete back buffer. Check
      * the two actual dimensions before allowing normalized sampling. */
@@ -1384,7 +1384,7 @@ static NTSTATUS rotated_present(J250_KMD_CONTEXT *c,DXGKARG_PRESENT *a)
     J250_KMD_OPEN *dst=find_open(c->Device,a->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation);
     BOOLEAN valid=src&&dst&&dst->Allocation->Primary&&
         src->Allocation->Usage.v1.Width==(ULONG)s.right&&src->Allocation->Usage.v1.Height==(ULONG)s.bottom&&
-        dst->Allocation->Usage.v1.Width==540&&dst->Allocation->Usage.v1.Height==960;
+        dst->Allocation->Usage.v1.Width==(ULONG)s.bottom&&dst->Allocation->Usage.v1.Height==(ULONG)s.right;
     unlock_adapter(adapter);
     if(!valid)return STATUS_NOT_SUPPORTED;
     struct {struct j250_render_batch_header header;struct j250_render_command cmd[6];} quad={0};
@@ -1421,6 +1421,7 @@ static NTSTATUS render_present(CONST HANDLE handle,DXGKARG_PRESENT *a)
     ULONG i,n,bytes;
     RECT d,s;
     BOOLEAN copy,physical=FALSE;
+    RECT full={0};
 #ifdef J250_WD_TRACE
     extern void J250TraceRender(PVOID,ULONG);
     J250_KMD_CONTEXT *c=handle;
@@ -1443,13 +1444,17 @@ static NTSTATUS render_present(CONST HANDLE handle,DXGKARG_PRESENT *a)
                 lock_adapter(adapter);
                 J250_KMD_OPEN *src=find_open(ctx->Device,a->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation);
                 J250_KMD_OPEN *dst=find_open(ctx->Device,a->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation);
-                BOOLEAN native=src&&dst&&dst->Allocation->Primary&&
-                    src->Allocation->Usage.v1.Width==540&&src->Allocation->Usage.v1.Height==960&&
-                    dst->Allocation->Usage.v1.Width==540&&dst->Allocation->Usage.v1.Height==960;
+                if(dst&&dst->Allocation->Primary){
+                    full.right=dst->Allocation->Usage.v1.Width;
+                    full.bottom=dst->Allocation->Usage.v1.Height;
+                }
+                BOOLEAN native=src&&full.right<full.bottom&&
+                    src->Allocation->Usage.v1.Width==(ULONG)full.right&&
+                    src->Allocation->Usage.v1.Height==(ULONG)full.bottom;
                 unlock_adapter(adapter);
                 /* DWM renders NONPREROTATED swap chains in panel coordinates.
                  * Logical landscape damage must not index portrait rows. */
-                physical=native&&(a->Flags.Rotate||a->DstRect.right>540||a->SrcRect.right>540);
+                physical=native&&(a->Flags.Rotate||a->DstRect.right>full.right||a->SrcRect.right>full.right);
                 if(!native&&a->Flags.Rotate)return rotated_present(handle,a);
             }
         }
@@ -1476,7 +1481,7 @@ static NTSTATUS render_present(CONST HANDLE handle,DXGKARG_PRESENT *a)
 #endif
     if(!physical&&a->Flags.Value!=1u&&a->Flags.Value!=2u)return STATUS_NOT_SUPPORTED;
     copy=a->Flags.Blt?TRUE:FALSE;
-    d=physical?(RECT){0,0,540,960}:a->DstRect;
+    d=physical?full:a->DstRect;
     if(d.left<0||d.top<0||d.right<=d.left||d.bottom<=d.top)return STATUS_INVALID_PARAMETER;
     if(copy){
         s=physical?d:a->SrcRect;

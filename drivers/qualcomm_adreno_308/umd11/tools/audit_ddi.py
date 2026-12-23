@@ -36,7 +36,7 @@ def main():
     parser.add_argument('--header', type=Path, help='WDK d3d10umddi.h or preprocessed equivalent')
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
-    source = (root / 'j250umd11.c').read_text()
+    source = (root / 'umd11.c').read_text()
     header = None
     if args.header:
         header = args.header.read_text(encoding='utf-8-sig', errors='replace')

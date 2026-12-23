@@ -24,7 +24,7 @@ for the Freedreno IR3 compiler or real GPU acceleration.
 | Texture | CPU fallback for the existing exact texture shader pair; BGRA8/RGBA8, point/linear sampling, wrap/mirror/clamp, approximate min/mag selection, pitch handling | One texture and sampler, one mip, one array slice; no arbitrary shader sampling, border, comparison or anisotropic filtering |
 | Kernel | Dev17 JRB2 and KMD retained; existing color and texture GPU fast path remains | General native shaders, GPU memory isolation, paging and hardware integration unchanged |
 
-Changed source files: `umd11/j250umd11.c`, `umd11/private.h`, `umd11/draw.c`,
+Changed source files: `umd11/umd11.c`, `umd11/private.h`, `umd11/draw.c`,
 `umd11/test.c`. New portable modules and tests are under `umd11/`.
 `SHA256SUMS.txt` is regenerated for the actual revised archive contents.
 

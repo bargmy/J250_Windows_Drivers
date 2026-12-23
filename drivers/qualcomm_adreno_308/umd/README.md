@@ -2,7 +2,7 @@
 
 This directory implements the real WDK 8.1 `OpenAdapter` ABI and the resource
 and transfer portion of a D3D9 user-mode driver for Windows RT 8.1 ARM32.
-`j250umd9.dll` builds against unmodified WDK headers and the ARM `kernel32`
+`umd9.dll` builds against unmodified WDK headers and the ARM `kernel32`
 import library. **It is not an application-usable Direct3D implementation yet.**
 `D3DDDICAPS_GETD3D9CAPS` returns `D3DDDIERR_NOTAVAILABLE`, and the display-only
 driver's INF does not register this DLL as an accelerated rendering driver.
@@ -43,7 +43,7 @@ integration. There is no D3D10/11 UMD in this directory.
 The `J250_ENABLE_SHADER_COMPILER` build path implements the genuine WDK
 Create/Set/Delete vertex-function and pixel-shader callbacks. Creation captures
 the exact bounded bytecode, runs the D3D9 decoder, checks the requested stage,
-and calls the actual `j250_ir3_compile_d3d9` export in `j250compiler.dll`.
+and calls the actual `j250_ir3_compile_d3d9` export in `adreno308_compiler.dll`.
 The result contains real A306A instructions and bounded compiler metadata.
 The UMD retains its decoded IR and compiler-owned binary, and releases the
 binary through `j250_ir3_binary_free` when the object is deleted or the device
@@ -87,7 +87,7 @@ python umd/tools/build_umd.py \
 ```
 
 The script creates the ARMNT DLL, linker map, stack reports and
-`j250umd9-build.json`. It also runs Clang's static analyzer and fails if it
+`umd9-build.json`. It also runs Clang's static analyzer and fails if it
 finds a diagnostic. On a case-sensitive host, a virtual filesystem overlay
 provides Windows header case matching without changing WDK declarations.
 
@@ -102,11 +102,11 @@ enable the optional path with:
 ```sh
 python umd/tools/build_umd.py \
   --wdk /path/to/wdk/8.1 --clang /path/to/clang-19 --lld /path/to/lld-link-19 \
-  --compiler-lib compiler-win/build-arm/j250compiler.lib \
+  --compiler-lib compiler-win/build-arm/adreno308_compiler.lib \
   --out /path/to/umd-with-compiler
 ```
 
-This emits `j250umd9-shaders.dll`, with real imports of the compiler's D3D9
+This emits `umd9-shaders.dll`, with real imports of the compiler's D3D9
 compile and binary-free functions. The compiler has its own documented private
 ARM CRT dependency; that dependency is not redistributed here. Add `--test-dll`
 to build the separate noninstallable actual-compiler callback test DLL, which
@@ -146,7 +146,7 @@ Windows loaded the driver, that a Direct3D application created a device, or
 that an Adreno GPU executed these commands. The new native hardware backend is
 separately implemented and verified under `../backend/`.
 
-Reports: `verification/build/j250umd9-build.json`,
+Reports: `verification/build/umd9-build.json`,
 `verification/arm/umd-arm-tests.json` and
 `../render-kmd/verification/integration/umd-kmd-integration-arm-tests.json`.
 
@@ -173,7 +173,7 @@ callbacks are explicit models; Windows and GPU execution remain untested.
 ```sh
 python umd/tools/build_umd.py \
   --wdk /path/to/wdk/8.1 --clang /path/to/clang-19 --lld /path/to/lld-link-19 \
-  --compiler-lib compiler-win/build-arm/j250compiler.lib --test-dll \
+  --compiler-lib compiler-win/build-arm/adreno308_compiler.lib --test-dll \
   --out umd/verification/compiler-runtime
 python compiler-win/tools/test_umd_compiler.py \
   --python-path /path/to/python-packages

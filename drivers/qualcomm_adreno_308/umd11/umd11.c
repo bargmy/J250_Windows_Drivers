@@ -551,7 +551,7 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
         if(!(a->BindFlags&D3D10_DDI_BIND_PRESENT)||m->VidPnSourceId||
            m->ModeDesc.Width!=desc.width||m->ModeDesc.Height!=desc.height||
            m->ModeDesc.Format!=a->Format||(desc.format!=J250_RENDER_FORMAT_BGRA8&&desc.format!=J250_RENDER_FORMAT_BGRX8)||
-           !((desc.width==540&&desc.height==960)||(desc.width==960&&desc.height==540))||
+           !j250_primary_size(desc.width,desc.height)||
            (m->ModeDesc.RefreshRate.Numerator&&
             m->ModeDesc.RefreshRate.Numerator!=60ULL*m->ModeDesc.RefreshRate.Denominator)){
             fail(d,E_INVALIDARG);return;
@@ -937,11 +937,11 @@ static void compileShader(Device *d,Shader *s)
 #ifdef J250_RT_TRIAL
     if(cacheShader(d,s,tgsiLen,FALSE))return;
 #endif
-    HMODULE comp=GetModuleHandleW(L"j250compiler.dll");
+    HMODULE comp=GetModuleHandleW(L"adreno308_compiler.dll");
 #ifdef J250_WP81
-    if(!comp)comp=LoadLibraryExW(L"\\Windows\\System32\\j250compiler.dll",NULL,0);
+    if(!comp)comp=LoadLibraryExW(L"\\Windows\\System32\\adreno308_compiler.dll",NULL,0);
 #else
-    if(!comp)comp=LoadLibraryW(L"j250compiler.dll");
+    if(!comp)comp=LoadLibraryW(L"adreno308_compiler.dll");
 #endif
     if(!comp)return;
     CompileTgsiFn compileFn=(CompileTgsiFn)GetProcAddress(comp,"j250_ir3_compile_tgsi");
@@ -1278,8 +1278,15 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
     }
     if(gathered){
         if(count>96||!d->cb->pfnDeallocateCb||nalloc>=J250_RENDER_MAX_ALLOCATION_LIST)IR3_REJECT();
+#ifdef J250_RT_TRIAL
+        /* Don't lock the buffer just submitted by the preceding 96 vertices.
+         * snapshotStream still synchronizes a slot when the ring wraps. */
+        if(!snapshotStream(d,(const BYTE *)d->gathered,count*sizeof(d->gathered[0]),0,&allocs[nalloc]))IR3_REJECT();
+        vbIdx0=nalloc++;
+#else
         if(!ensureBufferGpu(d,d->gathered,sizeof(d->gathered),J250_RENDER_BIND_VERTEX_BUFFER,&d->vs->gatheredAlloc,TRUE))IR3_REJECT();
         vbIdx0=nalloc;allocs[nalloc++]=d->vs->gatheredAlloc;
+#endif
     }
     for(UINT r=0;r<J250_IA_REGS && attrCount<J250_A3XX_MAX_VTX_ATTRS;r++){
         /* Mesa 24.3 tgsi_to_nir maps IN[r] to VERT_ATTRIB_GENERIC0+r.
@@ -1628,6 +1635,20 @@ static BOOL submitCustomIr3Draw(Device *d,Texture *t,Texture *input,UINT count,U
 }
 static void submitVertices(Device *d,Texture *t,Texture *input,UINT count)
 {
+    UINT blend=d->blend?d->blend->mode:0;
+#ifdef J250_RT_TRIAL
+    /* Check the actual clipped vertices: DWM supplies opacity as a varying.
+     * Both source-over modes reduce to overwrite only for unit source alpha. */
+    if((blend==1u||blend==2u)&&input&&d->ps->nativePlan&&
+       (input->format==DXGI_FORMAT_B8G8R8X8_UNORM||d->ps->plan.rgb_only)){
+        UINT i;
+        for(i=0;i<count;i++){
+            const UINT *v=i<3?d->batch.frame.vertices+8*i:d->batch.extra+8*(i-3);
+            if(v[7]!=0x3f800000u)break;
+        }
+        if(i==count)blend=0;
+    }
+#endif
 #ifdef J250_RT_BATCH_FIXED
     /* Fixed compositor triangles and IR3 commands use the same private
      * wire format. Keep slot zero as the target and share read bindings.
@@ -1672,10 +1693,11 @@ static void submitVertices(Device *d,Texture *t,Texture *input,UINT count)
                 w[1]=sizeof(*cmd);
                 memcpy(w+3,i<3?d->batch.frame.vertices+8*i:d->batch.extra+8*(i-3),32);
                 w[14]=d->clipMin;
-                w[15]=d->clipMax|(d->blend?d->blend->mode:0)|((d->raster?d->raster->cull:6)<<2);
+                w[15]=d->clipMax|blend|((d->raster?d->raster->cull:6)<<2);
                 if(input){
                     w[11]=slot;w[12]=d->uv[i][0];w[13]=d->uv[i][1];
                     w[14]|=drawSampler(d)->bits;
+                    if(d->ps->nativePlan&&d->ps->plan.rgb_only)w[14]|=J250_TEXTURE_RGB_ONLY;
                 }
             }
             h->command_count=used+count;h->total_bytes=bytes;
@@ -1704,10 +1726,11 @@ static void submitVertices(Device *d,Texture *t,Texture *input,UINT count)
             cmd[i].word[0]=input?J250_RENDER_TEXTURE_VERTEX:J250_RENDER_COLOR_VERTEX;cmd[i].word[1]=sizeof(*cmd);
             memcpy(cmd[i].word+3,v,32);
             cmd[i].word[14]=d->clipMin;
-            cmd[i].word[15]=d->clipMax|(d->blend?d->blend->mode:0)|((d->raster?d->raster->cull:6)<<2);
+            cmd[i].word[15]=d->clipMax|blend|((d->raster?d->raster->cull:6)<<2);
             if(input){
                 cmd[i].word[11]=1;cmd[i].word[12]=d->uv[j][0];cmd[i].word[13]=d->uv[j][1];
                 cmd[i].word[14]|=drawSampler(d)->bits;
+                if(d->ps->nativePlan&&d->ps->plan.rgb_only)cmd[i].word[14]|=J250_TEXTURE_RGB_ONLY;
             }
         }
         memset(d->list,0,(input?2:1)*sizeof(*d->list));
@@ -1882,7 +1905,7 @@ static int nativeVertex(Device *d,UINT index,UINT instance,UINT first,J250SwVert
     float color[4],coord[2]={0};
     if(!softwareVertex(d,index,instance,first,cb[0],v))return d->vs->programmable?0:-1;
     if(d->ps->programmable){
-        float in[3][4]={{0}};memcpy(in[1],v->c,16);memcpy(in[2],v->uv,8);
+        float in[3][4]={{0}};memcpy(in[1],v->c,16);memcpy(in[2],v->uv,16);
         if(!d->ps->nativePlan||!j250_comp_vertex(&d->ps->plan,in,cb[1],color,coord))return 0;
     }else{
         for(UINT j=0;j<4;j++)color[j]=v->c[(d->ps->color>>(2*j))&3u];
@@ -2165,11 +2188,14 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
     if(d->ps&&d->ps->compilePending)compileShader(d,d->ps);
     BOOL useIr3=scheduled&&d->vs->ir3Ready&&d->ps->ir3Ready&&(!d->blend||!j250_dual_source(&d->blend->state));
 #ifdef J250_RT_TRIAL
-    if(input&&input->levels==1&&input->width>=128&&input->height>=32){
+    if(input&&input->levels==1){
+        /* DWM uses small alpha textures for captions and window icons.
+         * Their eligibility depends on the shader, not texture size. */
         /* Window damage may span several quads. Use one fixed GPU draw
          * when the complete clipped geometry fits; never split a prefix. */
         if(useIr3&&!software&&!d->strictHardware&&d->ps->nativePlan&&count<=J250_MAX_VERTICES&&instances==1&&
-           (input->format==DXGI_FORMAT_B8G8R8X8_UNORM||input->format==DXGI_FORMAT_B8G8R8A8_UNORM)){
+           (input->format==DXGI_FORMAT_B8G8R8X8_UNORM||input->format==DXGI_FORMAT_B8G8R8A8_UNORM||
+            input->format==DXGI_FORMAT_R8G8B8A8_UNORM)){
             /* A valid pixel specialization does not imply the VS can be
              * evaluated with three registers. Keep IR3 on any rejection. */
             J250TriangleStream iter=stream;
@@ -2195,9 +2221,20 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
             for(UINT instance=0;instance<instances;instance++){
                 J250TriangleStream it=stream;
                 UINT order[3],used=0;
+#ifdef J250_RT_TRIAL
+                UINT keys[32],slots[32]={0};
+#endif
                 int next;
                 while((next=j250_next_triangle(&it,order))>0){
                     for(UINT j=0;j<3;j++){
+#ifdef J250_RT_TRIAL
+                        UINT bucket=order[j]&31u;
+                        if(slots[bucket]&&keys[bucket]==order[j]){
+                            memcpy(d->gathered[used],d->gathered[slots[bucket]-1],sizeof(d->gathered[0]));
+                            ++used;continue;
+                        }
+                        keys[bucket]=order[j];slots[bucket]=used+1;
+#endif
                         float in[J250_VM_IO][4]={{0}};
                         for(UINT r=0;r<J250_VM_IO;r++)if(d->vs->program.inputs[r]){
                             if((d->vs->program.vertex_id|d->vs->program.instance_id)&(1u<<r)){
@@ -2218,6 +2255,9 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
                     if(used==96){
                         if(!submitCustomIr3Draw(d,t,input,used,0,0,FALSE,FALSE,1,0,left,top,right,bottom,NULL,TRUE)){fail(d,E_NOTIMPL);return;}
                         used=0;
+#ifdef J250_RT_TRIAL
+                        memset(slots,0,sizeof(slots));
+#endif
                     }
                 }
                 if(next<0||(used&&!submitCustomIr3Draw(d,t,input,used,0,0,FALSE,FALSE,1,0,left,top,right,bottom,NULL,TRUE))){
@@ -2458,7 +2498,6 @@ static HRESULT APIENTRY presentFrame(DXGI_DDI_ARG_PRESENT *a)
     HRESULT result=d->present(d->rt,&p);
     if(d->modeRotation>1&&++d->modePresents<=2)
         j2log("rotPresent",result,a->Flags.Value,(src->width<<16)|(dst?dst->width:0));
-    if(src->width==960)j2log("landPresent",result,a->Flags.Value,dst?dst->width:0);
     if(FAILED(result))j2log("presentError",result,a->Flags.Value,(src->width<<16)|src->height);
     presentStep(d,FAILED(result)?11:10);
     if(FAILED(result)){

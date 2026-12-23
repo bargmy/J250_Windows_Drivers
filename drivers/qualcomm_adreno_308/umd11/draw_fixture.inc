@@ -2,7 +2,7 @@
 #ifdef PHONE_TEST
 #include "private.h"
 #else
-#include "j250umd11.c"
+#include "umd11.c"
 #endif
 #include "../render-kmd/tests/integration_bridge.h"
 static UINT pixels[2][4096],commands[2][64],slot,calls,checks;

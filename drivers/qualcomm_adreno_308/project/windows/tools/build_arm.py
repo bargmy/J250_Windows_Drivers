@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build J250fDisplay for Windows RT 8.1 using an installed genuine WDK 8.1.
+"""Build qcom_adreno308_display for Windows RT 8.1 using an installed genuine WDK 8.1.
 
 No WDK headers, import libraries, or reference OS binaries are redistributed.
 LLVM's VFS supplies Windows case-insensitive header lookup on Linux; the header
@@ -102,7 +102,7 @@ def build(args):
     # thunk by the rendering integration build. The display-only driver never
     # invokes it; do not accidentally pull half of that component into this SYS.
     sources = [p for p in sorted((ROOT/"driver/src").glob("*.c")) if p.name != "j250_safe_access.c"] + sorted((ROOT.parent/"gpu/src").glob("*.c")) + sorted((ROOT.parent/"platform/smmu/src").glob("*.c"))
-    headers = sorted((ROOT/"driver/include").rglob("*.h")) + sorted((ROOT.parent/"gpu/include").rglob("*.h")) + sorted((ROOT.parent/"platform/smmu/include").rglob("*.h")) + [ROOT.parent/"platform/J250fGpuHandoff.h"]
+    headers = sorted((ROOT/"driver/include").rglob("*.h")) + sorted((ROOT.parent/"gpu/include").rglob("*.h")) + sorted((ROOT.parent/"platform/smmu/include").rglob("*.h")) + [ROOT.parent/"platform/adreno308_gpu_handoff.h"]
     raster = ROOT.parent/"render/raster"
     if args.raster_smoke:
         if not (raster/"src/j250_a3xx_raster.c").is_file():
@@ -111,7 +111,7 @@ def build(args):
         headers += sorted((raster/"include").rglob("*.h"))
     if not sources:
         raise ValueError("No driver C sources found")
-    inf = ROOT/"driver/J250fDisplay.inf"
+    inf = ROOT/"driver/qcom_adreno308_display.inf"
     tracked = sources + headers + [inf, pathlib.Path(__file__), ROOT/"tools/pe_image.py"]
     hashes = {p: sha(p) for p in tracked}
     resource = pathlib.Path(subprocess.check_output([args.clang, "-print-resource-dir"], text=True).strip())
@@ -152,11 +152,11 @@ def build(args):
         libdir = wdk/"Lib/winv6.3/km/arm"
         libraries = [libdir/name for name in ["displib.lib", "ntoskrnl.lib", "hal.lib",
                      "libcntpr.lib", "bufferoverflowfastfailk.lib"]]
-        binary = out/"J250fDisplay.sys"
+        binary = out/"qcom_adreno308_display.sys"
         run([args.lld, "/machine:arm", "/merge:.text_cbstring=.rdata", "/driver", "/subsystem:native,6.3", "/osversion:6.3",
              "/entry:GsDriverEntry", "/nodefaultlib", "/dynamicbase", "/nxcompat", "/opt:ref",
              "/opt:icf", "/incremental:no", "/release", "/Brepro", "/out:"+str(binary),
-             "/map:"+str(out/"J250fDisplay.map"), *objects, *libraries])
+             "/map:"+str(out/"qcom_adreno308_display.map"), *objects, *libraries])
         image = PE(binary.read_bytes())
         if image.machine != 0x1C4 or image.os != (6,3) or image.subsystem_version != (6,3) or image.subsystem != 1:
             raise ValueError("Unexpected PE target")
@@ -175,7 +175,7 @@ def build(args):
             built_inf, changed_version = re.subn(r"(?m)^(DriverVer=[^,\r\n]+),[^\r\n]+$",
                 r"\g<1>,0.2.38.36", built_inf)
             built_inf, changed_catalog = re.subn(r"(?m)^CatalogFile=[^\r\n]+$",
-                "CatalogFile=J250fDisplay-RasterSmoke.cat", built_inf)
+                "CatalogFile=qcom_adreno308_display-RasterSmoke.cat", built_inf)
             if changed_version != 1 or changed_catalog != 1:
                 raise ValueError("Unexpected baseline INF layout")
             built_inf = "; Experimental raster scratch test; still a display-only driver.\n" + built_inf

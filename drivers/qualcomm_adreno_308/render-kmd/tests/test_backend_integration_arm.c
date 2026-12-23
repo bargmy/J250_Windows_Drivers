@@ -216,7 +216,7 @@ int j250_gpu_transfer_raw32(struct j250_gpu *g,const struct j250_gpu_copy *copy,
     ULONG done,bytes,row;
     ++RawCalls;
     if(g!=&ModelGpu||!copy||!timeout||g->state!=J250_GPU_READY||g->dma_quiesced||
-       g->submitted||!copy->height||copy->height>64U||(copy->height&7U)||copy->destination_bpp!=4U||!copy->width||copy->width>2047U)
+       g->submitted||!copy->height||copy->height>64U||(copy->height>32U&&(copy->height&7U))||copy->destination_bpp!=4U||!copy->width||copy->width>2047U)
         return J250_GPU_INVALID;
     if(FailRaw){g->submitted=1U;g->state=J250_GPU_FAULT;return J250_GPU_TIMEOUT;}
     bytes=copy->width*4U;

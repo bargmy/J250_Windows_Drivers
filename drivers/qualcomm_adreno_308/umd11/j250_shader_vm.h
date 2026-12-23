@@ -29,8 +29,14 @@ typedef struct {
 } J250Program;
 typedef struct { const void *data; uint32_t bytes; } J250Constants;
 typedef void (*J250SampleFn)(const void *ctx,const J250Instruction *ins,float u,float v,float w,float rgba[4]);
-static inline float j250_float(uint32_t v) { float f; memcpy(&f,&v,4); return f; }
-static inline uint32_t j250_bits(float v) { uint32_t b; memcpy(&b,&v,4); return b; }
+/* Freestanding builds disable recognition of ordinary memcpy calls. */
+#if defined(__clang__) || defined(__GNUC__)
+#define J250_VM_COPY __builtin_memcpy
+#else
+#define J250_VM_COPY memcpy
+#endif
+static inline float j250_float(uint32_t v) { float f; J250_VM_COPY(&f,&v,4); return f; }
+static inline uint32_t j250_bits(float v) { uint32_t b; J250_VM_COPY(&b,&v,4); return b; }
 static inline int j250_finite(float v) { return (j250_bits(v)&0x7f800000u)!=0x7f800000u; }
 static inline float j250_sat(float v) { return !(v>0.f)?0.f:v>=1.f?1.f:v; }
 static inline float j250_abs(float v) { return j250_float(j250_bits(v)&0x7fffffffu); }
@@ -363,9 +369,9 @@ static inline void j250_read_operand(const J250Operand *a,const float tmp[J250_V
 {
     uint32_t bits[4]={0,0,0,0};
     switch(a->type){
-    case 0:memcpy(bits,tmp[a->index],16);break;
-    case 1:memcpy(bits,in[a->index],16);break;
-    case 4:memcpy(bits,a->literal,16);break;
+    case 0:J250_VM_COPY(bits,tmp[a->index],16);break;
+    case 1:J250_VM_COPY(bits,in[a->index],16);break;
+    case 4:J250_VM_COPY(bits,a->literal,16);break;
     case 3:case 8:{
         uint32_t row=a->row;
         if(a->literal[0]){
@@ -373,9 +379,9 @@ static inline void j250_read_operand(const J250Operand *a,const float tmp[J250_V
             row+=j250_bits(reg[a->literal[2]]);
         }
         if(a->type==3u){
-            if(row<a->literal[3])memcpy(bits,tmp[a->index+row],16);
+            if(row<a->literal[3])J250_VM_COPY(bits,tmp[a->index+row],16);
         }else if((!a->literal[0]||row<a->literal[3])&&cb&&cb[a->index].data&&row<cb[a->index].bytes/16u)
-            memcpy(bits,(const unsigned char*)cb[a->index].data+16u*row,16);
+            J250_VM_COPY(bits,(const unsigned char*)cb[a->index].data+16u*row,16);
         break;
     }
     }
@@ -530,6 +536,7 @@ static inline int j250_execute_regs(const J250Program *p,const float in[][4],con
         float dot=0;
         if(s->op>=15u&&s->op<=17u)for(uint32_t j=0;j<s->op-13u;j++)dot+=x[0][j]*x[1][j];
         for(uint32_t j=0;j<4;j++){
+            if(!(s->a[0].mask&(1u<<j)))continue;
             float a=x[0][j],b=x[1][j],c=x[2][j],r=0;
             uint32_t ua=j250_bits(a),ub=j250_bits(b),uc=j250_bits(c),bits=0;
             switch(s->op){case 0:r=a+b;break;case 14:r=a/b;break;case 15:case 16:case 17:r=dot;break;

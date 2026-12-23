@@ -33,7 +33,7 @@ typedef struct { J250CompAtom atom; uint32_t sample; } J250CompExpr;
 #define J250_COMP_NODES 24u
 typedef struct { J250CompAtom a,b,c; uint32_t op; } J250CompNode;
 typedef struct {
-    uint32_t textured,count;
+    uint32_t textured,count,rgb_only;
     J250CompAtom color[4],uv[2];
     J250CompNode nodes[J250_COMP_NODES];
 } J250CompPlan;
@@ -114,8 +114,14 @@ static inline int j250_comp_plan(const J250Program *p,J250CompPlan *plan)
             if(d->type==0u)tmp[d->index][j]=v[j];else out[j]=v[j];
         }
     }
+    /* A DWM atlas can hold unrelated data in A. Select the RGBX sampler
+     * only if RGB uses the original lanes and W has no sample dependency. */
+#if defined(J250_RT_TRIAL) || defined(J250_TEST_RGB_ONLY)
+    result->rgb_only=result->textured&&!out[3].sample;
+#endif
     for(uint32_t j=0;j<4;j++){
-        if(!out[j].atom.kind||out[j].sample!=(result->textured?j+1u:0u))return 0;
+        uint32_t expected=result->textured&&!(j==3&&result->rgb_only)?j+1u:0u;
+        if(!out[j].atom.kind||out[j].sample!=expected)return 0;
         result->color[j]=out[j].atom;
     }
     return 1;

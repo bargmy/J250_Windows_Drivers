@@ -144,10 +144,26 @@ int main(void)
         ++m.gpu.config.regions[2].bytes;
         assert(j250_gpu_mirror(&m.gpu,&op,0x21000000,10000)==J250_GPU_OK);
         assert(m.regs[0x22e3]==m.gpu.config.shader_gpu+3840&&m.regs[0x220d]==480);
+        op.height=480;
+        assert(j250_gpu_mirror(&m.gpu,&op,0x21000000,10000)==J250_GPU_INVALID);
 #endif
         op.height=952;
         assert(j250_gpu_transfer_raw32(&m.gpu,&op,0,0,10000)==J250_GPU_OK);
         assert(m.regs[0x220d]==952&&m.regs[0x22e3]==m.gpu.config.shader_gpu+1536);
+        /* Desktop damage strips: exact groups, even with no spare bytes
+         * beyond the final pixel. */
+        for(unsigned h=1;h<=17;h++){
+            op.width=351;op.height=h;
+            m.gpu.config.regions[0].bytes=0x400000+2160*(h-1)+351*4;
+            assert(j250_gpu_transfer_raw32(&m.gpu,&op,0,0,10000)==J250_GPU_OK);
+            unsigned ly=(m.regs[0x220a]>>12)&1023;
+            unsigned lx=(m.regs[0x220a]>>2)&1023;
+            assert(lx==13&&lx*m.regs[0x2215]==351&&ly*m.regs[0x2216]==h);
+            if(h==3)assert(ly==3);
+            assert(ly&&ly<=8&&m.regs[0x220d]==h&&h%ly==0);
+            --m.gpu.config.regions[0].bytes;
+            assert(j250_gpu_transfer_raw32(&m.gpu,&op,0,0,10000)==J250_GPU_INVALID);
+        }
         r=reset_model();
     }
 #endif

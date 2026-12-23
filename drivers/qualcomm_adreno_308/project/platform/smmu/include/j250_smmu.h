@@ -6,7 +6,7 @@
 #define J250_SMMU_H
 #include <stdint.h>
 #include <stddef.h>
-#include "J250fGpuHandoff.h"
+#include "adreno308_gpu_handoff.h"
 
 #define J250_SMMU_PAGE_BYTES 4096u
 #define J250_SMMU_MAX_TIMEOUT_US 500000u

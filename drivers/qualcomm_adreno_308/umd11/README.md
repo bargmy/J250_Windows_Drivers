@@ -12,7 +12,7 @@ The signed draw11.exe uses simulated runtime callbacks and the installed driver'
 private escape for actual Adreno triangle draws. WARP handles staging and the
 swap chain. The captures are normalized to RGBA after readback comparison.
 All 12 images passed pixel verification, with 14 ordered GPU completions.
-Run test11.exe and draw11.exe in a writable directory beside j250umd11.dll.
+Run test11.exe and draw11.exe in a writable directory beside umd11.dll.
 Run the latter from an interactive desktop. It overwrites the test captures.
 The verifier can also check the supplied captures directly on a PC.
 

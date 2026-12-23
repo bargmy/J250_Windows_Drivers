@@ -4,18 +4,18 @@
 > Experimental Windows RT 8.1 ARM32 driver. Cold boot and long-term stability
 > are unverified. Keep a working recovery path available.
 
-## Hardware status for 0.2.38.101
+## Windows RT 8.1 ARM32 — 0.2.38.119
 
 On the SM-J250F, DWM loaded the D3D11 driver and USB framebuffer captures
 confirmed accelerated desktop, Explorer and Start output. The portrait path
 can write the primary surface and panel in a single GPU dispatch. The
 `--wp81-render` option enables the shared Adreno rendering backend on RT.
 
-Sustained 60 FPS remains unresolved. In an 18-second moving-window test
-on the bare desktop, consecutive active presents had a 33.3 ms median and
-50.0 ms 90th percentile. Start transitions reached a 16.7–16.9 ms median
-but still stalled. D3D11 support is incomplete and feature-level conformance
-has not been verified.
+The RT compositor handles small captions and icons, independent vertex alpha
+and indexed geometry reuse. Native resolution is 540×960 (960×540 landscape).
+Scaled landscape modes include 1024×768, 1366×768 and 1536×864.
+Sustained 60 FPS, reliable wake after display idle and D3D11 feature-level
+conformance remain unverified.
 
 ## Build the Windows ARM32 components
 
@@ -29,14 +29,24 @@ python umd11/tools/build_umd11.py --wdk C:/Kits/8.1 --clang clang --lld lld-link
 python umd/tools/build_umd.py --wdk C:/Kits/8.1 --clang clang --lld lld-link --out build/umd9
 ```
 
-The legacy builder produces `j250umd9.dll`; the INF expects that binary under
-`j250umd.dll`. This legacy transport has no complete D3D9 capability set.
+The legacy `umd9.dll` transport has no complete D3D9 capability set.
 The D3D11 DLL's old `OpenAdapter10` probe explicitly returns unsupported; its
 implemented adapter entry point is `OpenAdapter10_2`.
 
-Build the kernel and user-mode drivers together. For the `.101` INF in
-`backend/windows`, package `j250umd11.dll` as `j250umd11_rt101.dll` and
-include the ARM32 `j250compiler.dll` built from `compiler-win`.
+Build the kernel and user-mode drivers together. Copy
+`backend/windows/qcom_adreno308.inf.in` to `qcom_adreno308.inf` alongside
+`qcom_adreno308.sys`, `umd9.dll`, `umd11_rt119.dll`, `adreno308_compiler.dll`
+from `compiler-win`, and the firmware and notices listed in the INF.
+Sign the binaries before generating and signing `qcom_adreno308.cat`.
+The service and firmware directory are both named `qcom_adreno308`.
+
+To assemble a signed driver directory, put `adreno308_compiler.dll` under
+`build/compiler` and use the build paths above. Supply a directory containing
+the two firmware files and notices, and a certificate from the signing store:
+
+```powershell
+python packaging/package_rt.py --build build --firmware $firmware --output build/Driver --tools $sdkBin --thumbprint $thumbprint
+```
 
 The source tree excludes Microsoft kits, firmware, signing keys and installable
 packages. The compiler build needs the Mesa tarball identified by

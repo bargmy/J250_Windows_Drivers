@@ -243,11 +243,7 @@ VOID J250BootValue(PCWSTR name,NTSTATUS result)
     UNICODE_STRING value,path;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
     RtlInitUnicodeString(&value,name);
-#ifdef J250_WP81_RENDER
-    RtlInitUnicodeString(&path,L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\J250fDisplay");
-#else
-    RtlInitUnicodeString(&path,L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\J250fRender");
-#endif
+    RtlInitUnicodeString(&path,L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\qcom_adreno308");
     InitializeObjectAttributes(&attr,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
     if(NT_SUCCESS(ZwOpenKey(&key,KEY_SET_VALUE,&attr))){
         (void)ZwSetValueKey(key,&value,0,REG_DWORD,&result,sizeof(result));

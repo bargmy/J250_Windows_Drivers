@@ -1,6 +1,6 @@
 from test_local import *
 b=ROOT/'build-arm'
-dll=b/'j250compiler.dll'
+dll=b/'adreno308_compiler.dll'
 for stage in sys.argv[1:] or ['vs','ps']:
  blob=(b/(stage+'.cso')).read_bytes()
  count=struct.unpack_from('<I',blob,28)[0]

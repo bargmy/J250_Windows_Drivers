@@ -8,6 +8,14 @@
 
 #define J250_RENDER_ABI_VERSION 0x00010002u
 #define J250_RENDER_ROW_ALIGNMENT 128u
+#define J250_SCALED_MODES {768u,1024u},{768u,1366u},{864u,1536u}
+static inline int j250_primary_size(uint32_t w,uint32_t h)
+{
+    static const uint32_t modes[][2]={{540u,960u},J250_SCALED_MODES};
+    for(unsigned i=0;i<sizeof(modes)/sizeof(modes[0]);i++)
+        if((w==modes[i][0]&&h==modes[i][1])||(h==modes[i][0]&&w==modes[i][1]))return 1;
+    return 0;
+}
 #define J250_RENDER_BATCH_MAGIC 0x3142524au /* JRB1 */
 #define J250_RENDER_USER_ABI_VERSION 0x00020002u
 #define J250_RENDER_USER_BATCH_MAGIC 0x3242524au /* JRB2 */
@@ -27,6 +35,8 @@ enum j250_batch_reason {
 #define J250_RENDER_BATCH_HEADER_BYTES 32u
 #define J250_RENDER_RESOURCE_DESC_BYTES 64u
 #define J250_RENDER_MAX_COMMANDS 64u
+/* Texture vertex word 14: sample RGB, take alpha only from vertex W. */
+#define J250_TEXTURE_RGB_ONLY 0x40u
 #define J250_RENDER_MAX_LEVELS 16u
 #define J250_RENDER_MAX_ARRAY_SIZE 6u
 #define J250_RENDER_MAX_SUBRESOURCES 96u

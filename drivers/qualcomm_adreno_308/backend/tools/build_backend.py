@@ -86,6 +86,8 @@ def build(args, models=False):
             if args.wd_trace:flags.append('-DJ250_WD_TRACE=1')
             if (args.wd_trace or getattr(args,'frame_timing',False)) and not models:
                 flags.append('-DJ250_WP81_TIMING=1')
+                if getattr(args,'rt_sample',False):
+                    flags.append('-DJ250_RT_SAMPLE=1')
         for source in sources:
             obj = out/(source.stem+'.obj')
             # Keep -O2 by default; the phone's in-place installer has a fixed SYS extent.
@@ -133,7 +135,7 @@ def build(args, models=False):
                     *[str(libraries/n) for n in ['displib.lib', 'ntoskrnl.lib', 'hal.lib',
                                                  'libcntpr.lib', 'bufferoverflowfastfailk.lib']]], check=True)
     if not models and getattr(args,'miniport',False):
-        binary=out/'J250fRender.sys'
+        binary=out/'qcom_adreno308.sys'
         subprocess.run([str(args.lld),'/machine:arm','/merge:.text_cbstring=.rdata','/driver','/entry:GsDriverEntry',
             '/nodefaultlib','/subsystem:native,6.3','/osversion:6.3','/dynamicbase',
             '/nxcompat','/opt:ref','/opt:icf','/release','/Brepro','/out:'+str(binary),
@@ -185,6 +187,7 @@ def parser():
     p.add_argument('--rt-pair-rows',action='store_true')
     p.add_argument('--rt-wc',action='store_true')
     p.add_argument('--rt-mirror',action='store_true')
+    p.add_argument('--rt-sample',action='store_true',help='Export bounded worker timing samples with --frame-timing')
     p.add_argument('--rt-low-latency',action='store_true',help='Skip the extra portrait GPU scanline wait')
     p.add_argument('--test-contiguous-tiles',action='store_true')
     p.add_argument('--test-direct-blend',action='store_true')

@@ -1,7 +1,7 @@
 # Test the installed driver through the real Windows graphics runtime
 
 `runtime_smoke.exe` is a standalone ARM32 diagnostic. It calls the system
-DXGI/D3D11 interfaces and does not import `j250umd11.dll` directly, replace
+DXGI/D3D11 interfaces and does not import `umd11.dll` directly, replace
 runtime callbacks or use a private draw escape. It selects an enumerated
 hardware adapter, rejects DXGI software adapters, and requests feature levels
 9_3, 9_2, then 9_1. It never requests WARP. With an explicit adapter, the API's

@@ -2,7 +2,7 @@
 """Genuine end-to-end compiler + UMD linkage + KMD + A3xx PM4 test.
 
 No fabricated shader metadata: parses fxc-compiled DXBC shaders, lowers via
-j250_program + j250_sm4_to_tgsi, compiles with the real ARM32 j250compiler.dll
+j250_program + j250_sm4_to_tgsi, compiles with the real ARM32 adreno308_compiler.dll
 under Unicorn, and feeds the resulting j250_ir3_binary into KMD + A3xx PM4.
 """
 import ctypes
@@ -265,7 +265,7 @@ int main(int argc, char **argv) {
     assert(j250_a3xx_build_gmem_draw(&gd, pm4, J250_A3XX_GMEM_WORDS, &written) == J250_A3XX_RASTER_OK);
     assert(written > 100u);
 
-    printf("PASS: real fxc DXBC -> SM4 -> TGSI -> ARM32 j250compiler.dll (VS %zuB/%u grp, PS %zuB/%u grp) -> KMD -> A3xx PM4 + GMEM color+depth (%zu dwords)\n",
+    printf("PASS: real fxc DXBC -> SM4 -> TGSI -> ARM32 adreno308_compiler.dll (VS %zuB/%u grp, PS %zuB/%u grp) -> KMD -> A3xx PM4 + GMEM color+depth (%zu dwords)\n",
            vs_isa_len, vm.instruction_groups, ps_isa_len, fm.instruction_groups, written);
     return 0;
 }
@@ -288,7 +288,7 @@ def compile_tgsi_arm(machine: ArmCompilerMachine, dll_name: str, tgsi_text: byte
 
 
 def main():
-    dll = ROOT / 'build/package/j250compiler.dll'
+    dll = ROOT / 'build/package/adreno308_compiler.dll'
     vs_cso = ROOT / 'build/package/smoke/runtime_smoke_vs.cso'
     ps_cso = ROOT / 'build/package/smoke/runtime_smoke_ps.cso'
     with tempfile.TemporaryDirectory(prefix='j250-real-e2e-') as tmpdir:

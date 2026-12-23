@@ -1,4 +1,4 @@
-LIBRARY j250compiler.dll
+LIBRARY adreno308_compiler.dll
 EXPORTS
     j250_ir3_compile_d3d9
     j250_ir3_compile_tgsi

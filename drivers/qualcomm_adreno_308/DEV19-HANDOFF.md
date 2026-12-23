@@ -44,7 +44,7 @@ The existing A3xx command generator and kernel backend have not been rewritten.
   RGBA8 UNORM/SNORM/UINT/SINT, per-instance stepping, first instance,
   stride-zero repeat, checked offsets, 64-bit byte-range arithmetic, and
   freestanding integer quotient. Decode aligned 4/5-word indirect arguments.
-- `umd11/j250umd11.c`, `private.h`: up to 32 bound VB slots and the existing
+- `umd11/umd11.c`, `private.h`: up to 32 bound VB slots and the existing
   restricted three input registers; per-instance layout elements and
   DrawInstanced/DrawIndexedInstanced. DrawInstancedIndirect and
   DrawIndexedInstancedIndirect accept CPU-backed default indirect-argument

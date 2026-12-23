@@ -71,7 +71,7 @@ int j250_test_compile_sm4(const unsigned *dx,unsigned words,struct j250_ir3_bina
 """
 (b/'sm4.c').write_text(runtime)
 subprocess.run(flags('j250_ir3_runtime.c')+['-c',str(b/'sm4.c'),'-o',str(b/'sm4.obj')],check=True)
-(b/'compiler.def').write_text((root/'src/j250compiler.def').read_text()+'\n    j250_test_compile_sm4\n')
+(b/'compiler.def').write_text((root/'src/adreno308_compiler.def').read_text()+'\n    j250_test_compile_sm4\n')
 r['results']=[x for x in r['results'] if not x['source'].endswith(('os_file.c','j250_ir3_runtime.c'))]
 for n in ['u_bitmask','os_file','sm4','ShaderTGSI','ShaderParse','tgsi_ureg']:
  r['results'].append({'object':str(b/(n+'.obj'))})

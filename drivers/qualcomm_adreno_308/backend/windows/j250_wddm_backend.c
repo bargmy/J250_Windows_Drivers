@@ -61,6 +61,9 @@ struct J250_WDDM_BACKEND {
     ULONG QueueWaitTicks,SwitchTicks;
     ULONG TransferTicks,RestartTicks,DrawTicks;
     struct jp_state profile;
+#ifdef J250_RT_SAMPLE
+    ULONG mismatches,mirrors;
+#endif
     BOOLEAN presented;
     volatile LONG firstKick;
 #endif
@@ -153,6 +156,28 @@ static void jp_publish(J250_WDDM_BACKEND *b)
     for(unsigned i=0;i<6;i++)out->eligibility[i]=p->eligibility[i];
     J250MemoryBarrier();
     out->seq=p->frame.id*2;
+#ifdef J250_RT_SAMPLE
+    /* Sample the passive worker after completion, outside scheduler locks.
+     * Bounded experiment: no writes after the first 1024 presentations. */
+    if(p->scan.id==p->frame.id&&(p->scan.different[0]|p->scan.different[1]))++b->mismatches;
+    if(!(p->frame.id%64)&&p->frame.id<=1024&&KeGetCurrentIrql()==PASSIVE_LEVEL){
+        UNICODE_STRING path,name;
+        RtlInitUnicodeString(&path,L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\qcom_adreno308");
+        RtlInitUnicodeString(&name,L"FrameSample");
+        OBJECT_ATTRIBUTES attr;
+        HANDLE key;
+        InitializeObjectAttributes(&attr,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
+        if(NT_SUCCESS(ZwOpenKey(&key,KEY_SET_VALUE,&attr))){
+            ULONG sample[]={p->frame.id,hz.LowPart,b->mirrors,b->mismatches,p->frame.draws,
+                p->stats[JP_DECODE].total,p->stats[JP_PACE].total,p->stats[JP_COPY].total,
+                p->stats[JP_FLIP].total,p->stats[JP_QUEUE].total,p->stats[JP_DRAW].total,
+                p->stats[JP_UPLOAD].total,p->stats[JP_WAIT_DIRECT].total,p->stats[JP_TILE_TS].total,
+                p->stats[JP_CPU_BLIT].total,p->stats[JP_COMPLETE].total,p->stats[JP_WAIT_COPY].total};
+            (void)ZwSetValueKey(key,&name,0,REG_BINARY,sample,sizeof(sample));
+            ZwClose(key);
+        }
+    }
+#endif
     RtlZeroMemory(p->frame.self,sizeof(p->frame.self));
     b->presented=FALSE;
 }
@@ -471,15 +496,16 @@ static void PaceFlip(J250_WDDM_BACKEND *b)
      * Bound the wait if timing stops advancing during a power transition. */
     /* With the backend's 1 ms timer request this lands inside the window
      * even with a full tick of sleep overshoot. */
+    const ULONG first=720u,end=816u;
     for(unsigned tries=0;tries<16&&line<976u;tries++){
-        if(line>=720u&&line<816u){
+        if(line>=first&&line<end){
             line=regs[0xb0/4];
-            if(line>=720u&&line<816u)break;
+            if(line>=first&&line<end)break;
             if(line>=976u)break;
         }
         /* Aim eight lines inside the safe window. Starting the copy near
          * its leading edge leaves more time for the following frame. */
-        ULONG lines=line<720u?728u-line:1704u-line;
+        ULONG lines=(line<first?first:first+976u)+8u-line;
         ULONG us=lines*17u;
         ULONG elapsed=(ULONG)KeQueryInterruptTime()-start;
         if(elapsed>=350000u)break;
@@ -494,10 +520,21 @@ static void PaceFlip(J250_WDDM_BACKEND *b)
         volatile ULONG *p=(volatile ULONG *)((volatile UCHAR *)d->Handoff+0x1f4);
         p[0]=(initial<<16)|(line&65535u);
         p[1]++;
-        if(line<720u||line>=816u)p[2]++;
+        if(line<first||line>=end)p[2]++;
     }
 #endif
 }
+#endif
+#include "j250_scan_scale.h"
+#ifdef J250_RT_MIRROR
+/* A native portrait-shaped primary on a landscape path has already been
+ * rotated by DWM. Keep half turns on CopyPrimary's rotation path. */
+static BOOLEAN PanelOrder(ULONG rotation)
+{
+    return rotation==D3DKMDT_VPPR_IDENTITY||rotation==D3DKMDT_VPPR_ROTATE90||
+           rotation==D3DKMDT_VPPR_ROTATE270;
+}
+
 #endif
 static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULONG pitch,ULONG flipGpu,BOOLEAN mirrored)
 {
@@ -513,13 +550,18 @@ static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULO
        b->Lease.Core->state!=J250_GPU_READY)return STATUS_DEVICE_NOT_READY;
     if(!d->Visible||!d->ModeActive||d->PathPoweredOff||
        d->AdapterPower!=PowerDeviceD0||d->MonitorPower!=PowerDeviceD0)return STATUS_SUCCESS;
-    if(w==J250_HEIGHT&&h==J250_WIDTH){
+    if(!j250_primary_size(w,h))return STATUS_NOT_SUPPORTED;
+    if(w>h){
         if(d->Rotation==D3DKMDT_VPPR_ROTATE270)rotation=J250_ROTATE_90;
         else if(d->Rotation==D3DKMDT_VPPR_ROTATE90)rotation=J250_ROTATE_270;
         else return STATUS_NOT_SUPPORTED;
-    }else if(w!=J250_WIDTH||h!=J250_HEIGHT)return STATUS_NOT_SUPPORTED;
+    }
     else if(d->Rotation==D3DKMDT_VPPR_ROTATE180)rotation=J250_ROTATE_180;
-    if(!rotation&&d->DirectWrites&&d->BytesPerPixel==4&&d->Snapshot.Pitch==w*4U&&
+    if(w>J250_HEIGHT||h>J250_HEIGHT){
+        if(d->BytesPerPixel!=4||!j250_scan_scale((volatile uint32_t *)d->Framebuffer,
+           d->Snapshot.Pitch,d->FramebufferBytes,pin->Cpu,pitch,(SIZE_T)pin->Count*PAGE_SIZE,w,h,rotation))
+            return STATUS_INVALID_PARAMETER;
+    }else if(!rotation&&d->DirectWrites&&d->BytesPerPixel==4&&d->Snapshot.Pitch==w*4U&&
        d->FramebufferBytes>=h*d->Snapshot.Pitch){
 #ifdef J250_WP81_RENDER
         /* Only the passive worker supplies a validated, pinned GPU source. */
@@ -538,10 +580,14 @@ static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULO
             PaceFlip(b);
 #endif
 #ifdef J250_WP81_TIMING
-            if(d->Timing)b->profile.lines=d->Timing[0xb0/4]<<16;
+            if(!mirrored&&d->Timing)b->profile.lines=d->Timing[0xb0/4]<<16;
 #endif
-            if(!mirrored)
+            if(!mirrored){
+#ifdef J250_RT_MIRROR
+                PaceFlip(b);
+#endif
                 JP_RUN(b->Lease.Core->profile,JP_FLIP,status=GpuStatus(j250_gpu_transfer_raw32(b->Lease.Core,&op,0,0,GPU_WAIT_US)));
+            }
             if(!NT_SUCCESS(status))return status;
 #ifdef J250_WP81_TIMING
             /* Sample only completed, pinned portrait flips. Ignore the panel's
@@ -885,25 +931,24 @@ static NTSTATUS ExecuteCommand(J250_WDDM_BACKEND *b,const struct j250_render_com
     if(fill&&bpp<4U)
         return CpuRows(b,NULL,0,dst,ds->offset+dy*ds->row_pitch+dx*bpp,
                        width*bpp,fill,value,bpp,height,0,ds->row_pitch);
-    /* Issue rectangular raw32 operations for distinct surfaces. Preserve
-     * complete eight-lane Y groups without extending either clip. Limit
+    /* Issue rectangular raw32 operations for distinct surfaces. Limit
      * work per submission for cancellation and the existing timeout. */
     row=0;
     if(bpp==4U&&width<=2047U&&ds->row_pitch<=65535U&&!(ds->row_pitch&3U)&&
        (fill||(src!=dst&&ss->row_pitch<=65535U&&!(ss->row_pitch&3U)))){
-        while(height-row>=8U || (row && row<height)){
+        while(row<height){
             struct j250_gpu_copy op;
-            /* Distinct allocations or a constant clear: replay the last
-             * complete group ending at the clip edge. This avoids up to
-             * seven per-row transfers or a halt/CPU copy/firmware reload. */
-            if(height-row<8U)row=height-8U;
-            ULONG lines=(height-row)&~7U;
+            /* build_job chooses an exact divisor of the row count for
+             * local_y. Small damage strips need neither a GPU reset for
+             * CPU access nor a second dispatch overlapping the last rows. */
+            ULONG lines=height-row;
             ULONG to=ds->offset+(dy+row)*ds->row_pitch+dx*4U;
             ULONG from=fill?0U:ss->offset+(sy+row)*ss->row_pitch+sx*4U;
             /* Bound each dispatch to a native screen's worth of pixels. */
             ULONG maxLines=((J250_WIDTH*J250_HEIGHT)/width)&~7U;
             if(maxLines>960U)maxLines=960U;
             if(lines>maxLines)lines=maxLines;
+            if(lines>32U)lines&=~7U;
             if(b->Stopping)return STATUS_CANCELLED;
             if(!ByteRange(dst,to,(lines-1U)*ds->row_pitch+width*4U)||
                (!fill&&!ByteRange(src,from,(lines-1U)*ss->row_pitch+width*4U)))
@@ -925,10 +970,20 @@ static NTSTATUS ExecuteCommand(J250_WDDM_BACKEND *b,const struct j250_render_com
                !((op.source_gpu|op.source_pitch|op.destination_gpu|op.destination_pitch)&15u)&&
                d->Owned&&d->Started&&!d->SystemDisplay&&d->Framebuffer&&d->Visible&&d->ModeActive&&
                !d->PathPoweredOff&&d->AdapterPower==PowerDeviceD0&&d->MonitorPower==PowerDeviceD0&&
-               d->Rotation==D3DKMDT_VPPR_IDENTITY&&d->DirectWrites&&d->BytesPerPixel==4&&
-               d->Snapshot.Pitch==2160&&d->FramebufferBytes>=960*2160){
+                PanelOrder(d->Rotation)&&d->DirectWrites&&d->BytesPerPixel==4&&
+                d->Snapshot.Pitch==2160&&d->FramebufferBytes>=960*2160){
+                /* The mirror writes the live framebuffer here, before
+                 * CopyPrimary. Pace the actual store, not its completion. */
+                PaceFlip(b);
+                if(b->Stopping)return STATUS_CANCELLED;
+#ifdef J250_WP81_TIMING
+                if(d->Timing)b->profile.lines=d->Timing[0xb0/4]<<16;
+#endif
                 status=GpuStatus(j250_gpu_mirror(b->Lease.Core,&op,d->Snapshot.FramebufferAddress,GPU_WAIT_US));
                 if(NT_SUCCESS(status))*mirror=TRUE;
+#ifdef J250_RT_SAMPLE
+                if(NT_SUCCESS(status))++b->mirrors;
+#endif
             }else
 #endif
             status=GpuStatus(j250_gpu_transfer_raw32(b->Lease.Core,&op,fill,value,GPU_WAIT_US));
@@ -1273,7 +1328,7 @@ static NTSTATUS ExecuteWork(J250_WDDM_BACKEND *b,const J250_KMD_RENDER_WORK *wor
 #endif
             if(c->word[0]==J250_RENDER_COLOR_VERTEX||c->word[0]==J250_RENDER_TEXTURE_VERTEX){
                 ULONG n=1;
-                while(i+n<work->Job->command_count&&c[n].word[0]==c->word[0]&&
+                while(i+n<job->command_count&&c[n].word[0]==c->word[0]&&
                       c[n].word[15]==c->word[15]&&c[n].word[11]==c->word[11]&&c[n].word[14]==c->word[14]&&
                       c[n].word[2]==c->word[2])++n;
                 JP_RUN(&b->profile,JP_LEGACY,status=J250ScheduledDraw(b->Display,Binding(b,c->word[2]),

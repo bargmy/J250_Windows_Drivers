@@ -29,12 +29,12 @@ def main():
     (build/'runtime-crt.def').write_text(definition)
     run([a.lld_link,'/lib','/machine:arm','/def:'+str(build/'runtime-crt.def'),
          '/out:'+str(build/'runtime-crt.lib')],build/'crt-import-link.log')
-    output=build/'j250compiler.dll'
+    output=build/'adreno308_compiler.dll'
     args=[str(a.lld_link),'/dll','/entry:J250CompilerDllMain','/include:_tls_used',
           '/machine:arm','/subsystem:windows,6.03',
           '/osversion:6.03','/opt:ref','/opt:icf','/nodefaultlib','/timestamp:0',
           '/def:'+str(build/'compiler.def'),'/out:'+str(output),
-          '/implib:'+str(build/'j250compiler.lib'),'/map:'+str(build/'j250compiler.map'),
+          '/implib:'+str(build/'adreno308_compiler.lib'),'/map:'+str(build/'adreno308_compiler.map'),
           *[r['object'] for r in report['results']],str(build/'runtime-crt.lib'),
           str(Path('C:/Program Files (x86)/Windows Kits/8.1/Lib/winv6.3/um/arm/')/'kernel32.Lib'),
           str(Path('C:/Program Files (x86)/Windows Kits/8.1/Lib/winv6.3/um/arm/')/'synchronization.lib'),

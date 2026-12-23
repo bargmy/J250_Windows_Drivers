@@ -1,4 +1,4 @@
-; Development build. Experimental 9_1 shell trial. Incomplete.
+; Experimental raster scratch test; still a display-only driver.
 ; J250F experimental GPU-assisted presentation for Windows RT 8.1 ARM32.
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
 [Version]
@@ -6,23 +6,19 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/20/2026,0.2.38.101
-CatalogFile=J250fRender.cat
+DriverVer=12/12/2026,0.2.38.45
+CatalogFile=qcom_adreno308_display-RasterSmoke.cat
 PnpLockdown=1
 
 [DestinationDirs]
 DriverFiles=12
-UserFiles=11
-GpuFirmware=12,J250fGpu
+GpuFirmware=12,qcom_adreno308
 
 [SourceDisksNames]
 1=%DiskName%,,,
 
 [SourceDisksFiles]
-J250fRender.sys=1
-j250umd11_rt101.dll=1
-j250umd.dll=1
-j250compiler.dll=1
+qcom_adreno308_display.sys=1
 a300_pm4.fw=1
 a300_pfp.fw=1
 LICENSE.qcom=1
@@ -36,34 +32,21 @@ NOTICE.txt=1
 %DeviceName%=DisplayInstall,ACPI\HNBD0001
 
 [DisplayInstall.NT]
-CopyFiles=DriverFiles,GpuFirmware,UserFiles
-AddReg=RenderRegistry
+CopyFiles=DriverFiles,GpuFirmware
 FeatureScore=F9
 
 [DisplayInstall.NT.Services]
-AddService=J250fRender,0x00000002,DisplayService
+AddService=qcom_adreno308_display,0x00000002,DisplayService
 
 [DisplayService]
 DisplayName=%ServiceName%
 ServiceType=1
 StartType=3
 ErrorControl=1
-ServiceBinary=%12%\J250fRender.sys
-
-[RenderRegistry]
-; Positions are D3D9, D3D10, D3D11. The D3D11 runtime loads the third
-; element and calls OpenAdapter10_2. OpenAdapter10 explicitly rejects the
-; legacy D3D10 probe; the experimental D3D9 transport is not a full pipeline.
-HKR,,UserModeDriverName,0x00010000,"j250umd.dll","j250umd11_rt101.dll","j250umd11_rt101.dll"
-HKR,,InstalledDisplayDrivers,0x00010000,"j250umd","j250umd11_rt101","j250umd11_rt101"
-
-[UserFiles]
-j250compiler.dll
-j250umd11_rt101.dll
-j250umd.dll
+ServiceBinary=%12%\qcom_adreno308_display.sys
 
 [DriverFiles]
-J250fRender.sys
+qcom_adreno308_display.sys
 
 [GpuFirmware]
 a300_pm4.fw

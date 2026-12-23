@@ -300,6 +300,13 @@ static int build_job(const struct j250_gpu *g,const struct j250_gpu_copy *c,
     while(local<16u && xgroups%(local*2u)==0) local*=2u;
     if(vector&&xgroups==135u)local=15u;
     while(local_y<8u && rows%(local_y*2u)==0) local_y*=2u;
+#ifdef J250_RT_PAIR_ROWS
+    /* Damage strips often have odd extents (e.g. 351x3). A power-of-two
+     * search launches one group per pixel there. Use exact divisors so
+     * no lane can reach padding or the next row. */
+    for(uint32_t x=16u;x>local;--x)if(!(xgroups%x)){local=x;break;}
+    for(uint32_t y=8u;y>local_y;--y)if(!(rows%y)){local_y=y;break;}
+#endif
     s.p=words;s.n=0;s.capacity=capacity;s.full=0;
     protection(&s,0); /* Only this private, validated kernel stream is privileged. */
     idle(&s);

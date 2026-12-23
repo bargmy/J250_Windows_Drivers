@@ -4,7 +4,7 @@
 #include "sm4_texture.h"
 #else
 #define J250_TEST_PRESENT1 1
-#include "j250umd11.c"
+#include "umd11.c"
 #include "programs.h"
 #endif
 #include "../render-kmd/tests/integration_bridge.h"

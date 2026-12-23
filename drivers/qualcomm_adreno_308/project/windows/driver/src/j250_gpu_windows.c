@@ -8,7 +8,7 @@
 #include "j250_smmu.h"
 #include "j250_sha256.h"
 #include "j250_gpu_diagnostics.h"
-#include "J250fGpuHandoff.h"
+#include "adreno308_gpu_handoff.h"
 #if J250_ENABLE_RENDER_BACKEND
 #include "j250_gpu_lease.h"
 #include "j250_wddm_backend.h"
@@ -520,9 +520,9 @@ NTSTATUS J250GpuInitialize(J250_DEVICE *d,const CM_RESOURCE_LIST *resources)
         status=STATUS_DEVICE_CONFIGURATION_ERROR;goto fail;
     }
     J250GpuReport(d,J250_GPU_STAGE_DESCRIPTOR,STATUS_SUCCESS);
-    status=ReadFirmware(L"\\SystemRoot\\System32\\drivers\\J250fGpu\\a300_pm4.fw",9220U,pm4Hash,&g->Pm4Firmware);
+    status=ReadFirmware(L"\\SystemRoot\\System32\\drivers\\qcom_adreno308\\a300_pm4.fw",9220U,pm4Hash,&g->Pm4Firmware);
     g->FirmwareStatus=status;if(!NT_SUCCESS(status))goto fail;
-    status=ReadFirmware(L"\\SystemRoot\\System32\\drivers\\J250fGpu\\a300_pfp.fw",1156U,pfpHash,&g->PfpFirmware);
+    status=ReadFirmware(L"\\SystemRoot\\System32\\drivers\\qcom_adreno308\\a300_pfp.fw",1156U,pfpHash,&g->PfpFirmware);
     g->FirmwareStatus=status;if(!NT_SUCCESS(status))goto fail;
     J250GpuReport(d,J250_GPU_STAGE_FIRMWARE,STATUS_SUCCESS);
     g->Csr=(volatile UCHAR *)Map(J250_GPU_CSR_BASE,J250_GPU_CSR_BYTES);
@@ -1079,6 +1079,8 @@ NTSTATUS J250ScheduledDraw(J250_DEVICE *d,const J250_KMD_ALLOCATION_SNAPSHOT *t,
         if(src==t||src->SubresourceCount!=1||!j250_render_color32(src->Description.format)||
            !(src->Description.bind_flags&J250_RENDER_BIND_SHADER_RESOURCE))return STATUS_INVALID_PARAMETER;
         tex.color_layout=src->Description.format==J250_RENDER_FORMAT_RGBA8?1u:src->Description.format==J250_RENDER_FORMAT_BGRX8?2u:0u;
+        if(vertices[0].word[14]&J250_TEXTURE_RGB_ONLY)
+            tex.color_layout=tex.color_layout==1u?3u:2u;
         tex.address=src->GpuAddress;tex.bytes=src->ByteLength;tex.pitch=src->Subresource[0].row_pitch;
         tex.width=src->Description.width;tex.height=src->Description.height;tex.sampler=vertices[0].word[14]&63U;
     }

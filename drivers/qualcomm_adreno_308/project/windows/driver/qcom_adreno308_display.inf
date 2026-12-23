@@ -6,18 +6,18 @@ Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
 DriverVer=12/12/2026,0.2.38.17
-CatalogFile=J250fDisplay.cat
+CatalogFile=qcom_adreno308_display.cat
 PnpLockdown=1
 
 [DestinationDirs]
 DriverFiles=12
-GpuFirmware=12,J250fGpu
+GpuFirmware=12,qcom_adreno308
 
 [SourceDisksNames]
 1=%DiskName%,,,
 
 [SourceDisksFiles]
-J250fDisplay.sys=1
+qcom_adreno308_display.sys=1
 a300_pm4.fw=1
 a300_pfp.fw=1
 LICENSE.qcom=1
@@ -35,17 +35,17 @@ CopyFiles=DriverFiles,GpuFirmware
 FeatureScore=F9
 
 [DisplayInstall.NT.Services]
-AddService=J250fDisplay,0x00000002,DisplayService
+AddService=qcom_adreno308_display,0x00000002,DisplayService
 
 [DisplayService]
 DisplayName=%ServiceName%
 ServiceType=1
 StartType=3
 ErrorControl=1
-ServiceBinary=%12%\J250fDisplay.sys
+ServiceBinary=%12%\qcom_adreno308_display.sys
 
 [DriverFiles]
-J250fDisplay.sys
+qcom_adreno308_display.sys
 
 [GpuFirmware]
 a300_pm4.fw

@@ -17,7 +17,7 @@ None of the resulting binaries has been loaded into Windows or run on Adreno.
 
 ## D3D11.1 device and runtime integration
 
-`umd11/j250umd11.c`, `j250_ddi11_1.inc`, `j250_device_common.inc`, and
+`umd11/umd11.c`, `j250_ddi11_1.inc`, `j250_device_common.inc`, and
 `j250_dxgi_common.inc` now provide separately typed D3D11.0 and D3D11.1 tables.
 The runtime's table pointers are not cast between incompatible interfaces.
 Version enumeration exposes the final 11.1 interface and the existing 11.0
@@ -110,7 +110,7 @@ sources and the exact scope.
 
 The development INF now puts the D3D11 DLL in the documented third
 `UserModeDriverName` element. Its first element references the legacy
-`j250umd.dll` transport; its second references `j250umd11.dll`, whose old
+`umd9.dll` transport; its second references `umd11.dll`, whose old
 `OpenAdapter10` entry point explicitly rejects that unsupported legacy probe.
 Its working adapter entry point is `OpenAdapter10_2`. This registration correction
 is not a claim of complete D3D9 or D3D10 support.

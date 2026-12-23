@@ -326,7 +326,7 @@ class ArmCompilerMachine:
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--python-path',type=Path)
-    p.add_argument('--dll',type=Path,default=ROOT/'build-arm/j250compiler.dll')
+    p.add_argument('--dll',type=Path,default=ROOT/'build-arm/adreno308_compiler.dll')
     p.add_argument('--cases',nargs='+',default=['passthrough-vs','color-ps','texture-2d-tex','flow-loop-relative','local-constants','flow-nested-loop-relative'])
     p.add_argument('--all',action='store_true',help='Execute every exact D3D9 fixture')
     a=p.parse_args();out=ROOT/'verify-arm';out.mkdir(exist_ok=True);results=[]

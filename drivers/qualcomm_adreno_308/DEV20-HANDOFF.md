@@ -18,7 +18,7 @@ The work below is code, not a claim of hardware verification.
   supported varying lanes. The planner tracks temporary definitions and rejects
   unsupported control flow, nonlinear expressions, reordered sample results,
   saturation, or multiple sampling instructions. No user machine code is
-  forwarded to the kernel. `j250umd11.c` integrates the planner and executes
+  forwarded to the kernel. `umd11.c` integrates the planner and executes
   supported vertex transforms on the CPU before native raster submission.
   This is hybrid GPU rasterization, **not** a general native VS/PS compiler.
 - `umd11/j250_native_clip.h`: homogeneous clipping for triangles with uniform
@@ -78,7 +78,7 @@ subdirectory documentation are historical, not current device test evidence.
 
 ## Remaining code blockers for the actual desktop goal
 
-1. `umd11/j250umd11.c: caps()` still returns zero supported pipeline bits;
+1. `umd11/umd11.c: caps()` still returns zero supported pipeline bits;
    `versions()` exposes the D3D11.0 DDI version only. Implement all required
    downlevel DDI/capability/format contracts, including legacy D3D9 requirements
    and RT-compatible D3D11.1 paths where applicable. Then audit and advertise

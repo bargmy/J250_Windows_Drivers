@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <assert.h>
 #include <stdio.h>
+#define J250_TEST_RGB_ONLY 1
 #include "../j250_compositor.h"
 #include "../j250_native_clip.h"
 typedef uint32_t UINT;
@@ -12,7 +13,7 @@ static void compare(const J250Program *p,const J250CompPlan *plan,const float in
 {
     float rgba[4],uv[2]={0},out[3][4],tex[4];
     assert(j250_comp_vertex(plan,in,cb,rgba,uv));
-    if(plan->textured){sample(NULL,NULL,uv[0],uv[1],0,tex);for(unsigned j=0;j<4;j++)rgba[j]*=tex[j];}
+    if(plan->textured){sample(NULL,NULL,uv[0],uv[1],0,tex);for(unsigned j=0;j<(plan->rgb_only?3u:4u);j++)rgba[j]*=tex[j];}
     assert(j250_execute_full(p,in,cb,out,sample,NULL)==J250_VM_OK);
     for(unsigned j=0;j<4;j++)assert(j250_abs(rgba[j]-out[0][j])<1e-6f);
 }
@@ -34,6 +35,18 @@ int main(void)
         float in[3][4]={{0}};
         for(unsigned r=1;r<3;r++)for(unsigned j=0;j<4;j++)in[r][j]=(float)(randword(&rng)>>24)/255.f;
         compare(&p,&plan,in,NULL);
+    }
+    /* RT Start atlas: sample(v1.xy).rgb * v2.rgb, v2.a. */
+    p.inputs[1]=3;p.inputs[2]=15;
+    p.ins[0].a[1].index=1;
+    p.ins[1].a[0].mask=7;p.ins[1].a[2].index=2;
+    p.ins[2]=(J250Instruction){.op=54,.sources=1,.a={
+        {.type=2,.mask=8},{.type=1,.index=2,.swizzle=255}}};
+    p.count=3;
+    assert(j250_comp_plan(&p,&plan)&&plan.rgb_only);
+    for(unsigned a=0;a<256;a++){
+        float atlas[3][4]={{0},{.4f,.7f,0,0},{.6f,.2f,.9f,a/255.f}};
+        compare(&p,&plan,atlas,NULL);
     }
     /* Plain sample with coordinates v1.xy (not the hardcoded v2 register). */
     uint32_t code[]={0x50,0,0x0300005a,0x106000,0,0x04001858,0x107000,0,0x5555,

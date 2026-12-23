@@ -81,7 +81,7 @@ def build(args, tests=False, shader_model=False):
             exports += ['J250UmdTestShaderObjects', 'J250UmdTestShaderConstants', 'J250UmdTestShaderFailures']
         elif compiler:
             exports += ['J250UmdTestShaderCompile']
-    name = 'j250umd-test' if tests else 'j250umd9'
+    name = 'umd9-test' if tests else 'umd9'
     if shader_enabled:
         name += '-shaders'
     dll, symbols = out/(name+'.dll'), out/(name+'.map')
@@ -136,7 +136,7 @@ def parser():
     p.add_argument('--lld', required=True)
     p.add_argument('--out', type=Path, default=ROOT/'verification/build')
     p.add_argument('--compiler-lib', type=Path,
-                   help='Optional actual j250compiler.dll import library; enables shader DDIs without advertising Draw caps.')
+                   help='Optional actual adreno308_compiler.dll import library; enables shader DDIs without advertising Draw caps.')
     p.add_argument('--test-dll', action='store_true',
                    help='Build the noninstallable callback-test DLL; with --compiler-lib it exercises the real compiler import.')
     return p

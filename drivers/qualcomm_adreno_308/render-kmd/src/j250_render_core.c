@@ -374,7 +374,8 @@ static int command_valid(struct j250_resource_manager *m, struct j250_render_job
     switch (w[0]) {
     case J250_RENDER_TEXTURE_VERTEX:
     case J250_RENDER_COLOR_VERTEX:
-        if((w[15]&0xc00000c0u)||(w[14]&0xc00000c0u)||(w[15]&3u)==3u||
+        if((w[15]&0xc00000c0u)||(w[14]&0xc0000080u)||
+           (w[0]!=J250_RENDER_TEXTURE_VERTEX&&(w[14]&J250_TEXTURE_RGB_ONLY))||(w[15]&3u)==3u||
            (w[15]&12u)==12u||(!(w[15]&32u)&&((w[14]|w[15])>>8)))return J250_RENDER_INVALID;
         if(w[0]==J250_RENDER_TEXTURE_VERTEX){
             if(w[11]==w[2]||((w[14]>>2)&3u)>2u||((w[14]>>4)&3u)>2u||
