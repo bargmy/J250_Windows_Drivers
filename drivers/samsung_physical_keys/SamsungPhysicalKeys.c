@@ -33,10 +33,12 @@ static const UCHAR ReportDescriptor[] = {
     0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x95, 0x08, 0x81, 0x02,
     0x75, 0x08, 0x95, 0x01, 0x81, 0x03,
     0x19, 0x00, 0x29, 0x65, 0x25, 0x65, 0x95, 0x06, 0x81, 0x00, 0xC0,
-    /* System Control: send Power Down and let Windows apply its power policy. */
-    0x05, 0x01, 0x09, 0x80, 0xA1, 0x01, 0x85, POWER_REPORT,
-    0x09, 0x81, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
-    0x95, 0x07, 0x81, 0x03, 0xC0
+    /* Power is a keyboard wake input too: Power Down did not wake RT's
+     * display from monitor-idle. Use an ordinary Home key press instead. */
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, POWER_REPORT,
+    0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x95, 0x08, 0x81, 0x02,
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x03,
+    0x19, 0x00, 0x29, 0x65, 0x25, 0x65, 0x95, 0x06, 0x81, 0x00, 0xC0
 };
 
 static const HID_DESCRIPTOR HidDescriptor = {
@@ -105,8 +107,18 @@ static BOOLEAN ReportKeys(PKEYS_EXT ext, UCHAR id, UCHAR state)
     PUCHAR report = irp->UserBuffer;
     RtlZeroMemory(report, REPORT_SIZE);
     report[0] = id;
-    report[1] = state;
-    CompleteIrp(irp, STATUS_SUCCESS, id == HOME_REPORT ? REPORT_SIZE : 2);
+    if (id == HOME_REPORT || id == POWER_REPORT) {
+        /* Physical Home toggles Start on Left GUI release. Only Power
+         * uses the navigation Home usage for monitor wake. */
+        if (id == HOME_REPORT)
+            report[1] = state ? 0x08 : 0;
+        else
+            report[3] = state ? 0x4A : 0;
+        CompleteIrp(irp, STATUS_SUCCESS, REPORT_SIZE);
+    } else {
+        report[1] = state;
+        CompleteIrp(irp, STATUS_SUCCESS, 2);
+    }
     return TRUE;
 }
 
@@ -128,16 +140,23 @@ static VOID NTAPI PollKeys(PVOID context)
             armed = state == 0;
             continue;
         }
+        UCHAR oldStable = stable;
         if (state == previous)
             stable = state;
         previous = state;
+
+        /* Display idle on RT does not suspend the CPU. Request display
+         * activity once per physical press, even if HID has no pending read.
+         * Never repeat on a held key or on a retried report. */
+        if ((stable & ~oldStable) & (J250F_BUTTON_HOME | J250F_BUTTON_POWER))
+            PoSetSystemState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
 
         UCHAR changed = stable ^ reported;
         UCHAR volume = J250F_BUTTON_UP | J250F_BUTTON_DOWN;
         if ((changed & volume) && ReportKeys(ext, VOLUME_REPORT, stable & volume))
             reported = (reported & ~volume) | (stable & volume);
         if ((changed & J250F_BUTTON_HOME) &&
-            ReportKeys(ext, HOME_REPORT, (stable & J250F_BUTTON_HOME) ? 0x08 : 0))
+            ReportKeys(ext, HOME_REPORT, (stable & J250F_BUTTON_HOME) != 0))
             reported ^= J250F_BUTTON_HOME;
         if ((changed & J250F_BUTTON_POWER) &&
             ReportKeys(ext, POWER_REPORT, (stable & J250F_BUTTON_POWER) != 0))
