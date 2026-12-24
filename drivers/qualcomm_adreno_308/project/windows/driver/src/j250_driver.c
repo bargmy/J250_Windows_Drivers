@@ -13,6 +13,56 @@
 #if J250_ENABLE_RASTER_SMOKE
 DXGKDDI_ESCAPE J250DrawEscape;
 #endif
+#ifdef J250_EA8061S_LOCAL
+#include "j250_panel.h"
+static VOID BrightnessRef(PVOID context) { UNREFERENCED_PARAMETER(context); }
+static NTSTATUS BrightnessLevels(PVOID context,ULONG size,PUCHAR count,PUCHAR levels)
+{
+    if(!context||!count)return STATUS_INVALID_PARAMETER;
+    *count=23;
+    if(size<23||!levels)return STATUS_BUFFER_TOO_SMALL;
+    levels[0]=levels[1]=65;
+    for(unsigned i=0;i<=20;i++)levels[i+2]=(UCHAR)(5*i);
+    return STATUS_SUCCESS;
+}
+static NTSTATUS BrightnessGet(PVOID context,PUCHAR value)
+{
+    if(!context||!value)return STATUS_INVALID_PARAMETER;
+    *value=(UCHAR)((J250_DEVICE *)context)->Brightness;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS BrightnessSet(PVOID context,UCHAR value)
+{
+    J250_DEVICE *d=context;
+    if(!d||value>100)return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&d->PresentMutex);
+    NTSTATUS status=STATUS_DEVICE_NOT_READY;
+    if(d->Started&&d->PanelDsi&&!d->PanelFault&&!d->SystemDisplay){
+        BOOLEAN asleep=d->AdapterPower!=PowerDeviceD0||d->MonitorPower!=PowerDeviceD0;
+        status=asleep?STATUS_SUCCESS:PanelApply(d,value);
+        if(NT_SUCCESS(status)){
+            InterlockedExchange(&d->Brightness,value);
+            d->PanelPending=asleep;
+        }
+    }
+    ExReleaseFastMutex(&d->PresentMutex);
+    return status;
+}
+static NTSTATUS BrightnessQuery(PVOID context,PQUERY_INTERFACE q)
+{
+    static const GUID id={0xfde5bba4,0xb3f9,0x46fb,{0xbd,0xaa,0x07,0x28,0xce,0x31,0x00,0xb4}};
+    if(!context||!q||!q->InterfaceType||!q->Interface)return STATUS_INVALID_PARAMETER;
+    if(!((J250_DEVICE *)context)->PanelDsi||q->Version!=DXGK_BRIGHTNESS_INTERFACE_VERSION_1||
+       !IsEqualGUID(q->InterfaceType,&id))return STATUS_NOT_SUPPORTED;
+    PDXGK_BRIGHTNESS_INTERFACE i=(PDXGK_BRIGHTNESS_INTERFACE)q->Interface;
+    if(q->Size<sizeof(*i))return STATUS_BUFFER_TOO_SMALL;
+    i->Size=sizeof(*i);i->Version=q->Version;i->Context=context;
+    i->InterfaceReference=BrightnessRef;i->InterfaceDereference=BrightnessRef;
+    i->GetPossibleBrightness=BrightnessLevels;
+    i->GetBrightness=BrightnessGet;i->SetBrightness=BrightnessSet;
+    return STATUS_SUCCESS;
+}
+#endif
 NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING registry)
 {
 #if J250_ENABLE_RENDER_BACKEND
@@ -37,6 +87,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING registry)
     init.DxgkDdiInterruptRoutine = J250InterruptRoutine;
     init.DxgkDdiDpcRoutine = J250DpcRoutine;
     init.DxgkDdiQueryChildRelations = J250QueryChildRelations;
+#ifdef J250_EA8061S_LOCAL
+    init.DxgkDdiQueryInterface=BrightnessQuery;
+#endif
     init.DxgkDdiQueryChildStatus = J250QueryChildStatus;
     init.DxgkDdiQueryDeviceDescriptor = J250QueryDeviceDescriptor;
     init.DxgkDdiSetPowerState = J250SetPowerState;
@@ -89,6 +142,7 @@ NTSTATUS J250AddDevice(PDEVICE_OBJECT pdo, PVOID *context)
     if (!d) return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(d, sizeof(*d));
     d->Pdo = pdo;
+    d->Brightness=65;
     d->AdapterPower = d->MonitorPower = PowerDeviceD0;
     d->Rotation = D3DKMDT_VPPR_IDENTITY;
     d->SourceWidth = J250_WIDTH;
@@ -205,6 +259,10 @@ NTSTATUS J250OwnershipCommand(J250_DEVICE *d, ULONG command)
 
 VOID J250Unmap(J250_DEVICE *d)
 {
+    if(d->PanelDsi){
+        MmUnmapIoSpace((PVOID)d->PanelDsi,0x200);
+        d->PanelDsi=NULL;
+    }
     if(d->PanelIrq){
         volatile ULONG *mapped=d->PanelIrq;
         /* Stop has already masked INTF1 under interrupt exclusion. */
@@ -387,6 +445,10 @@ PVOID context, PDXGK_START_INFO start,
     d->SyncChanges=0;d->SyncResult=0;
     d->PanelIrq=J250Map(0x01A01010U,12);
     if(!d->PanelIrq){status=STATUS_INSUFFICIENT_RESOURCES;goto fail;}
+#ifdef J250_EA8061S_LOCAL
+    if(J250HasResource(information.TranslatedResourceList,0x01A94000,0x200))
+        d->PanelDsi=J250Map(0x01A94000,0x200);
+#endif
     d->Post.TargetId = 0;
     d->Post.AcpiId = 0; /* Matches QueryChildRelations' internal panel UID. */
     d->AdapterPower = d->MonitorPower = PowerDeviceD0;
@@ -617,6 +679,10 @@ NTSTATUS J250SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE power, P
         else d->MonitorPower=power;
         BOOLEAN awake=d->MonitorPower==PowerDeviceD0&&d->AdapterPower==PowerDeviceD0;
         status=J250SwitchVsync(d,awake&&d->VsyncRequested,FALSE);
+#ifdef J250_EA8061S_LOCAL
+        if(awake&&d->PanelPending&&NT_SUCCESS(PanelApply(d,(UCHAR)d->Brightness)))
+            d->PanelPending=FALSE;
+#endif
         if(NT_SUCCESS(status))status=J250WddmRefresh(d,!awake);
         J250Report(d,J250_STAGE_POWER,status);
         ExReleaseFastMutex(&d->PresentMutex);

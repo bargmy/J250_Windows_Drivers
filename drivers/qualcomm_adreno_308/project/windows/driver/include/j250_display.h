@@ -27,6 +27,9 @@ static __forceinline VOID J250MemoryBarrier(VOID)
 
 typedef struct J250_DEVICE {
     PDEVICE_OBJECT Pdo;
+    volatile LONG Brightness;
+    volatile ULONG *PanelDsi;
+    BOOLEAN PanelFault,PanelPending;
     const volatile ULONG *Timing;
     ULONG ScanQueries;
     volatile ULONG *PanelIrq;

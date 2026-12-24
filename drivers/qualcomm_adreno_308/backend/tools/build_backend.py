@@ -63,6 +63,10 @@ def build(args, models=False):
         flags+=['-ffile-prefix-map='+str(ROOT.parent)+'=.','-DJ250_ENABLE_RASTER_SMOKE=1']
         if args.wp81_render:
             flags.append('-DJ250_WP81_RENDER=1')
+            if getattr(args,'panel_table',None):
+                if args.panel_table.name!='panel-local.h' or not args.panel_table.is_file():
+                    raise ValueError('Generate panel-local.h using panel_table.py first')
+                flags+=['-DJ250_EA8061S_LOCAL=1','-I'+str(args.panel_table.resolve().parent)]
             if getattr(args,'rt_pair_rows',False):
                 flags.append('-DJ250_RT_PAIR_ROWS=1')
             if getattr(args,'rt_wc',False):
@@ -183,6 +187,7 @@ def parser():
     p.add_argument('--lld', required=True)
     p.add_argument('--reference', type=Path)
     p.add_argument('--wp81-render',action='store_true')
+    p.add_argument('--panel-table',type=Path)
     p.add_argument('--rt-stream',action='store_true')
     p.add_argument('--rt-pair-rows',action='store_true')
     p.add_argument('--rt-wc',action='store_true')
