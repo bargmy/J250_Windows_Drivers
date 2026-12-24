@@ -36,16 +36,41 @@ static NTSTATUS BrightnessSet(PVOID context,UCHAR value)
     J250_DEVICE *d=context;
     if(!d||value>100)return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&d->PresentMutex);
+    ULONG sample[22]={value,d->Started,d->Owned,d->PanelFault,d->SystemDisplay};
+    if(d->PanelDsi&&d->Started&&!d->SystemDisplay&&d->AdapterPower==PowerDeviceD0){
+        volatile ULONG *r=d->PanelDsi;
+        sample[5]=r[0];sample[6]=r[1];sample[7]=r[2];sample[8]=r[11];
+        sample[9]=r[0x15c/4];sample[10]=r[0x110/4];
+        sample[12]=r[3];sample[13]=r[0x68/4];sample[14]=r[0xc0/4];
+        sample[15]=r[0xb4/4];sample[16]=r[0x120/4];sample[17]=r[0x10c/4];
+    }
     NTSTATUS status=STATUS_DEVICE_NOT_READY;
     if(d->Started&&d->PanelDsi&&!d->PanelFault&&!d->SystemDisplay){
         BOOLEAN asleep=d->AdapterPower!=PowerDeviceD0||d->MonitorPower!=PowerDeviceD0;
         status=asleep?STATUS_SUCCESS:PanelApply(d,value);
+        if(!asleep){
+            sample[18]=d->PanelDsi[0x110/4];sample[19]=d->PanelDsi[3];
+            sample[20]=d->PanelDsi[2];sample[21]=d->PanelFault;
+        }
         if(NT_SUCCESS(status)){
             InterlockedExchange(&d->Brightness,value);
             d->PanelPending=asleep;
         }
     }
     ExReleaseFastMutex(&d->PresentMutex);
+    sample[11]=(ULONG)status;
+    if(KeGetCurrentIrql()==PASSIVE_LEVEL){
+        OBJECT_ATTRIBUTES attr;
+        HANDLE key;
+        UNICODE_STRING name,path;
+        RtlInitUnicodeString(&name,L"PanelTrace");
+        RtlInitUnicodeString(&path,L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\qcom_adreno308");
+        InitializeObjectAttributes(&attr,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
+        if(NT_SUCCESS(ZwOpenKey(&key,KEY_SET_VALUE,&attr))){
+            (void)ZwSetValueKey(key,&name,0,REG_BINARY,sample,sizeof(sample));
+            ZwClose(key);
+        }
+    }
     return status;
 }
 static NTSTATUS BrightnessQuery(PVOID context,PQUERY_INTERFACE q)
