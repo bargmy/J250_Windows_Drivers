@@ -13,6 +13,51 @@
 #if J250_ENABLE_RASTER_SMOKE
 DXGKDDI_ESCAPE J250DrawEscape;
 #endif
+#if J250_ENABLE_RENDER_BACKEND && defined(J250_WP81_RENDER)
+static VOID BrightnessRef(PVOID context) { UNREFERENCED_PARAMETER(context); }
+static NTSTATUS BrightnessLevels(PVOID context,ULONG size,PUCHAR count,PUCHAR levels)
+{
+    if(!context||!count)return STATUS_INVALID_PARAMETER;
+    *count=23;
+    if(size<23||!levels)return STATUS_BUFFER_TOO_SMALL;
+    levels[0]=levels[1]=100;
+    for(unsigned i=0;i<=20;i++)levels[i+2]=(UCHAR)(5*i);
+    return STATUS_SUCCESS;
+}
+static NTSTATUS BrightnessGet(PVOID context,PUCHAR value)
+{
+    if(!context||!value)return STATUS_INVALID_PARAMETER;
+    *value=(UCHAR)((J250_DEVICE *)context)->Brightness;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS BrightnessSet(PVOID context,UCHAR value)
+{
+    J250_DEVICE *d=context;
+    if(!d||value>100)return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&d->PresentMutex);
+    InterlockedExchange(&d->Brightness,value);
+    /* A busy or sleeping display applies the level on the next present. */
+    if(d->Started&&d->RenderOnline&&!d->SystemDisplay&&d->Visible&&
+       d->AdapterPower==PowerDeviceD0&&d->MonitorPower==PowerDeviceD0)
+        (void)J250WddmRefresh(d,FALSE);
+    ExReleaseFastMutex(&d->PresentMutex);
+    return STATUS_SUCCESS;
+}
+static NTSTATUS BrightnessQuery(PVOID context,PQUERY_INTERFACE q)
+{
+    static const GUID id={0xfde5bba4,0xb3f9,0x46fb,{0xbd,0xaa,0x07,0x28,0xce,0x31,0x00,0xb4}};
+    if(!context||!q||!q->InterfaceType||!q->Interface)return STATUS_INVALID_PARAMETER;
+    if(q->Version!=DXGK_BRIGHTNESS_INTERFACE_VERSION_1||
+       !IsEqualGUID(q->InterfaceType,&id))return STATUS_NOT_SUPPORTED;
+    PDXGK_BRIGHTNESS_INTERFACE i=(PDXGK_BRIGHTNESS_INTERFACE)q->Interface;
+    if(q->Size<sizeof(*i))return STATUS_BUFFER_TOO_SMALL;
+    i->Size=sizeof(*i);i->Version=q->Version;i->Context=context;
+    i->InterfaceReference=BrightnessRef;i->InterfaceDereference=BrightnessRef;
+    i->GetPossibleBrightness=BrightnessLevels;
+    i->GetBrightness=BrightnessGet;i->SetBrightness=BrightnessSet;
+    return STATUS_SUCCESS;
+}
+#endif
 NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING registry)
 {
 #if J250_ENABLE_RENDER_BACKEND
@@ -37,6 +82,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING registry)
     init.DxgkDdiInterruptRoutine = J250InterruptRoutine;
     init.DxgkDdiDpcRoutine = J250DpcRoutine;
     init.DxgkDdiQueryChildRelations = J250QueryChildRelations;
+#if J250_ENABLE_RENDER_BACKEND && defined(J250_WP81_RENDER)
+    init.DxgkDdiQueryInterface=BrightnessQuery;
+#endif
     init.DxgkDdiQueryChildStatus = J250QueryChildStatus;
     init.DxgkDdiQueryDeviceDescriptor = J250QueryDeviceDescriptor;
     init.DxgkDdiSetPowerState = J250SetPowerState;
@@ -89,6 +137,7 @@ NTSTATUS J250AddDevice(PDEVICE_OBJECT pdo, PVOID *context)
     if (!d) return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(d, sizeof(*d));
     d->Pdo = pdo;
+    d->Brightness=100;
     d->AdapterPower = d->MonitorPower = PowerDeviceD0;
     d->Rotation = D3DKMDT_VPPR_IDENTITY;
     d->SourceWidth = J250_WIDTH;

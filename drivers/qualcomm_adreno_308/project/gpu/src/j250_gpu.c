@@ -257,7 +257,9 @@ static int build_job(const struct j250_gpu *g,const struct j250_gpu_copy *c,
        overlaps(c->source_gpu,source_span,c->destination_gpu,destination_span))) return J250_GPU_INVALID;
     /* Each lane moves four complete pixels; bounds above remain in bytes.
      * Only use exact groups and preserve the scalar alpha-OR path. */
-    int vector=!alpha_or&&c->destination_bpp==4u&&(!(c->width&63u)||c->width==540u)&&
+    /* A nonzero copy color is reserved for the private scanout entry point. */
+    int dim=!fill&&!panel&&color!=0;
+    int vector=!dim&&!alpha_or&&c->destination_bpp==4u&&(!(c->width&63u)||c->width==540u)&&
         !((c->destination_gpu|c->destination_pitch)&15u)&&
         (fill==1||(!fill&&!((c->source_gpu|c->source_pitch)&15u)));
     uint32_t rows=c->height;
@@ -283,8 +285,10 @@ static int build_job(const struct j250_gpu *g,const struct j250_gpu_copy *c,
         shader=j250_shader_fill128;shader_words=COUNT(j250_shader_fill128);shader_offset=2560;
     }else if(vector){
         shader=j250_shader_raw128;shader_words=COUNT(j250_shader_raw128);shader_offset=1536;
+    }else if(dim){
+        shader=j250_shader_dim32;shader_words=COUNT(j250_shader_dim32);shader_offset=192;
     }else if(fill==2) {
-        shader=j250_shader_triangle32;shader_words=COUNT(j250_shader_triangle32);shader_offset=512;
+        shader=j250_shader_triangle32;shader_words=COUNT(j250_shader_triangle32);shader_offset=640;
     } else if(fill) {
         if(c->destination_bpp==3) {shader=j250_shader_fill24;shader_words=COUNT(j250_shader_fill24);shader_offset=3072;}
         else {shader=j250_shader_fill32;shader_words=COUNT(j250_shader_fill32);shader_offset=2048;}
@@ -1055,7 +1059,10 @@ int j250_gpu_start(struct j250_gpu *g,const struct j250_gpu_ops *ops,
     g->fixed_programs=0;
     for(i=0;i<J250_GPU_SHADER_BYTES/4u;i++)g->config.shader_cpu[i]=0;
     copy_program(g->config.shader_cpu,j250_shader_copy32,COUNT(j250_shader_copy32));
-    copy_program(g->config.shader_cpu+128,j250_shader_triangle32,COUNT(j250_shader_triangle32));
+    _Static_assert(sizeof(j250_shader_copy32)<=192 && 192+sizeof(j250_shader_dim32)<=640 &&
+                   640+sizeof(j250_shader_triangle32)<=1024,"scanout shader layout");
+    copy_program(g->config.shader_cpu+48,j250_shader_dim32,COUNT(j250_shader_dim32));
+    copy_program(g->config.shader_cpu+160,j250_shader_triangle32,COUNT(j250_shader_triangle32));
     copy_program(g->config.shader_cpu+256,j250_shader_copy24,COUNT(j250_shader_copy24));
     copy_program(g->config.shader_cpu+384,j250_shader_raw128,COUNT(j250_shader_raw128));
     copy_program(g->config.shader_cpu+512,j250_shader_fill32,COUNT(j250_shader_fill32));
@@ -1127,7 +1134,16 @@ int j250_gpu_build_raw32(const struct j250_gpu *g,const struct j250_gpu_copy *c,
         if(written)*written=0;
         return J250_GPU_INVALID;
     }
-    return build_job(g,c,(int)fill,color,0u,words,capacity,written,0);
+    return build_job(g,c,(int)fill,fill?color:0,0u,words,capacity,written,0);
+}
+int j250_gpu_dim(struct j250_gpu *g,const struct j250_gpu_copy *c,uint32_t gain,uint32_t timeout_us)
+{
+    uint32_t words[MAX_COMMAND_DWORDS];size_t n;int result;
+    if(!g||!c||c->destination_bpp!=4||!gain||gain>=256||!good_time(timeout_us))return J250_GPU_INVALID;
+    if(g->state!=J250_GPU_READY||g->submitted||g->dma_quiesced)return J250_GPU_NOT_READY;
+    result=build_job(g,c,0,gain,0,words,COUNT(words),&n,0);
+    if(result)return result;
+    return submit(g,words,n,timeout_us);
 }
 #ifdef J250_RT_MIRROR
 int j250_gpu_mirror(struct j250_gpu *g,const struct j250_gpu_copy *c,uint32_t panel,uint32_t timeout_us)

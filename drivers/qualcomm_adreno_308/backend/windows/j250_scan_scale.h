@@ -2,8 +2,8 @@
 #pragma once
 /* Scale a pinned, completed primary to the fixed portrait panel. Use
  * pixel centres and sequential panel writes, including for quarter turns. */
-static inline int j250_scan_scale(volatile uint32_t *panel,uint32_t panelPitch,size_t panelBytes,
-    const uint32_t *src,uint32_t pitch,size_t bytes,uint32_t w,uint32_t h,unsigned rotation)
+static inline int j250_scan_gain(volatile uint32_t *panel,uint32_t panelPitch,size_t panelBytes,
+    const uint32_t *src,uint32_t pitch,size_t bytes,uint32_t w,uint32_t h,unsigned rotation,unsigned gain)
 {
     if(!panel||!src||!j250_primary_size(w,h)||rotation>3||((w>h)!=(rotation&1u))||
        ((panelPitch|pitch)&3u)||pitch<w*4u||panelPitch<2160u||
@@ -18,8 +18,15 @@ static inline int j250_scan_scale(volatile uint32_t *panel,uint32_t panelPitch,s
             unsigned u=((2*x+1)*cols)/1080u;
             unsigned index=(rotation&1u)?(rotation==1?h-1-u:u)*stride:
                                          (rotation==0?u:w-1-u);
-            out[x]=row[index];
+            uint32_t p=row[index];
+            out[x]=gain==256?p:((((p&0xff00ffu)*gain)>>8)&0xff00ffu)|
+                                ((((p>>8)&255u)*gain)&0xff00u);
         }
     }
     return 1;
+}
+static inline int j250_scan_scale(volatile uint32_t *panel,uint32_t panelPitch,size_t panelBytes,
+    const uint32_t *src,uint32_t pitch,size_t bytes,uint32_t w,uint32_t h,unsigned rotation)
+{
+    return j250_scan_gain(panel,panelPitch,panelBytes,src,pitch,bytes,w,h,rotation,256);
 }

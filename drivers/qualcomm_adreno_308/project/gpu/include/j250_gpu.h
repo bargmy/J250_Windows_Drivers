@@ -181,6 +181,7 @@ int j250_gpu_build_fill(const struct j250_gpu *, const struct j250_gpu_fill *,
 /* Exact u32 copy/fill for typed VidMm resource operations; preserves alpha. */
 int j250_gpu_build_raw32(const struct j250_gpu *,const struct j250_gpu_copy *,
     uint32_t fill,uint32_t color,uint32_t *,size_t,size_t *);
+int j250_gpu_dim(struct j250_gpu *,const struct j250_gpu_copy *,uint32_t gain,uint32_t timeout_us);
 int j250_gpu_transfer_raw32(struct j250_gpu *,const struct j250_gpu_copy *,
     uint32_t fill,uint32_t color,uint32_t timeout_us);
 #ifdef J250_RT_MIRROR

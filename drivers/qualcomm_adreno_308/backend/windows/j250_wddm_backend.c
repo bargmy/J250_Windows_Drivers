@@ -542,6 +542,11 @@ static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULO
     J250_PAGE_PIN *pin=FindPin(b,token,0);
     J250_RECT rect={0,0,(LONG)w,(LONG)h};
     ULONG rotation=J250_ROTATE_0;
+    ULONG gain=256;
+#ifdef J250_WP81_RENDER
+    /* Leave a readable floor at Windows 0%; display-off is separate. */
+    gain=32u+(224u*(ULONG)d->Brightness+50u)/100u;
+#endif
     if(!pin||!pin->Cpu||!pin->Mdl||!w||!h||pitch<w*4U||
        (ULONGLONG)pitch*h>(ULONGLONG)pin->Count*PAGE_SIZE)
         return STATUS_INVALID_PARAMETER;
@@ -557,9 +562,10 @@ static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULO
         else return STATUS_NOT_SUPPORTED;
     }
     else if(d->Rotation==D3DKMDT_VPPR_ROTATE180)rotation=J250_ROTATE_180;
-    if(w>J250_HEIGHT||h>J250_HEIGHT){
-        if(d->BytesPerPixel!=4||!j250_scan_scale((volatile uint32_t *)d->Framebuffer,
-           d->Snapshot.Pitch,d->FramebufferBytes,pin->Cpu,pitch,(SIZE_T)pin->Count*PAGE_SIZE,w,h,rotation))
+    if(w>J250_HEIGHT||h>J250_HEIGHT||
+       (gain<256&&d->BytesPerPixel==4&&(!flipGpu||rotation||!d->DirectWrites||d->Snapshot.Pitch!=w*4U))){
+        if(d->BytesPerPixel!=4||!j250_scan_gain((volatile uint32_t *)d->Framebuffer,
+           d->Snapshot.Pitch,d->FramebufferBytes,pin->Cpu,pitch,(SIZE_T)pin->Count*PAGE_SIZE,w,h,rotation,gain))
             return STATUS_INVALID_PARAMETER;
     }else if(!rotation&&d->DirectWrites&&d->BytesPerPixel==4&&d->Snapshot.Pitch==w*4U&&
        d->FramebufferBytes>=h*d->Snapshot.Pitch){
@@ -586,7 +592,9 @@ static NTSTATUS CopyPrimary(J250_WDDM_BACKEND *b,ULONG token,ULONG w,ULONG h,ULO
 #ifdef J250_RT_MIRROR
                 PaceFlip(b);
 #endif
-                JP_RUN(b->Lease.Core->profile,JP_FLIP,status=GpuStatus(j250_gpu_transfer_raw32(b->Lease.Core,&op,0,0,GPU_WAIT_US)));
+                JP_RUN(b->Lease.Core->profile,JP_FLIP,status=GpuStatus(gain<256?
+                    j250_gpu_dim(b->Lease.Core,&op,gain,GPU_WAIT_US):
+                    j250_gpu_transfer_raw32(b->Lease.Core,&op,0,0,GPU_WAIT_US)));
             }
             if(!NT_SUCCESS(status))return status;
 #ifdef J250_WP81_TIMING
@@ -962,7 +970,7 @@ static NTSTATUS ExecuteCommand(J250_WDDM_BACKEND *b,const struct j250_render_com
             /* Only one validated full live-primary copy, while holding the
              * display backend lock. The fixed panel is never a user operand. */
             J250_DEVICE *d=b->Display;
-            if(mirror&&!fill&&dst->CoreHandle==b->PrimaryToken&&dst->WriteAccess&&
+            if(mirror&&d->Brightness==100&&!fill&&dst->CoreHandle==b->PrimaryToken&&dst->WriteAccess&&
                dst->WriteCombined&&dst->SubresourceCount==1&&!to&&
                width==540&&lines==960&&height==960&&b->PrimaryWidth==width&&b->PrimaryHeight==height&&
                ds->width==width&&ds->height==height&&ds->row_pitch==b->PrimaryPitch&&
