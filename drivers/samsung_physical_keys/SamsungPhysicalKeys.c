@@ -33,12 +33,11 @@ static const UCHAR ReportDescriptor[] = {
     0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x95, 0x08, 0x81, 0x02,
     0x75, 0x08, 0x95, 0x01, 0x81, 0x03,
     0x19, 0x00, 0x29, 0x65, 0x25, 0x65, 0x95, 0x06, 0x81, 0x00, 0xC0,
-    /* Power is a keyboard wake input too: Power Down did not wake RT's
-     * display from monitor-idle. Use an ordinary Home key press instead. */
-    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, POWER_REPORT,
-    0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x95, 0x08, 0x81, 0x02,
-    0x75, 0x08, 0x95, 0x01, 0x81, 0x03,
-    0x19, 0x00, 0x29, 0x65, 0x25, 0x65, 0x95, 0x06, 0x81, 0x00, 0xC0
+    /* Generic Desktop / System Control: System Wake Up, one bit.
+     * Reset the logical maximum and field size inherited from Keyboard. */
+    0x05, 0x01, 0x09, 0x80, 0xA1, 0x01, 0x85, POWER_REPORT,
+    0x09, 0x83, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01,
+    0x81, 0x02, 0x95, 0x07, 0x81, 0x03, 0xC0
 };
 
 static const HID_DESCRIPTOR HidDescriptor = {
@@ -107,13 +106,8 @@ static BOOLEAN ReportKeys(PKEYS_EXT ext, UCHAR id, UCHAR state)
     PUCHAR report = irp->UserBuffer;
     RtlZeroMemory(report, REPORT_SIZE);
     report[0] = id;
-    if (id == HOME_REPORT || id == POWER_REPORT) {
-        /* Physical Home toggles Start on Left GUI release. Only Power
-         * uses the navigation Home usage for monitor wake. */
-        if (id == HOME_REPORT)
-            report[1] = state ? 0x08 : 0;
-        else
-            report[3] = state ? 0x4A : 0;
+    if (id == HOME_REPORT) {
+        report[1] = state ? 0x08 : 0; /* Left GUI */
         CompleteIrp(irp, STATUS_SUCCESS, REPORT_SIZE);
     } else {
         report[1] = state;
@@ -128,7 +122,7 @@ static VOID NTAPI PollKeys(PVOID context)
     LARGE_INTEGER delay;
     delay.QuadPart = -100000LL;
     UCHAR previous = 0, stable = 0, reported = 0;
-    BOOLEAN armed = FALSE;
+    BOOLEAN armed = FALSE, wakePending = FALSE;
     while (KeWaitForSingleObject(&ext->StopEvent, Executive, KernelMode,
                                  FALSE, &delay) == STATUS_TIMEOUT) {
         ULONG word = *ext->Mailbox;
@@ -148,8 +142,22 @@ static VOID NTAPI PollKeys(PVOID context)
         /* Display idle on RT does not suspend the CPU. Request display
          * activity once per physical press, even if HID has no pending read.
          * Never repeat on a held key or on a retried report. */
-        if ((stable & ~oldStable) & (J250F_BUTTON_HOME | J250F_BUTTON_POWER))
+        UCHAR pressed = stable & ~oldStable;
+        if (pressed & (J250F_BUTTON_HOME | J250F_BUTTON_POWER))
             PoSetSystemState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        if (pressed & J250F_BUTTON_POWER)
+            wakePending = TRUE;
+
+        /* Preserve a short Power tap across a gap in HID reads. Deliver
+         * the down report first, then release on a subsequent read. */
+        if (reported & J250F_BUTTON_POWER) {
+            if ((wakePending || !(stable & J250F_BUTTON_POWER)) &&
+                ReportKeys(ext, POWER_REPORT, 0))
+                reported &= ~J250F_BUTTON_POWER;
+        } else if (wakePending && ReportKeys(ext, POWER_REPORT, 1)) {
+            reported |= J250F_BUTTON_POWER;
+            wakePending = FALSE;
+        }
 
         UCHAR changed = stable ^ reported;
         UCHAR volume = J250F_BUTTON_UP | J250F_BUTTON_DOWN;
@@ -158,9 +166,6 @@ static VOID NTAPI PollKeys(PVOID context)
         if ((changed & J250F_BUTTON_HOME) &&
             ReportKeys(ext, HOME_REPORT, (stable & J250F_BUTTON_HOME) != 0))
             reported ^= J250F_BUTTON_HOME;
-        if ((changed & J250F_BUTTON_POWER) &&
-            ReportKeys(ext, POWER_REPORT, (stable & J250F_BUTTON_POWER) != 0))
-            reported ^= J250F_BUTTON_POWER;
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
