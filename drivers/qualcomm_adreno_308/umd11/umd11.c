@@ -1981,7 +1981,12 @@ static void softwareDraw(Device *d,Texture *t,Texture *input,J250TriangleStream 
             for(UINT j=0;j<16;j++)if(locked[j]==tx){*slot=bindings.textures[j];break;}
             if(slot->pixels)continue;
             hr=lockTexture(d,tx,D3D10_DDI_CPU_ACCESS_READ,0,&texmap);
-            if(FAILED(hr)){fail(d,hr);goto unlockInputs;}
+            if(FAILED(hr)){
+                j2log("mapSRV",(tx->width<<16)|tx->height,(tx->format<<16)|s,tx->allocation);
+                j2log("mapDraw",(t->width<<16)|t->height,d->ps->program.resource_mask,
+                      (d->vs->ir3Ready<<17)|(d->ps->ir3Ready<<16)|d->ps->program.count);
+                fail(d,hr);goto unlockInputs;
+            }
             locked[s]=tx;
             *slot=(J250SwTexture){texmap.pData,tx->width,tx->height,texmap.RowPitch,colorLayout(tx->format),0,tx->volumeDepth};
         }
@@ -2188,6 +2193,20 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
     if(d->ps&&d->ps->compilePending)compileShader(d,d->ps);
     BOOL useIr3=scheduled&&d->vs->ir3Ready&&d->ps->ir3Ready&&(!d->blend||!j250_dual_source(&d->blend->state));
 #ifdef J250_RT_TRIAL
+    /* HTML glyph atlases may be secondary SRVs. Do not force DWM's
+     * GPU-only composition surfaces through a CPU read lock. */
+    if(!d->strictHardware&&d->htmlGlyphMasks){
+        BOOL mask=t->format==DXGI_FORMAT_A8_UNORM;
+        if(input){
+            mask|=input->format==DXGI_FORMAT_A8_UNORM||input->format==DXGI_FORMAT_R8_UNORM;
+            for(UINT slot=0;slot<16&&!mask;slot++){
+                if(!(d->ps->program.resource_mask&(1u<<slot))||!d->inputs[slot])continue;
+                Texture *tx=d->inputs[slot]->resource;
+                if(tx&&(tx->format==DXGI_FORMAT_A8_UNORM||tx->format==DXGI_FORMAT_R8_UNORM))mask=TRUE;
+            }
+        }
+        if(mask){useIr3=FALSE;software=TRUE;}
+    }
     if(input&&input->levels==1){
         /* DWM uses small alpha textures for captions and window icons.
          * Their eligibility depends on the shader, not texture size. */
@@ -3110,6 +3129,9 @@ static HRESULT APIENTRY createDevice(D3D10DDI_HADAPTER h,D3D10DDIARG_CREATEDEVIC
 #endif
     {
         WCHAR strictVal[8]={0};
+#ifdef J250_RT_TRIAL
+        d->htmlGlyphMasks=GetModuleHandleW(L"WWAHost.exe")!=NULL;
+#endif
         if(GetEnvironmentVariableW(L"J250_STRICT_HARDWARE",strictVal,8)&&strictVal[0]==L'1')
             d->strictHardware=1u;
     }

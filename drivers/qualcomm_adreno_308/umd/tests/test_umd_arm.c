@@ -473,7 +473,7 @@ UINT J250UmdTestCopies(void)
     tex.SrcRect.right = 5; tex.SrcRect.bottom = 3; calls = RenderCount;
     T(DeviceFunctions.pfnTexBlt(Device, &tex) == S_OK && RenderCount == calls);
     for (row = 0u; row < 3u; ++row)
-        for (i = 0u; i < 20u; ++i) T(Allocations[t].Data[row * 64u + i] == pixels[row * 23u + i]);
+        for (i = 0u; i < 20u; ++i) T(Allocations[t].Data[row * Allocations[t].Pitch[0] + i] == pixels[row * 23u + i]);
     T(Allocations[t].Data[20] == 0xacu);
     T(texture_create((HANDLE)0xa007u, 8u, 8u, 4u, D3DDDIFMT_A8R8G8B8, NULL, 0u, &chain1) == S_OK);
     T(texture_create((HANDLE)0xa008u, 4u, 4u, 3u, D3DDDIFMT_A8R8G8B8, NULL, 0u, &chain2) == S_OK);

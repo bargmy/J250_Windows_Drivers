@@ -1176,12 +1176,29 @@ static NTSTATUS prepare_packet(CONST HANDLE handle,DXGKARG_RENDER *args,BOOLEAN 
     if(args->PatchLocationListOutSize<p->BindingCount){status=STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;goto fail;}
     p->Patched=TRUE;
     for(i=0;i<p->BindingCount;++i){
-        status=binding_address(&p->Payload->Binding[i],&p->Payload->CapturedAllocations[p->Payload->Binding[i].AllocationIndex],TRUE);
+        J250_KMD_PACKET_BINDING *binding=&p->Payload->Binding[i];
+        DXGK_ALLOCATIONLIST *entry=&p->Payload->CapturedAllocations[binding->AllocationIndex];
+        status=binding_address(binding,entry,TRUE);
         if(!NT_SUCCESS(status))goto fail;
-        if(!p->Payload->Binding[i].GpuAddress){
-            if(present){status=STATUS_DEVICE_NOT_READY;goto fail;}
-            p->Patched=FALSE;
+        if(present&&!binding->GpuAddress){
+            /* Present has no output patch list. A redirected blit can omit
+             * placement even for a mapped allocation. Resolve only from the
+             * live mapping under the adapter lock, never from a cached VA. */
+            J250_KMD_ALLOCATION *allocation=binding->Open->Allocation;
+#ifdef J250_WP81_RENDER
+            if(*(ULONG *)(h+1)==J250_KMD_FLIP){status=STATUS_DEVICE_NOT_READY;goto fail;}
+#endif
+            if(!allocation->Resident||!allocation->AddressSpace||!allocation->PhysicalPages||
+               !allocation->ResidentPageCount||allocation->ResidentStart>=J250_VM_PAGES||
+               allocation->ResidentPageCount>J250_VM_PAGES-allocation->ResidentStart){
+                status=STATUS_DEVICE_NOT_READY;goto fail;
+            }
+            entry->SegmentId=1u;
+            entry->PhysicalAddress.QuadPart=(LONGLONG)allocation->ResidentStart*PAGE_SIZE;
+            status=binding_address(binding,entry,FALSE);
+            if(!NT_SUCCESS(status))goto fail;
         }
+        if(!binding->GpuAddress)p->Patched=FALSE;
         if(p->Payload->Binding[i].Open->PacketReferences==MAXULONG){status=STATUS_INTEGER_OVERFLOW;goto fail;}
     }
     h->magic=J250_RENDER_BATCH_MAGIC;h->version=J250_RENDER_ABI_VERSION;h->context_id=c->Identifier;

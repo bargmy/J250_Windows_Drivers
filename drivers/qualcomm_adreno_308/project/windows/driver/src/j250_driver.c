@@ -315,12 +315,8 @@ VOID J250Unmap(J250_DEVICE *d)
 }
 
 #if J250_ENABLE_RENDER_BACKEND
-VOID J250BootValue(PCWSTR name,NTSTATUS result)
+static VOID WriteDisplayStatus(PCWSTR name,NTSTATUS result)
 {
-#if defined(J250_WP81_RENDER) && !defined(J250_BOOT_REGISTRY_TRACE)
-    UNREFERENCED_PARAMETER(name);
-    UNREFERENCED_PARAMETER(result);
-#else
     OBJECT_ATTRIBUTES attr;
     HANDLE key;
     UNICODE_STRING value,path;
@@ -332,6 +328,14 @@ VOID J250BootValue(PCWSTR name,NTSTATUS result)
         (void)ZwSetValueKey(key,&value,0,REG_DWORD,&result,sizeof(result));
         ZwClose(key);
     }
+}
+VOID J250BootValue(PCWSTR name,NTSTATUS result)
+{
+#if defined(J250_WP81_RENDER) && !defined(J250_BOOT_REGISTRY_TRACE)
+    UNREFERENCED_PARAMETER(name);
+    UNREFERENCED_PARAMETER(result);
+#else
+    WriteDisplayStatus(name,result);
 #endif
 }
 static NTSTATUS StartDisplay(PVOID,PDXGK_START_INFO,PDXGKRNL_INTERFACE,PULONG,PULONG);
@@ -700,9 +704,21 @@ NTSTATUS J250SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE power, P
             }
         }
         ExAcquireFastMutex(&d->PresentMutex);
+        BOOLEAN wasAwake=d->MonitorPower==PowerDeviceD0&&d->AdapterPower==PowerDeviceD0;
         if(uid==DISPLAY_ADAPTER_HW_ID)d->AdapterPower=power;
         else d->MonitorPower=power;
         BOOLEAN awake=d->MonitorPower==PowerDeviceD0&&d->AdapterPower==PowerDeviceD0;
+#ifdef J250_EA8061S_LOCAL
+        ULONG resumeFlags=(d->PathPoweredOff?1u:0u)|(d->Visible?2u:0u)|
+            (d->ModeActive?4u:0u)|(uid==DISPLAY_ADAPTER_HW_ID?8u:0u);
+#endif
+        /* A D0 transition need not be followed by another VidPn commit.
+         * Release the previous blank only on resume, never on a redundant
+         * D0 notification or while the other endpoint is still off. */
+        if(awake&&!wasAwake){
+            d->PathPoweredOff=FALSE;
+            d->NeedsFullPresent=TRUE;
+        }
         status=J250SwitchVsync(d,awake&&d->VsyncRequested,FALSE);
 #ifdef J250_EA8061S_LOCAL
         if(awake&&d->PanelPending&&NT_SUCCESS(PanelApply(d,(UCHAR)d->Brightness)))
@@ -711,6 +727,10 @@ NTSTATUS J250SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE power, P
         if(NT_SUCCESS(status))status=J250WddmRefresh(d,!awake);
         J250Report(d,J250_STAGE_POWER,status);
         ExReleaseFastMutex(&d->PresentMutex);
+#ifdef J250_EA8061S_LOCAL
+        if(awake&&!wasAwake)
+            WriteDisplayStatus(L"ResumeFlags",(NTSTATUS)(resumeFlags|(NT_SUCCESS(status)?16u:0u)));
+#endif
         return status;
     }
 #endif

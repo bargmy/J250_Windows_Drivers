@@ -263,7 +263,20 @@ uint32_t ITKmdPresentTest(void)
         I(ItDdi.DxgkDdiPresent(ItContext,&a)==STATUS_ACCESS_DENIED);
         ItList[2].WriteOperation=1;
         I(a.pDmaBuffer==ItDma&&a.pDmaBufferPrivateData==ItPrivate);
+        DXGK_ALLOCATIONLIST source=ItList[1];
+        if(i){
+            ItList[1].SegmentId=0;
+            ItList[1].PhysicalAddress.QuadPart=PAGE_SIZE;
+            I(ItDdi.DxgkDdiPresent(ItContext,&a)==STATUS_INVALID_PARAMETER);
+            ItList[1].PhysicalAddress.QuadPart=0;
+        }
         I(NT_SUCCESS(ItDdi.DxgkDdiPresent(ItContext,&a)));
+        if(i){
+            I(ItList[1].SegmentId==0&&ItList[1].PhysicalAddress.QuadPart==0);
+            I(ItDma[4]==J250_VM_BASE+source.PhysicalAddress.LowPart||
+              ItDma[5]==J250_VM_BASE+source.PhysicalAddress.LowPart);
+            ItList[1]=source;
+        }
         I(a.pDmaBuffer==ItDma+RTL_NUMBER_OF(ItDma)&&a.pDmaBufferPrivateData==ItPrivate+RTL_NUMBER_OF(ItPrivate));
         RtlZeroMemory(&sub,sizeof(sub));sub.hContext=ItContext;
         sub.DmaBufferSize=sub.DmaBufferSubmissionEndOffset=sizeof(ItDma);

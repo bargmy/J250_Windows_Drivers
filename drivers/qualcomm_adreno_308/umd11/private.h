@@ -103,6 +103,7 @@ typedef struct Device {
     struct j250_render_command attrCmds[J250_A3XX_MAX_VTX_ATTRS];
     struct j250_render_command extraCmds[24];
     UINT strictHardware, nativeDrawsSubmitted, softwareDrawsRejected;
+    UINT htmlGlyphMasks;
 } Device;
 
 typedef struct Texture {
