@@ -3,6 +3,7 @@
  * The final worker is a CPU reference model, not an Adreno execution claim. */
 #include "test_kmd_arm.c"
 #include "integration_bridge.h"
+#include "../windows/j250_panel_damage.h"
 
 #define IT_CAPACITY 32u
 typedef struct IT_ALLOCATION {
@@ -238,6 +239,14 @@ uint32_t ITKmdPresentTest(void)
     DXGKARG_SUBMITCOMMAND sub;
     J250_KMD_RENDER_WORK work;
     RECT clips[2]={{3,4,6,7},{9,8,13,10}};
+    RECT panel={0,0,540,960},damage={300,20,900,70};
+    I(panel_damage(&damage,panel,D3DKMDT_VPPR_ROTATE270));
+    I(damage.left==470&&damage.right==520&&damage.top==300&&damage.bottom==900);
+    damage=(RECT){959,539,960,540};
+    I(panel_damage(&damage,panel,D3DKMDT_VPPR_ROTATE90));
+    I(damage.left==539&&damage.right==540&&damage.top==0&&damage.bottom==1);
+    damage=(RECT){0,0,961,540};
+    I(!panel_damage(&damage,panel,D3DKMDT_VPPR_ROTATE270));
     ULONG i,j;
     KIRQL old;
     NTSTATUS status;

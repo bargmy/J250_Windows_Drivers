@@ -115,6 +115,7 @@ typedef struct Texture {
     UINT width,height,levels,arraySize,views,bind,access,mapped,usage,isBuffer,isDepth,misc,offered;
     BYTE *buffer;
     UINT gpuCurrent;
+    UINT expandedRG8;
     UINT vertices[J250_MAX_VERTICES*8],vertexCount,background,cleared,byteCount,history;
 } Texture;
 typedef struct View { Texture *resource; UINT flags, firstMip, mipCount; } View;

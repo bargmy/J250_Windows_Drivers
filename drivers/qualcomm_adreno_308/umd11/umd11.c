@@ -179,7 +179,7 @@ static void APIENTRY copyRegion(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE dest,UINT 
     }
     if(ds||ss||dz||!dst||!src||dst==src||dst->owner!=d||src->owner!=d||
        !dst->allocation||!src->allocation||dst->mapped||src->mapped||dst->offered||src->offered||dst->usage==D3D10_DDI_USAGE_IMMUTABLE||src->format!=dst->format||
-       !box2D(src,box)){fail(d,E_INVALIDARG);return;}
+       src->expandedRG8!=dst->expandedRG8||!box2D(src,box)){fail(d,E_INVALIDARG);return;}
     UINT w=box?(UINT)(box->right-box->left):src->width,hgt=box?(UINT)(box->bottom-box->top):src->height;
     if(dx>dst->width||dy>dst->height||w>dst->width-dx||hgt>dst->height-dy){fail(d,E_INVALIDARG);return;}
     if(dst->volumeDepth||src->volumeDepth){
@@ -289,12 +289,23 @@ static HRESULT uploadPixels(Device *d,Texture *t,UINT sub,const D3D10_DDI_BOX *b
     if(isBc&&((x&3u)||(y&3u)||((w&3u)&&x+w!=width)||((h&3u)&&y+h!=height)))return E_INVALIDARG;
     UINT rowElems=isBc?((w+3u)>>2):w, rowCount=isBc?((h+3u)>>2):h;
     UINT xOff=isBc?((x>>2)*bpp):(x*bpp), yOff=isBc?(y>>2):y;
-    UINT bytes=bpp*rowElems;
+    UINT bytes=(t->expandedRG8?2u:bpp)*rowElems;
     if(stride<bytes||(UINT64)(rowCount-1u)*stride+bytes>0xffffffffU)return E_INVALIDARG;
     HRESULT hr=lockTexture(d,t,D3D10_DDI_CPU_ACCESS_WRITE,0,&map);
     if(FAILED(hr))return hr;
     if(t->width==1024)frameStep(d,21);
-    for(UINT i=0;i<rowCount;i++)memcpy((BYTE*)map.pData+offset+(yOff+i)*pitch+xOff,(const BYTE*)pixels+i*stride,bytes);
+    for(UINT i=0;i<rowCount;i++){
+        BYTE *dst=(BYTE*)map.pData+offset+(yOff+i)*pitch+xOff;
+        const BYTE *src=(const BYTE*)pixels+i*stride;
+        if(t->expandedRG8){
+            /* D3D supplies zero blue and unit alpha for missing channels.
+             * Expand on upload so native RGBA8 filtering preserves both lanes. */
+            for(UINT j=0;j<w;j++){
+                dst[4*j]=src[2*j];dst[4*j+1]=src[2*j+1];
+                dst[4*j+2]=0;dst[4*j+3]=255;
+            }
+        }else memcpy(dst,src,bytes);
+    }
     if(t->width==1024)frameStep(d,22);
     return releaseMap(d,t);
 }
@@ -521,7 +532,17 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
     }
     UINT fmtWire=0,fmtBpp=0,fmtBc=0;
     DXGI_FORMAT storage=storageFormat(a->Format);
+    BOOL rg8=a->Format==DXGI_FORMAT_R8G8_UNORM;
+    if(rg8){
+        if(volume||a->MapFlags||a->MiscFlags||a->pPrimaryDesc||
+           a->BindFlags!=D3D10_DDI_BIND_SHADER_RESOURCE||
+           (a->Usage!=D3D10_DDI_USAGE_DEFAULT&&a->Usage!=D3D10_DDI_USAGE_IMMUTABLE)){
+            fail(d,E_INVALIDARG);return;
+        }
+        storage=DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
     if(!dxgiToWireFormat(storage,&fmtWire,&fmtBpp,&fmtBc)){
+        j2log("fmtReject",a->Format,(desc.width<<16)|desc.height,(a->BindFlags<<16)|a->Usage);
 #ifdef J250_WP81_TRACE
         failAt(d,E_INVALIDARG,2048u|((UINT)a->Format&255u)|((a->BindFlags&D3D10_DDI_BIND_RENDER_TARGET)?256u:0u));
 #else
@@ -534,7 +555,7 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
     if(a->pInitialDataUP){
         UINT rowElems=fmtBc?((desc.width+3u)>>2):desc.width;
         UINT rowCount=fmtBc?((desc.height+3u)>>2):desc.height;
-        UINT minPitch=rowElems*fmtBpp;
+        UINT minPitch=rowElems*(rg8?2u:fmtBpp);
         if(!a->pInitialDataUP->pSysMem||a->pInitialDataUP->SysMemPitch<minPitch||
            (UINT64)(rowCount-1u)*a->pInitialDataUP->SysMemPitch+minPitch>0xffffffffU){fail(d,E_INVALIDARG);return;}
     }
@@ -611,6 +632,7 @@ static void APIENTRY createTexture(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERE
     if(a->pPrimaryDesc)frameStep(d,0);
     t->width=desc.width;t->height=a->pMipInfoList->TexelHeight;t->levels=desc.levels;t->arraySize=desc.array_size;
     t->volumeDepth=volume?slices:0;
+    t->expandedRG8=rg8;
     t->format=storage;t->bind=a->BindFlags;t->access=a->MapFlags;t->usage=a->Usage;
     t->misc=a->MiscFlags;
     if(a->pInitialDataUP){
@@ -747,7 +769,8 @@ static void APIENTRY copy(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE dest,D3D10DDI_HR
         copyRegion(h,dest,0,0,0,0,source,0,NULL);return;
     }
     if(!src || !dst || !src->allocation || !dst->allocation || src==dst || src->mapped || dst->mapped || src->offered || dst->offered || dst->usage==D3D10_DDI_USAGE_IMMUTABLE || src->owner!=d || dst->owner!=d ||
-       src->width!=dst->width || src->height!=dst->height || src->format!=dst->format){
+       src->width!=dst->width || src->height!=dst->height || src->format!=dst->format||
+       src->expandedRG8!=dst->expandedRG8){
         fail(d,E_INVALIDARG);return;
     }
     dst->cleared=0;dst->history=0;send(d,dst,src,0);
@@ -2075,7 +2098,7 @@ static void storeFan(Device *d,const J250SwVertex *poly,UINT n,UINT *total)
         storeVertex(d,poly+k+1,(*total)++);
     }
 }
-static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL indexed,UINT instances,UINT first)
+static void recordDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL indexed,UINT instances,UINT first)
 {
     Device *d=h.pDrvPrivate;
     Texture *t=d->target?d->target->resource:NULL;
@@ -2442,6 +2465,15 @@ static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL inde
     memcpy(t->vertices,request->vertices,96U);
     if(total>3)memcpy(t->vertices+24,d->batch.extra,(total-3)*32U);
     t->history=total;
+}
+static void emitDraw(D3D10DDI_HDEVICE h,UINT count,UINT start,INT base,BOOL indexed,UINT instances,UINT first)
+{
+    recordDraw(h,count,start,base,indexed,instances,first);
+#ifdef J250_RT_TRIAL
+    /* Publish HTML draws at DDI boundaries, keeping intra-draw GPU batching. */
+    Device *d=h.pDrvPrivate;
+    if(d->htmlGlyphMasks&&d->stagedDraws)drainDraws(d);
+#endif
 }
 static void APIENTRY drawTriangle(D3D10DDI_HDEVICE h,UINT count,UINT start)
 {frameStep(((Device*)h.pDrvPrivate),11);emitDraw(h,count,start,0,FALSE,1,0);}
@@ -2907,7 +2939,7 @@ static void APIENTRY createSrv(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATESHADER
         v->flags=0;v->resource=t;v->firstMip=0;v->mipCount=1;t->views++;return;
     }
     if(!v||!t||t->owner!=d||!(t->bind&D3D10_DDI_BIND_SHADER_RESOURCE)||!t->allocation||
-       (!colorFormat(t->format))||a->Format!=t->format||
+       (!colorFormat(t->format))||a->Format!=(t->expandedRG8?DXGI_FORMAT_R8G8_UNORM:t->format)||
        a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D||a->Tex2D.MostDetailedMip>=t->levels||
        !a->Tex2D.MipLevels||a->Tex2D.MipLevels>t->levels-a->Tex2D.MostDetailedMip||
        a->Tex2D.ArraySize!=1||a->Tex2D.FirstArraySlice||t->views==~0U){
@@ -3083,11 +3115,21 @@ static SIZE_T APIENTRY deviceSize(D3D10DDI_HADAPTER h,const D3D10DDIARG_CALCPRIV
 #ifdef J250_RT_TRIAL
 static void j2log(const char *tag, UINT a, UINT b, UINT c)
 {
-    static LONG lines,vmLines;
+    static LONG lines,vmLines,errors;
     if(tag[0]=='v'&&tag[1]=='m'){
         if(InterlockedIncrement(&vmLines)>256)return;
+    }else if(tag[0]=='f'||(tag[0]=='d'&&tag[1]=='x')||tag[0]=='m'){
+        if(InterlockedIncrement(&errors)>64)return;
     }else if(InterlockedIncrement(&lines)>256)return;
     HANDLE f = CreateFileA("C:\\J250FSetup\\rt_trial.txt", FILE_APPEND_DATA, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if(f==INVALID_HANDLE_VALUE&&GetModuleHandleW(L"WWAHost.exe")){
+        WCHAR path[MAX_PATH];
+        static const WCHAR name[]=L"J250Frames.txt";
+        DWORD len=GetTempPathW(MAX_PATH,path);
+        if(!len||len>MAX_PATH-sizeof(name)/sizeof(WCHAR))return;
+        memcpy(path+len,name,sizeof(name));
+        f=CreateFileW(path,FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+    }
     if (f == INVALID_HANDLE_VALUE) return;
     char buf[128];
     int n = 0;

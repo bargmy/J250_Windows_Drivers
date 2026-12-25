@@ -419,6 +419,17 @@ UINT J250IntegrationResources(UINT bgra){
         f.pfnResourceUpdateSubresourceUP(d,src,3,&box,input,12,0);
         T(error==E_INVALIDARG&&!mapped);error=0;
         tex[0].levels=1;
+        {
+            BYTE uv[]={1,2,3,4,0xee,5,6,7,8};
+            DXGI_FORMAT saved=tex[0].format;
+            tex[0].expandedRG8=1;tex[0].format=DXGI_FORMAT_R8G8B8A8_UNORM;
+            f.pfnResourceUpdateSubresourceUP(d,src,0,&box,uv,3,0);
+            T(error==E_INVALIDARG&&!mapped);error=0;
+            f.pfnResourceUpdateSubresourceUP(d,src,0,&box,uv,5,0);
+            T(!error&&!mapped&&pixels[0][TEST_PIXEL(1,2)]==0xff000201u&&
+              pixels[0][TEST_PIXEL(2,3)]==0xff000807u&&pixels[0][TEST_PIXEL(3,3)]==color);
+            tex[0].expandedRG8=0;tex[0].format=saved;
+        }
         f.pfnResourceUpdateSubresourceUP(d,src,0,&box,input,12,0);
         T(!error&&!mapped&&pixels[0][TEST_PIXEL(1,2)]==1&&pixels[0][TEST_PIXEL(2,2)]==2&&pixels[0][TEST_PIXEL(1,3)]==3&&pixels[0][TEST_PIXEL(2,3)]==4);
         f.pfnResourceCopyRegion(d,dst,0,4,5,0,src,0,&box);

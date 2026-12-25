@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "j250_kmd_objects.h"
+#include "j250_panel_damage.h"
 #ifdef J250_WP81_TIMING
 #include "j250_profile.h"
 #endif
@@ -1438,6 +1439,7 @@ static NTSTATUS render_present(CONST HANDLE handle,DXGKARG_PRESENT *a)
     ULONG i,n,bytes;
     RECT d,s;
     BOOLEAN copy,physical=FALSE;
+    ULONG damageRotation=0;
     RECT full={0};
 #ifdef J250_WD_TRACE
     extern void J250TraceRender(PVOID,ULONG);
@@ -1472,6 +1474,12 @@ static NTSTATUS render_present(CONST HANDLE handle,DXGKARG_PRESENT *a)
                 /* DWM renders NONPREROTATED swap chains in panel coordinates.
                  * Logical landscape damage must not index portrait rows. */
                 physical=native&&(a->Flags.Rotate||a->DstRect.right>full.right||a->SrcRect.right>full.right);
+                /* Only the damaged pixels are current in a rotating back buffer.
+                 * Both allocations are already in panel order. */
+                if(physical&&a->SubRectCnt&&a->SubRectCnt<=J250_RENDER_MAX_COMMANDS&&
+                   !a->DstRect.left&&!a->DstRect.top&&a->DstRect.right==full.bottom&&
+                   a->DstRect.bottom==full.right)
+                    damageRotation=rot;
                 if(!native&&a->Flags.Rotate)return rotated_present(handle,a);
             }
         }
@@ -1508,7 +1516,7 @@ static NTSTATUS render_present(CONST HANDLE handle,DXGKARG_PRESENT *a)
            a->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation)
             return STATUS_NOT_SUPPORTED;
     }else RtlZeroMemory(&s,sizeof(s));
-    n=!physical&&a->SubRectCnt?a->SubRectCnt:1u;
+    n=(!physical||damageRotation)&&a->SubRectCnt?a->SubRectCnt:1u;
     if(n>J250_RENDER_MAX_COMMANDS)return STATUS_NOT_SUPPORTED;
     bytes=J250_RENDER_BATCH_HEADER_BYTES+n*J250_RENDER_COMMAND_BYTES;
     h=ExAllocatePoolWithTag(NonPagedPoolNx,bytes,OBJECT_TAG);
@@ -1517,7 +1525,8 @@ static NTSTATUS render_present(CONST HANDLE handle,DXGKARG_PRESENT *a)
     h->magic=J250_RENDER_USER_BATCH_MAGIC;h->version=J250_RENDER_USER_ABI_VERSION;
     h->total_bytes=bytes;h->command_count=n;
     for(i=0;i<n;i++){
-        RECT r=!physical&&a->SubRectCnt?a->pDstSubRects[i]:d;
+        RECT r=(!physical||damageRotation)&&a->SubRectCnt?a->pDstSubRects[i]:d;
+        if(damageRotation&&!panel_damage(&r,full,damageRotation))goto done;
         ULONG *w=(ULONG *)((UCHAR *)h+J250_RENDER_BATCH_HEADER_BYTES+i*J250_RENDER_COMMAND_BYTES);
         if(r.left<d.left||r.top<d.top||r.right>d.right||r.bottom>d.bottom||
            r.right<=r.left||r.bottom<=r.top)goto done;

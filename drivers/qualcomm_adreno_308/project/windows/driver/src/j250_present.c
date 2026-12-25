@@ -247,8 +247,17 @@ NTSTATUS J250SetVidPnSourceVisibility(CONST HANDLE context,
     ExAcquireFastMutex(&d->PresentMutex);
 #if J250_ENABLE_RENDER_BACKEND
     if(d->RenderOnline){
+        /* Visibility may be the last wake callback, after both endpoints
+         * returned to D0. Never display a hidden or disconnected source. */
         d->Visible=visibility->Visible;
-        NTSTATUS result=J250WddmRefresh(d,!d->Visible);
+        BOOLEAN show=d->Visible&&d->ModeActive&&d->AdapterPower==PowerDeviceD0&&
+            d->MonitorPower==PowerDeviceD0;
+        if(show){
+            d->PathPoweredOff=FALSE;
+            d->NeedsFullPresent=TRUE;
+        }
+        NTSTATUS result=J250WddmRefresh(d,!show);
+        J250Report(d,J250_STAGE_POWER,result);
         ExReleaseFastMutex(&d->PresentMutex);
         return result;
     }
